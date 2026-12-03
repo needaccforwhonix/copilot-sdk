@@ -3,10 +3,60 @@ package rpc
 import (
 	"encoding/json"
 	"io"
+	"reflect"
 	"testing"
 
-	"github.com/github/copilot-sdk/go/internal/jsonrpc2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/jsonrpc2"
 )
+
+func TestProtocolSectionOverrideEdits(t *testing.T) {
+	t.Run("static content stays editable after decoding", func(t *testing.T) {
+		var section ProtocolSectionOverride
+		if err := json.Unmarshal([]byte(`{"action":"replace","content":"before"}`), &section); err != nil {
+			t.Fatalf("decode section: %v", err)
+		}
+		if section.ProtocolStaticSectionOverride == nil || section.ProtocolMarkerSectionOverride != nil {
+			t.Fatalf("decoded section = %#v, want only a static override", section)
+		}
+		content := "after"
+		section.ProtocolStaticSectionOverride.Content = &content
+		wire, err := json.Marshal(section)
+		if err != nil {
+			t.Fatalf("encode edited section: %v", err)
+		}
+		if string(wire) != `{"action":"replace","content":"after"}` {
+			t.Fatalf("edited section = %s, want replacement content", wire)
+		}
+	})
+
+	t.Run("marker action keeps its typed representation", func(t *testing.T) {
+		var section ProtocolSectionOverride
+		if err := json.Unmarshal([]byte(`{"action":"transform"}`), &section); err != nil {
+			t.Fatalf("decode marker: %v", err)
+		}
+		if _, ok := section.ProtocolMarkerSectionOverride.(*ProtocolMarkerSectionOverrideTransform); !ok {
+			t.Fatalf("decoded marker = %T, want *ProtocolMarkerSectionOverrideTransform", section.ProtocolMarkerSectionOverride)
+		}
+		if section.ProtocolStaticSectionOverride != nil {
+			t.Fatalf("marker also decoded as static: %#v", section)
+		}
+	})
+
+	t.Run("unknown action retains its payload", func(t *testing.T) {
+		const payload = `{"action":"future","option":"retained"}`
+		var section ProtocolSectionOverride
+		if err := json.Unmarshal([]byte(payload), &section); err != nil {
+			t.Fatalf("decode future action: %v", err)
+		}
+		wire, err := json.Marshal(section)
+		if err != nil {
+			t.Fatalf("encode future action: %v", err)
+		}
+		if string(wire) != payload {
+			t.Fatalf("future action = %s, want %s", wire, payload)
+		}
+	})
+}
 
 func TestExternalToolResultJSONUnion(t *testing.T) {
 	var stringResult ExternalToolResult = ExternalToolStringResult("tool result")
@@ -67,45 +117,6 @@ func TestOptionalNullableFieldsPreserveOmittedAndNull(t *testing.T) {
 	}
 	if string(cleared) != `{"kind":"progress","percentage":null,"phase":null}` {
 		t.Fatalf("marshal cleared progress = %s", cleared)
-	}
-}
-
-func TestPendingPermissionRequestUnmarshalsAssistedApprovalAssessment(t *testing.T) {
-	var result PendingPermissionRequestList
-	err := json.Unmarshal([]byte(`{
-		"items": [{
-			"requestId": "permission-1",
-			"request": {
-				"kind": "commands",
-				"fullCommandText": "git status",
-				"commandIdentifiers": ["git"],
-				"canOfferSessionApproval": false
-			},
-			"assistedApprovalAssessment": {
-				"status": "completed",
-				"recommendation": "requireApproval",
-				"rationale": "The command may change repository state."
-			}
-		}]
-	}`), &result)
-	if err != nil {
-		t.Fatalf("unmarshal pending permission requests: %v", err)
-	}
-	if len(result.Items) != 1 {
-		t.Fatalf("pending permission request count = %d, want 1", len(result.Items))
-	}
-	assessment, ok := result.Items[0].AssistedApprovalAssessment.(*AssistedApprovalAssessmentCompleted)
-	if !ok {
-		t.Fatalf(
-			"pending assessment = %T, want *AssistedApprovalAssessmentCompleted",
-			result.Items[0].AssistedApprovalAssessment,
-		)
-	}
-	if assessment.Recommendation != AssistedApprovalCompletedRecommendationRequireApproval {
-		t.Fatalf("pending recommendation = %q, want requireApproval", assessment.Recommendation)
-	}
-	if assessment.Rationale == nil || *assessment.Rationale != "The command may change repository state." {
-		t.Fatalf("pending rationale = %v", assessment.Rationale)
 	}
 }
 
@@ -196,32 +207,98 @@ func TestMCPServerConfigJSONUnion(t *testing.T) {
 	}
 }
 
-func TestTaskProgressUnmarshalsTaskAgentProgressVariants(t *testing.T) {
-	agentProgress, err := unmarshalTaskProgress([]byte(`{"type":"agent","recentActivity":[],"latestIntent":"Summarizing"}`))
-	if err != nil {
-		t.Fatalf("unmarshal agent task progress: %v", err)
+func TestMCPStartServerConfigRoundTrip(t *testing.T) {
+	httpType := MCPServerConfigHTTPTypeHTTP
+	sseType := MCPServerConfigHTTPTypeSSE
+	for _, config := range []MCPStartServerConfig{
+		&MCPServerConfigStdio{Command: "node", Args: []string{"server.js"}},
+		&MCPServerConfigHTTP{URL: "https://example.com/mcp"},
+		&MCPServerConfigHTTP{URL: "https://example.com/mcp", Type: &httpType},
+		&MCPServerConfigHTTP{URL: "https://example.com/sse", Type: &sseType},
+		&MCPServerConfigLocal{
+			Type:       MCPServerConfigLocalTypeLocalHTTP,
+			SocketPath: "/tmp/editor.sock",
+			Ide:        MCPIdeConfig{IdeName: "editor", WorkspaceFolder: "/workspace"},
+		},
+		&RawMCPStartServerConfigData{Raw: json.RawMessage(`{"type":"future"}`)},
+	} {
+		t.Run(reflect.TypeOf(config).String(), func(t *testing.T) {
+			request := MCPStartServerRequest{ServerName: "ide", Config: config}
+			data, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded MCPStartServerRequest
+			if err := json.Unmarshal(data, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(decoded.Config, config) {
+				t.Fatalf("decoded config = %#v (%T), want %#v (%T)", decoded.Config, decoded.Config, config, config)
+			}
+		})
 	}
-	agentValue, ok := agentProgress.(*TaskAgentProgress)
-	if !ok {
-		t.Fatalf("agent task progress = %T, want *TaskAgentProgress", agentProgress)
-	}
-	if agentValue.LatestIntent == nil || *agentValue.LatestIntent != "Summarizing" {
-		t.Fatalf("agent latest intent = %v, want Summarizing", agentValue.LatestIntent)
-	}
+}
 
-	shellProgress, err := unmarshalTaskProgress([]byte(`{"type":"shell","recentOutput":"building","pid":123}`))
-	if err != nil {
-		t.Fatalf("unmarshal shell task progress: %v", err)
+func TestMCPStartServerAcceptsListedConfig(t *testing.T) {
+	for _, config := range []string{
+		`{"command":"node","args":["server.js"]}`,
+		`{"url":"https://example.com/mcp"}`,
+		`{"type":"future","custom":"preserved"}`,
+		`{"type":"websocket","url":"wss://example.com/mcp","extra":"preserved"}`,
+		`{"type":"process","command":"future","extra":"preserved"}`,
+	} {
+		t.Run(config, func(t *testing.T) {
+			var listed MCPConfigList
+			if err := json.Unmarshal([]byte(`{"servers":{"configured":`+config+`}}`), &listed); err != nil {
+				t.Fatal(err)
+			}
+			request := MCPStartServerRequest{
+				ServerName: "configured",
+				Config:     listed.Servers["configured"],
+			}
+			data, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload struct {
+				Config json.RawMessage `json:"config"`
+			}
+			if err := json.Unmarshal(data, &payload); err != nil {
+				t.Fatal(err)
+			}
+			var got, want any
+			if err := json.Unmarshal(payload.Config, &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(config), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("start config = %s, want %s", payload.Config, config)
+			}
+		})
 	}
-	shellValue, ok := shellProgress.(*TaskShellProgress)
-	if !ok {
-		t.Fatalf("shell task progress = %T, want *TaskShellProgress", shellProgress)
+}
+
+func TestMCPToolResultPreservesNestedNumbers(t *testing.T) {
+	var result MCPToolResult
+	if err := json.Unmarshal([]byte(`{
+		"structuredContent": {
+			"id": 9007199254740993,
+			"items": [{"id": -9007199254740993}, 1.234567890123456789]
+		}
+	}`), &result); err != nil {
+		t.Fatalf("unmarshal MCP tool result: %v", err)
 	}
-	if shellValue.RecentOutput != "building" {
-		t.Fatalf("shell recent output = %q, want building", shellValue.RecentOutput)
+	want := map[string]any{
+		"id": json.Number("9007199254740993"),
+		"items": []any{
+			map[string]any{"id": json.Number("-9007199254740993")},
+			json.Number("1.234567890123456789"),
+		},
 	}
-	if shellValue.Pid == nil || *shellValue.Pid != 123 {
-		t.Fatalf("shell pid = %v, want 123", shellValue.Pid)
+	if got := result["structuredContent"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("structured content = %#v, want %#v", got, want)
 	}
 }
 

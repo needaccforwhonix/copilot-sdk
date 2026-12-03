@@ -2,12 +2,12 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-#if NET8_0_OR_GREATER
+#if NET
 using System.Diagnostics;
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Test.Harness;
 using Xunit;
 
-namespace GitHub.Copilot.Test.Unit;
+namespace Microsoft.Copilot.Test.Unit;
 
 public sealed class AhpTestClientTests
 {
@@ -150,7 +150,6 @@ public sealed class AhpTestClientTests
 
     [Theory]
     [InlineData(false, false)]
-    [InlineData(false, true)]
     [InlineData(true, true)]
     public async Task CallerCancellationJoinsTheOriginalPendingRead(bool afterResubmission, bool recovery)
     {

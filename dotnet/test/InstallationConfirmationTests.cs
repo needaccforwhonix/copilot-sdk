@@ -9,17 +9,18 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
-using InstallationDecision = GitHub.Copilot.Rpc.InstallationDecision;
-using InstallationReviewMcp = GitHub.Copilot.Rpc.InstallationReviewMcp;
-using InstallationsConfirmRequest = GitHub.Copilot.Rpc.InstallationsConfirmRequest;
-using McpInstallationReviewInstall = GitHub.Copilot.Rpc.McpInstallationReviewInstall;
+using InstallationDecision = Microsoft.Copilot.Rpc.InstallationDecision;
+using InstallationReviewMcp = Microsoft.Copilot.Rpc.InstallationReviewMcp;
+using InstallationsConfirmRequest = Microsoft.Copilot.Rpc.InstallationsConfirmRequest;
+using McpInstallationReviewInstall = Microsoft.Copilot.Rpc.McpInstallationReviewInstall;
 using Xunit;
 
-namespace GitHub.Copilot.Test;
+namespace Microsoft.Copilot.Test;
 
 public class InstallationConfirmationTests
 {
-    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(5);
+    // Only a hang backstop; every wait below completes on its own signal.
+    private static readonly TimeSpan HangBackstop = TimeSpan.FromMinutes(1);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         TypeInfoResolver = new DefaultJsonTypeInfoResolver(),
@@ -186,30 +187,7 @@ public class InstallationConfirmationTests
     }
 
     [Fact]
-    public async Task Connection_Close_Cancels_All_Outstanding_Reviews()
-    {
-        var handler = new ControlledInstallationHandler();
-        var peer = await Peer.ConnectAsync(handler.HandleAsync);
-        try
-        {
-            await peer.ConfirmAsync(361, Request("a"));
-            await peer.ConfirmAsync(362, Request("b"));
-            var first = await handler.NextReviewAsync();
-            var second = await handler.NextReviewAsync();
-
-            peer.CloseTransport();
-
-            await WaitForCancellationAsync(first.Context.CancellationToken);
-            await WaitForCancellationAsync(second.Context.CancellationToken);
-        }
-        finally
-        {
-            await peer.DisposeAsync();
-        }
-    }
-
-    [Fact]
-    public async Task Connection_Close_Is_Distinct_And_Does_Not_Affect_Another_Connection()
+    public async Task Connection_Close_Cancels_All_Its_Reviews_Without_Affecting_Another_Connection()
     {
         var firstHandler = new ControlledInstallationHandler();
         var secondHandler = new ControlledInstallationHandler();
@@ -218,12 +196,15 @@ public class InstallationConfirmationTests
         try
         {
             await first.ConfirmAsync(401, Request("a"));
+            await first.ConfirmAsync(402, Request("a2"));
             var firstReview = await firstHandler.NextReviewAsync();
+            var firstOtherReview = await firstHandler.NextReviewAsync();
             await second.ConfirmAsync(401, Request("b"));
             var secondReview = await secondHandler.NextReviewAsync();
 
             first.CloseTransport();
             await WaitForCancellationAsync(firstReview.Context.CancellationToken);
+            await WaitForCancellationAsync(firstOtherReview.Context.CancellationToken);
             Assert.False(secondReview.Context.CancellationToken.IsCancellationRequested);
 
             firstReview.Decision.SetResult(InstallationDecision.Confirm);
@@ -381,21 +362,9 @@ public class InstallationConfirmationTests
         return InstallationDecision.Confirm;
     }
 
-    private static async Task WithTimeoutAsync(Task task)
-    {
-        var timeout = Task.Delay(Wait);
-        var completed = await Task.WhenAny(task, timeout);
-        Assert.Same(task, completed);
-        await task;
-    }
+    private static Task WithTimeoutAsync(Task task) => task.WaitAsync(HangBackstop);
 
-    private static async Task<T> WithTimeoutAsync<T>(Task<T> task)
-    {
-        var timeout = Task.Delay(Wait);
-        var completed = await Task.WhenAny(task, timeout);
-        Assert.Same(task, completed);
-        return await task;
-    }
+    private static Task<T> WithTimeoutAsync<T>(Task<T> task) => task.WaitAsync(HangBackstop);
 
     private sealed class ControlledInstallationHandler
     {
@@ -487,9 +456,10 @@ public class InstallationConfirmationTests
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
             var client = new CopilotClient(new CopilotClientOptions
             {
-                Connection = RuntimeConnection.ForUri($"127.0.0.1:{port}"),
-                InstallationConfirmationHandler = handler,
+                Mode = CopilotClientMode.CodingAgent,
+                Runtime = RuntimeConnection.ForTcp("127.0.0.1", port),
                 Entra = entra,
+                Installations = new ClientInstallationOptions { ConfirmationHandler = handler }
             });
             var start = client.StartAsync();
             var tcpClient = await WithTimeoutAsync(listener.AcceptTcpClientAsync());
@@ -503,7 +473,7 @@ public class InstallationConfirmationTests
                 ["result"] = new JsonObject
                 {
                     ["ok"] = true,
-                    ["protocolVersion"] = 3,
+                    ["protocolVersion"] = 4,
                     ["version"] = "installation-confirmation-test",
                     ["entraTokenProvider"] = entra?.TokenProvider is not null,
                 },

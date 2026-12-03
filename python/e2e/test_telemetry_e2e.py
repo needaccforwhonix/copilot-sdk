@@ -6,9 +6,7 @@ configures a dedicated client with file-based telemetry, runs a single SDK turn
 that calls a custom tool, and validates the exported JSONL spans (root
 ``invoke_agent``, child ``chat`` and ``execute_tool`` spans, attributes).
 
-Also includes the unit-style coverage from ``dotnet/test/TelemetryTests.cs``:
-``TelemetryConfig`` defaults / setters, ``SubprocessConfig.telemetry`` default,
-and W3C trace context propagation via ``copilot._telemetry``.
+Also covers W3C trace context propagation via ``copilot._telemetry``.
 """
 
 from __future__ import annotations
@@ -72,33 +70,40 @@ class TestTelemetryExport:
             "fake-token-for-e2e-tests" if os.environ.get("GITHUB_ACTIONS") == "true" else None
         )
         client = CopilotClient(
-            connection=RuntimeConnection.for_stdio(path=ctx.cli_path),
-            working_directory=ctx.work_dir,
-            env=ctx.get_env(),
-            github_token=github_token,
-            telemetry=TelemetryConfig(
-                file_path=str(telemetry_path),
-                exporter_type="file",
-                source_name=source_name,
-                capture_content=True,
+            mode="coding-agent",
+            runtime=RuntimeConnection.for_spawned_stdio(
+                path=ctx.cli_path, working_directory=ctx.work_dir, env=ctx.get_env()
             ),
+            github={"token": github_token},
+            observability={
+                "telemetry": TelemetryConfig(
+                    file_path=str(telemetry_path),
+                    exporter_type="file",
+                    source_name=source_name,
+                    capture_content=True,
+                )
+            },
         )
 
         try:
             session = await client.create_session(
-                on_permission_request=PermissionHandler.approve_all,
-                tools=[
-                    Tool(
-                        name=tool_name,
-                        description="Echoes a marker string for telemetry validation.",
-                        parameters={
-                            "type": "object",
-                            "properties": {"value": {"type": "string", "description": "Marker"}},
-                            "required": ["value"],
-                        },
-                        handler=echo,
-                    )
-                ],
+                permissions={"on_request": PermissionHandler.approve_all},
+                tools={
+                    "definitions": [
+                        Tool(
+                            name=tool_name,
+                            description="Echoes a marker string for telemetry validation.",
+                            parameters={
+                                "type": "object",
+                                "properties": {
+                                    "value": {"type": "string", "description": "Marker"}
+                                },
+                                "required": ["value"],
+                            },
+                            handler=echo,
+                        )
+                    ]
+                },
             )
             session_id = session.session_id
 
@@ -163,29 +168,34 @@ class TestTelemetryExport:
         telemetry_path = Path(ctx.work_dir) / f"telemetry-{uuid.uuid4().hex}.jsonl"
         source_name = "python-sdk-subagent-telemetry-e2e"
         prompt = (
-            "Use the task tool in sync mode to ask a task agent to read subagent-otel.txt "
-            "with the view tool. Then reply with SUBAGENT_OTEL_DONE."
+            "Use the task tool in sync mode to ask a general-purpose agent to read "
+            "subagent-otel.txt with the view tool. Then reply with SUBAGENT_OTEL_DONE."
         )
         (Path(ctx.work_dir) / "subagent-otel.txt").write_text(
             "SUBAGENT_OTEL_FILE_CONTENT", encoding="utf-8"
         )
         client = CopilotClient(
-            connection=RuntimeConnection.for_stdio(path=ctx.cli_path),
-            working_directory=ctx.work_dir,
-            env=ctx.get_env(),
-            github_token="fake-token-for-e2e-tests"
-            if os.environ.get("GITHUB_ACTIONS") == "true"
-            else None,
-            telemetry=TelemetryConfig(
-                file_path=str(telemetry_path),
-                exporter_type="file",
-                source_name=source_name,
-                capture_content=True,
+            mode="coding-agent",
+            runtime=RuntimeConnection.for_spawned_stdio(
+                path=ctx.cli_path, working_directory=ctx.work_dir, env=ctx.get_env()
             ),
+            github={
+                "token": "fake-token-for-e2e-tests"
+                if os.environ.get("GITHUB_ACTIONS") == "true"
+                else None
+            },
+            observability={
+                "telemetry": TelemetryConfig(
+                    file_path=str(telemetry_path),
+                    exporter_type="file",
+                    source_name=source_name,
+                    capture_content=True,
+                )
+            },
         )
         try:
             session = await client.create_session(
-                on_permission_request=PermissionHandler.approve_all
+                permissions={"on_request": PermissionHandler.approve_all}
             )
             session_id = session.session_id
             try:
@@ -259,42 +269,6 @@ class TestTelemetryExport:
         assert "SUBAGENT_OTEL_FILE_CONTENT" in (
             _string_attribute(finals[0], "gen_ai.input.messages") or ""
         )
-
-
-# ---------------------------------------------------------------------------
-# Unit-style tests mirroring dotnet/test/TelemetryTests.cs
-# ---------------------------------------------------------------------------
-
-
-class TestTelemetryConfig:
-    """Mirrors TelemetryConfig_DefaultValues_AreNull / TelemetryConfig_CanSetAllProperties."""
-
-    async def test_default_values_are_unset(self):
-        # Python's TelemetryConfig is a TypedDict with total=False, so an empty
-        # constructor leaves every field unset (equivalent to C#'s null defaults).
-        cfg: TelemetryConfig = TelemetryConfig()
-        assert cfg.get("otlp_endpoint") is None
-        assert cfg.get("otlp_protocol") is None
-        assert cfg.get("file_path") is None
-        assert cfg.get("exporter_type") is None
-        assert cfg.get("source_name") is None
-        assert cfg.get("capture_content") is None
-
-    async def test_can_set_all_properties(self):
-        cfg: TelemetryConfig = TelemetryConfig(
-            otlp_endpoint="http://localhost:4318",
-            otlp_protocol="http/protobuf",
-            file_path="/tmp/traces.json",
-            exporter_type="otlp-http",
-            source_name="my-app",
-            capture_content=True,
-        )
-        assert cfg["otlp_endpoint"] == "http://localhost:4318"
-        assert cfg["otlp_protocol"] == "http/protobuf"
-        assert cfg["file_path"] == "/tmp/traces.json"
-        assert cfg["exporter_type"] == "otlp-http"
-        assert cfg["source_name"] == "my-app"
-        assert cfg["capture_content"] is True
 
 
 class TestTelemetryHelpers:

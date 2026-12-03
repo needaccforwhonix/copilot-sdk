@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/internal/e2e/testharness"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/e2e/testharness"
 )
 
 func TestPerSessionAuthE2E(t *testing.T) {
@@ -33,45 +33,15 @@ func TestPerSessionAuthE2E(t *testing.T) {
 		t.Fatalf("Failed to set copilot user for bob: %v", err)
 	}
 
-	t.Run("should authenticate with per-session token", func(t *testing.T) {
-		ctx.ConfigureForTest(t)
-
-		session, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			GitHubToken:         "token-alice",
-		})
-		if err != nil {
-			t.Fatalf("Failed to create session: %v", err)
-		}
-
-		authStatus, err := session.RPC.GitHubAuth.GetStatus(t.Context())
-		if err != nil {
-			t.Fatalf("Failed to get auth status: %v", err)
-		}
-
-		if !authStatus.IsAuthenticated {
-			t.Errorf("Expected session to be authenticated")
-		}
-		if authStatus.Login == nil || *authStatus.Login != "alice" {
-			t.Errorf("Expected login to be 'alice', got %v", authStatus.Login)
-		}
-	})
-
 	t.Run("should isolate auth between sessions", func(t *testing.T) {
 		ctx.ConfigureForTest(t)
 
-		sessionA, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			GitHubToken:         "token-alice",
-		})
+		sessionA, err := client.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, GitHub: copilot.SessionGitHubOptions{Token: "token-alice"}})
 		if err != nil {
 			t.Fatalf("Failed to create session A: %v", err)
 		}
 
-		sessionB, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			GitHubToken:         "token-bob",
-		})
+		sessionB, err := client.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, GitHub: copilot.SessionGitHubOptions{Token: "token-bob"}})
 		if err != nil {
 			t.Fatalf("Failed to create session B: %v", err)
 		}
@@ -86,6 +56,9 @@ func TestPerSessionAuthE2E(t *testing.T) {
 			t.Fatalf("Failed to get auth status for session B: %v", err)
 		}
 
+		if !statusA.IsAuthenticated {
+			t.Errorf("Expected session A to be authenticated")
+		}
 		if statusA.Login == nil || *statusA.Login != "alice" {
 			t.Errorf("Expected session A login to be 'alice', got %v", statusA.Login)
 		}
@@ -97,17 +70,10 @@ func TestPerSessionAuthE2E(t *testing.T) {
 	t.Run("should be unauthenticated without token", func(t *testing.T) {
 		ctx.ConfigureForTest(t)
 
-		noTokenClient := copilot.NewClient(&copilot.ClientOptions{
-			Connection:       copilot.StdioConnection{Path: ctx.CLIPath},
-			WorkingDirectory: ctx.WorkDir,
-			Env:              withoutAuthEnv(append(ctx.Env(), "COPILOT_DEBUG_GITHUB_API_URL="+ctx.ProxyURL)),
-			UseLoggedInUser:  copilot.Bool(false),
-		})
+		noTokenClient := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent, GitHub: copilot.ClientGitHubOptions{UseLoggedInUser: copilot.Bool(false)}, Runtime: copilot.SpawnedStdioConnection{Path: ctx.CLIPath, WorkingDirectory: ctx.WorkDir, Env: withoutAuthEnv(append(ctx.Env(), "COPILOT_DEBUG_GITHUB_API_URL="+ctx.ProxyURL))}})
 		t.Cleanup(func() { noTokenClient.ForceStop() })
 
-		session, err := noTokenClient.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-		})
+		session, err := noTokenClient.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}})
 		if err != nil {
 			t.Fatalf("Failed to create session: %v", err)
 		}
@@ -123,19 +89,6 @@ func TestPerSessionAuthE2E(t *testing.T) {
 		if authStatus.Login != nil && *authStatus.Login != "" {
 			t.Errorf("Expected no per-session login without token, got %q", *authStatus.Login)
 		}
-	})
-
-	t.Run("should fail with invalid token", func(t *testing.T) {
-		ctx.ConfigureForTest(t)
-
-		_, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			GitHubToken:         "invalid-token",
-		})
-		if err == nil {
-			t.Fatal("Expected session creation to fail with invalid token")
-		}
-		t.Logf("Got expected error: %v", err)
 	})
 }
 

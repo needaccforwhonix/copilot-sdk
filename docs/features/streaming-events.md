@@ -4,7 +4,7 @@ Every action the Copilot agent takes—thinking, writing code, running tools—i
 
 ## Overview
 
-When `streaming: true` is set on a session, the SDK emits **ephemeral** events in real time (deltas, progress updates) alongside **persisted** events (complete messages, tool results). All events share a common envelope and carry a `data` payload whose shape depends on the event `type`.
+When `events.streaming` is set to `true` on a session, the SDK emits **ephemeral** events in real time (deltas, progress updates) alongside **persisted** events (complete messages, tool results). All events share a common envelope and carry a `data` payload whose shape depends on the event `type`.
 
 ```mermaid
 sequenceDiagram
@@ -57,6 +57,7 @@ Every session event, regardless of type, includes these fields:
 | `timestamp` | `string` (ISO 8601) | When the event was created |
 | `parentId` | `string \| null` | ID of the most recent persisted event when this event was emitted; `null` if there was none yet |
 | `agentId` | `string?` | Sub-agent instance ID for sub-agent-originated events; absent for root/main agent and session-level events |
+| `occurredAt` | `string?` (ISO 8601) | When the event happened, on a copy recorded later, such as a sub-agent's event forwarded to its parent; `timestamp` is then when the copy was recorded |
 | `ephemeral` | `boolean?` | `true` for transient events; absent or `false` for persisted events |
 | `type` | `string` | Event type discriminator (see tables below) |
 | `data` | `object` | Event-specific payload |
@@ -119,19 +120,23 @@ package main
 import (
 	"context"
 	"fmt"
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 func main() {
 	ctx := context.Background()
-	client := copilot.NewClient(nil)
+	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 
-	session, _ := client.CreateSession(ctx, &copilot.SessionConfig{
-		Model:     "auto",
-		Streaming: copilot.Bool(true),
-		OnPermissionRequest: func(req copilot.PermissionRequest, inv copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
-			return &rpc.PermissionDecisionApproveOnce{}, nil
+	session, _ := client.CreateSession(ctx, &copilot.CreateSessionOptions{
+		Model: "auto",
+		Events: copilot.SessionEventOptions{
+			Streaming: copilot.Bool(true),
+		},
+		Permissions: copilot.SessionPermissionOptions{
+			OnRequest: func(req copilot.PermissionRequest, inv copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
+				return &rpc.PermissionDecisionApproveOnce{}, nil
+			},
 		},
 	})
 
@@ -175,8 +180,8 @@ session.On<SessionEvent>(evt =>
 
 <!-- docs-validate: hidden -->
 ```java
-import com.github.copilot.*;
-import com.github.copilot.generated.*;
+import com.microsoft.copilot.*;
+import com.microsoft.copilot.generated.*;
 
 public class SubscribingToEventsExample {
     static void subscribe(CopilotSession session) {
@@ -220,13 +225,14 @@ A session can emit events before its create or resume call returns. The agent ma
 > **(Rust)** `Client::prepare_session` and `Client::prepare_resume_session` return a `PreparedSession` that owns the session's event channel before any protocol activity happens. Subscribe first, then call `start()`.
 
 ```rust
-use github_copilot_sdk::{Client, SessionConfig};
+use copilot_sdk::{Client, CreateSessionOptions};
 
 async fn create_without_missing_startup_events(
     client: &Client,
-) -> Result<(), github_copilot_sdk::Error> {
+) -> Result<(), copilot_sdk::Error> {
     let prepared = client.prepare_session(
-        SessionConfig::default().with_event_buffer_capacity(2048),
+        CreateSessionOptions::default()
+            .with_events(|__sdk_group| __sdk_group.with_buffer_capacity(2048)),
     )?;
 
     // Installed before any wire activity: nothing is dropped for lack of a receiver.
@@ -243,7 +249,7 @@ async fn create_without_missing_startup_events(
 }
 ```
 
-`prepare_*` is synchronous and inert: it validates the buffer capacity, allocates a local channel, and does nothing else. No session is registered and nothing reaches the CLI until `start()` is first polled. Dropping a prepared session that was never started leaves no state behind and closes its subscriptions; dropping the `start()` future cancels the in-flight startup and unregisters the session, so a retry with the same session ID succeeds. Cleanup is scoped to the exact registration the abandoned startup owned, so it cannot evict a retry that has already taken over the same session ID.
+`prepare_*` is synchronous and inert: it validates the buffer capacity, allocates a local channel, and does nothing else. No session is registered and nothing reaches the runtime until `start()` is first polled. Dropping a prepared session that was never started leaves no state behind and closes its subscriptions; dropping the `start()` future cancels the in-flight startup and unregisters the session, so a retry with the same session ID succeeds. Cleanup is scoped to the exact registration the abandoned startup owned, so it cannot evict a retry that has already taken over the same session ID.
 
 Startup buffering is worth planning for:
 
@@ -262,7 +268,7 @@ Sub-agent events share the parent session stream and include envelope-level `age
 <summary><strong>TypeScript</strong></summary>
 
 ```typescript
-import type { CopilotSession } from "@github/copilot-sdk";
+import type { CopilotSession } from "@microsoft/copilot-sdk";
 
 export function subscribeParentResponse(session: CopilotSession): void {
     session.on("assistant.message_delta", (event) => {
@@ -304,7 +310,7 @@ package example
 import (
 	"fmt"
 
-	copilot "github.com/github/copilot-sdk/go"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
 )
 
 func subscribeParentResponse(session *copilot.Session) {
@@ -327,7 +333,7 @@ func subscribeParentResponse(session *copilot.Session) {
 
 ```csharp
 using System;
-using GitHub.Copilot;
+using Microsoft.Copilot;
 
 static class ParentAgentResponseExample
 {
@@ -350,8 +356,8 @@ static class ParentAgentResponseExample
 <summary><strong>Java</strong></summary>
 
 ```java
-import com.github.copilot.CopilotSession;
-import com.github.copilot.generated.AssistantMessageDeltaEvent;
+import com.microsoft.copilot.CopilotSession;
+import com.microsoft.copilot.generated.AssistantMessageDeltaEvent;
 
 final class ParentAgentResponseExample {
     static void subscribeParentResponse(CopilotSession session) {
@@ -370,7 +376,7 @@ final class ParentAgentResponseExample {
 <summary><strong>Rust</strong></summary>
 
 ```rust
-use github_copilot_sdk::session::Session;
+use copilot_sdk::session::Session;
 
 async fn subscribe_parent_response(session: &Session) {
     let mut events = session.subscribe();
@@ -402,6 +408,7 @@ Emitted when the agent begins processing a turn.
 | `agentMode` | `"interactive" \| "plan" \| "autopilot"` | | Agent mode whose tools this turn was offered; absent on historical events and sub-agent turns |
 | `model` | `string` | | Model identifier used for this turn, when known |
 | `parentToolCallId` | `string` | | Parent task tool call ID when this turn belongs to a sub-agent |
+| `toolTurnBudget` | `ToolTurnBudget` | | Internal replay metadata for the active request's logical model-turn limit and usage |
 
 ### `assistant.intent`
 
@@ -428,6 +435,7 @@ Ephemeral. Incremental chunk of the model's extended thinking, streamed in real 
 |------------|------|----------|-------------|
 | `reasoningId` | `string` | ✅ | Matches the corresponding `assistant.reasoning` event |
 | `deltaContent` | `string` | ✅ | Text chunk to append to reasoning content |
+| `fusion` | `FusionAttribution` | | Experimental. HydraFusion phase attribution; present without a `commitId` while a staged phase streams provisional reasoning that may still be discarded. Its `turnId` names the phase's turn, matching the `turnId` of the completed `assistant.reasoning` |
 
 ### `assistant.message`
 
@@ -440,11 +448,13 @@ The assistant's complete response for this LLM call. May include tool invocation
 | `toolRequests` | `ToolRequest[]` | | Tool calls the assistant wants to make (see below) |
 | `reasoningOpaque` | `string` | | Encrypted extended thinking (Anthropic models); session-bound |
 | `reasoningText` | `string` | | Readable reasoning text from extended thinking |
-| `encryptedContent` | `string` | | Encrypted reasoning content (OpenAI models); session-bound |
+| `encryptedContent` | `string` | | **Deprecated.** Older events can contain this field; new events omit it |
+| `reasoningBlocks` | `AssistantMessageReasoningBlocks` | | Experimental. For `provider: "openai-responses"`, reasoning items in `blocks` can contain `encrypted_content` |
 | `phase` | `string` | | Generation phase (e.g., `"thinking"` vs `"response"`) |
-| `outputTokens` | `number` | | Actual output token count from the API response |
+| `outputTokens` | `number` | | Output tokens this message adds to replayed context, for token accounting. Use `assistant.usage` for billed usage |
 | `interactionId` | `string` | | CAPI interaction ID for telemetry |
-| `parentToolCallId` | `string` | | Deprecated. Use envelope-level `agentId` for sub-agent attribution |
+
+If your SDK's event decoder does not expose `reasoningBlocks`, its typed callback cannot read the ciphertext from new events. In .NET, explicitly referencing `AssistantMessageReasoningBlocks` raises the `MCPSDK001` experimental diagnostic. For readable reasoning, use `reasoningText` instead.
 
 **`ToolRequest` fields:**
 
@@ -463,7 +473,7 @@ Ephemeral. Incremental chunk of the assistant's text response, streamed in real 
 |------------|------|----------|-------------|
 | `messageId` | `string` | ✅ | Matches the corresponding `assistant.message` event |
 | `deltaContent` | `string` | ✅ | Text chunk to append to the message |
-| `parentToolCallId` | `string` | | Deprecated. Use envelope-level `agentId` for sub-agent attribution |
+| `fusion` | `FusionAttribution` | | Experimental. HydraFusion phase attribution; present without a `commitId` while a staged phase streams provisional text that may still be discarded. Its `turnId` names the phase's turn, matching the `turnId` of the completed `assistant.message` |
 
 ### `assistant.turn_end`
 
@@ -485,7 +495,7 @@ Ephemeral. Token usage and cost information for an individual API call.
 | `inputTokens` | `number` | | Total input tokens for this call, including `cacheReadTokens` and `cacheWriteTokens` |
 | `outputTokens` | `number` | | Output tokens produced |
 | `reasoningTokens` | `number` | | Output tokens used for reasoning/chain-of-thought (subset of `outputTokens`) |
-| `cacheReadTokens` | `number` | | Tokens read from prompt cache (subset of `inputTokens`) |
+| `cacheReadTokens` | `number` | | Tokens read from prompt cache (subset of `inputTokens`). On Chat Completions and Responses calls, absent when the provider did not report cache reads, and a reported `0` means it read none; Anthropic Messages and Gemini Interactions calls report `0` when the provider did not report them |
 | `cacheWriteTokens` | `number` | | Tokens written to prompt cache (subset of `inputTokens`) |
 | `cacheExpiresAt` | `string` | | ISO 8601 timestamp when the prompt cache for this model call expires |
 | `contentFilterTriggered` | `boolean` | | Whether the response was blocked or truncated by content filtering (`finish_reason === 'content_filter'`) |
@@ -495,12 +505,11 @@ Ephemeral. Token usage and cost information for an individual API call.
 | `timeToFirstTokenMs` | `number` | | Time from request dispatch to first token received (streaming latency) |
 | `interTokenLatencyMs` | `number` | | Average latency between consecutive tokens (streaming throughput) |
 | `reasoningEffort` | `string` | | Reasoning effort level used for this call (e.g., `"low"`, `"medium"`, `"high"`) |
-| `initiator` | `string` | | What triggered this call (e.g., `"sub-agent"`); absent for user-initiated |
+| `initiator` | `string` | | What triggered this call: `"user"` for a request that carries a user prompt, `"agent"` for an agent-driven request such as the follow-up after a tool result, or the delegating caller (e.g., `"sub-agent"`, `"mcp-sampling"`) |
 | `apiCallId` | `string` | | Completion ID from the provider (e.g., `chatcmpl-abc123`) |
 | `serviceRequestId` | `string` | | Copilot service request ID (`x-copilot-service-request-id`) for CAPI log correlation |
-| `apiEndpoint` | `"/chat/completions" \| "/v1/messages" \| "/responses" \| "ws:/responses"` | | API endpoint used for the model call; useful for observability and cost attribution. `ws:/responses` is the websocket variant of the responses API |
+| `apiEndpoint` | `"/chat/completions" \| "/v1/messages" \| "/responses" \| "ws:/responses" \| "/interactions"` | | API endpoint used for the model call; useful for observability and cost attribution. `ws:/responses` is the websocket variant of the responses API; `/interactions` is the native Gemini Interactions API, served by CAPI or by a BYOK `google` provider |
 | `providerCallId` | `string` | | GitHub request tracing ID (`x-github-request-id`) |
-| `parentToolCallId` | `string` | | Deprecated. Use envelope-level `agentId` for sub-agent attribution |
 | `quotaSnapshots` | `Record<string, QuotaSnapshot>` | | Per-quota resource usage, keyed by quota identifier |
 | `copilotUsage` | `CopilotUsage` | | Itemized token cost breakdown from the API |
 
@@ -518,7 +527,7 @@ These events track the full lifecycle of each tool invocation—from the model r
 
 ### `tool.execution_start`
 
-Emitted when a tool begins executing. MCP identity: `mcpConfigServerName ?? mcpServerName` (legacy-compatible).
+Emitted for each tool call the model requests, when its response arrives and before the tool runs. Permission is checked after this event, so it doesn't mean the call is approved: a call that needs approval emits `permission.requested` next, and a denied call ends with a `tool.execution_complete` whose `success` is `false`. This order is the same for built-in, custom and MCP tools. The exception is a tool from an extension that hasn't started yet ([request-driven activation](../../nodejs/docs/extensions.md#opting-into-request-driven-activation)). Its `tool.execution_start` is held while permission is requested. It's emitted after approval, once the extension starts, or just before its `tool.execution_complete` if the call fails, for example when permission is denied. Don't wait for `tool.execution_start` before answering a `permission.requested`. MCP identity: `mcpConfigServerName ?? mcpServerName` (legacy-compatible).
 
 | Data Field | Type | Required | Description |
 |------------|------|----------|-------------|
@@ -528,16 +537,6 @@ Emitted when a tool begins executing. MCP identity: `mcpConfigServerName ?? mcpS
 | `mcpServerName` | `string` | | Configured MCP server key |
 | `mcpServerDisplayName` | `string` | | Explicit display label; otherwise display `mcpServerName` |
 | `mcpToolName` | `string` | | Original tool name on the MCP server |
-| `parentToolCallId` | `string` | | Deprecated. Use envelope-level `agentId` for sub-agent attribution |
-
-### `tool.execution_partial_result`
-
-Deprecated. Use `tool.shell_output` for live terminal output. This ephemeral event remains emitted alongside the replacement during migration; subscribe to only one representation to avoid displaying the same output twice.
-
-| Data Field | Type | Required | Description |
-|------------|------|----------|-------------|
-| `toolCallId` | `string` | ✅ | Matches the corresponding `tool.execution_start` |
-| `partialOutput` | `string` | ✅ | Bounded, cumulative replacement snapshot with stdout and stderr merged; not an append-only chunk |
 
 ### `tool.shell_output`
 
@@ -581,7 +580,6 @@ Emitted when a tool finishes executing—successfully or with an error.
 | `result` | `Result` | | Present on success. On failure, present when the tool returned content with its error, or when the text sent to the LLM differs from `error.message`; `content` is then that text |
 | `error` | `{ message, code? }` | | Present on failure |
 | `toolTelemetry` | `object` | | Tool-specific telemetry (e.g., CodeQL check counts) |
-| `parentToolCallId` | `string` | | Deprecated. Use envelope-level `agentId` for sub-agent attribution |
 
 **`Result` fields:**
 
@@ -619,10 +617,14 @@ An error occurred during session processing.
 | Data Field | Type | Required | Description |
 |------------|------|----------|-------------|
 | `errorType` | `string` | ✅ | Error category (e.g., `"authentication"`, `"quota"`, `"rate_limit"`) |
+| `errorCode` | `string` | | Fine-grained classification, an extensible string (e.g., `"no_account"` when the session has no account to send with, `"rate_limited"`, `"empty_turn"`) |
 | `message` | `string` | ✅ | Human-readable error message |
+| `remediation` | `string` | | Action the user must take to recover, when the runtime knows one (e.g., `"sign_in"`) |
 | `stack` | `string` | | Error stack trace |
 | `statusCode` | `number` | | HTTP status code from the upstream request |
 | `providerCallId` | `string` | | GitHub request tracing ID for server-side log correlation |
+
+When a non-cancelled accepted user turn ends without visible output or another session error, the runtime emits `errorType: "query"` with `errorCode: "empty_turn"`. If static system messages and tool definitions exceed the model's context budget, the code is `"static_context_blocked"` instead. Use these codes to distinguish the conditions without parsing `message`. The static-context-blocked message does not suggest retrying the same turn.
 
 ### `session.compaction_start`
 
@@ -687,7 +689,7 @@ Session limits changed for the current accounting window. A `null` `sessionLimit
 | Data Field | Type | Required | Description |
 |------------|------|----------|-------------|
 | `sessionLimits` | `SessionLimitsConfig \| null` | ✅ | Current session limits, or `null` when no limits are active |
-| `sessionLimits.maxAiCredits` | `number` | | Maximum AI Credits allowed across the session's current accounting window |
+| `sessionLimits.maxAiCredits` | `number` | | Maximum AI Credits allowed across the session's current accounting window. When setting a limit, the value must be at least 30 and greater than the AI Credits the session has already used |
 
 ### `session.usage_checkpoint`
 
@@ -721,6 +723,24 @@ The session has ended.
 | `modelMetrics` | `Record<string, ModelMetric>` | ✅ | Per-model usage breakdown |
 | `currentModel` | `string` | | Model selected at shutdown time |
 
+### `session.mcp_servers_loaded`
+
+Ephemeral. A snapshot of the MCP servers visible to the session, emitted when they finish loading or reloading: during local turn preparation, after a plugin change, or after an MCP configuration refresh. It carries no message or turn ID. Servers that policy filters out are left out, except managed servers, which stay listed with `status: "stopped"`. See [Events around a sent message](#events-around-a-sent-message).
+
+| Data Field | Type | Required | Description |
+|------------|------|----------|-------------|
+| `servers` | `McpServersLoadedServer[]` | ✅ | One entry per visible server: `name`, `status`, `source?`, `displayName?`, `error?`, `serverMetadata?` |
+
+### `session.mcp_server_status_changed`
+
+Ephemeral. One MCP server's connection status changed. It can arrive at any time, independent of a send.
+
+| Data Field | Type | Required | Description |
+|------------|------|----------|-------------|
+| `serverName` | `string` | ✅ | Name of the server whose status changed |
+| `status` | `McpServerStatus` | ✅ | `"connected"`, `"failed"`, `"needs-auth"`, `"pending"`, `"disabled"`, `"stopped"` or `"not_configured"` |
+| `error` | `string` | | Error message when the server entered a failed state |
+
 ## Permission and user input events
 
 These events are emitted when the agent needs approval or input from the user before continuing.
@@ -729,16 +749,19 @@ These events are emitted when the agent needs approval or input from the user be
 
 The agent needs permission to perform an action (run a command, write a file, etc.).
 
+For a tool call, the request is made while the tool executes, so it usually arrives after that call's `tool.execution_start`. A tool from an extension that hasn't started yet asks for permission before its `tool.execution_start` (see [`tool.execution_start`](#toolexecution_start)). Use `permissionRequest.toolCallId` to match a request to its call, and don't require a prior start. A call can raise more than one request. A call that an approval rule or the session's mode already allows normally gets no `permission.requested`. A request the runtime already decided, through a `permissionRequest` hook or an automatic assisted-mode decision, is still reported as a `permission.requested` with `resolvedByHook: true`, followed immediately by its `permission.completed`. Don't prompt for or respond to it: it isn't pending, and SDK permission handlers aren't called for it.
+
 | Data Field | Type | Required | Description |
 |------------|------|----------|-------------|
-| `requestId` | `string` | ✅ | Pass this as the `requestId` of the `session.permissions.handlePendingPermissionRequest` RPC to respond |
+| `requestId` | `string` | ✅ | Pass this as the `requestId` of the `session.permissions.handlePendingPermissionRequest` RPC to respond, unless `resolvedByHook` is `true` |
 | `permissionRequest` | `PermissionRequest` | ✅ | Details of the permission being requested |
+| `resolvedByHook` | `boolean` | | When `true`, the request is already decided and needs no prompt or response |
 
 The `permissionRequest` is a discriminated union on `kind`:
 
 | `kind` | Key Fields | Description |
 |--------|------------|-------------|
-| `"shell"` | `fullCommandText`, `intention`, `commands[]`, `possiblePaths[]` | Execute a shell command |
+| `"shell"` | `fullCommandText`, `intention`, `commands[]`, `possiblePaths[]`, `readOnly?` | Execute a shell command |
 | `"write"` | `fileName`, `diff`, `intention`, `newFileContents?`, `fileEdits?` | Write/modify a file |
 | `"read"` | `path`, `intention` | Read a file or directory |
 | `"mcp"` | `serverName`, `toolName`, `toolTitle`, `args?`, `readOnly` | Call an MCP tool |
@@ -747,6 +770,8 @@ The `permissionRequest` is a discriminated union on `kind`:
 | `"custom-tool"` | `toolName`, `toolDescription`, `args?` | Call a custom tool |
 
 All `kind` variants also include an optional `toolCallId` linking back to the tool call that triggered the request.
+
+A `"shell"` request with `readOnly: true` is one the runtime classifies as read-only and would otherwise have run without asking. The runtime asks the permission handler so the host can apply its own policy, for example approving it without a prompt. Hosts that set `approveAllReadPermissionRequests` are not asked about such commands.
 
 Write requests can also include `fileEdits` in both `permissionRequest` and `promptRequest`. Each entry contains an optional `before` and `after` snapshot, each with an absolute `path` in the session filesystem namespace and complete UTF-8 `content`. A missing `before` means creation; a missing `after` means deletion. An empty `content` string represents an empty file, not an unavailable preview. A move can have different paths on its two sides. When a move overwrites an existing destination, separate entries describe the source deletion and destination replacement.
 
@@ -760,6 +785,7 @@ A permission request was resolved.
 |------------|------|----------|-------------|
 | `requestId` | `string` | ✅ | Matches the corresponding `permission.requested` |
 | `result.kind` | `string` | ✅ | One of: `"approved"`, `"denied-by-rules"`, `"denied-interactively-by-user"`, `"denied-no-approval-rule-and-could-not-request-from-user"`, `"denied-by-content-exclusion-policy"` |
+| `decisionSource` | `string` | | Who decided: `"human_response"`, `"assisted_approval"`, `"host_policy"` or `"unattended_fallback"`. Sessions recorded by older runtimes may also contain the historical value `"authorization_carry_forward"`, which current runtimes no longer produce. Read this, not `result.kind`, to tell a person's decision from an automatic one: the Assisted Permissions judge's denials are also saved as `"denied-interactively-by-user"`. Treat an absent value as not a person's decision. |
 
 ### `user_input.requested`
 
@@ -772,6 +798,7 @@ Ephemeral. The agent is asking the user a question.
 | `choices` | `string[]` | | Predefined choices for the user |
 | `allowFreeform` | `boolean` | | Whether free-form text input is allowed |
 | `toolCallId` | `string` | | The tool call that asked the question, for correlating the request with it |
+| `imageAttachmentConstraints` | `object` | | Advertises image answers with `allowedMimeTypes`, `maxCount`, and `maxBytesPerImage`; absent means images are unsupported |
 
 ### `user_input.completed`
 
@@ -782,6 +809,7 @@ Ephemeral. A user input request was resolved.
 | `requestId` | `string` | ✅ | Matches the corresponding `user_input.requested` |
 | `answer` | `string` | | The user's answer |
 | `wasFreeform` | `boolean` | | Whether the answer was typed as free-form text rather than selected from `choices` |
+| `attachments` | `object[]` | | Optional images with `type: "image"`, padded base64 `data`, `mimeType`, and optional `displayName` and `description`; image-only answers use `answer: ""` and `wasFreeform: true` |
 
 ### `elicitation.requested`
 
@@ -797,6 +825,7 @@ Ephemeral. The agent needs input from the user, either as structured form fields
 | `elicitationSource` | `string` | | The MCP server that initiated the request; absent when the agent initiated it |
 | `elicitationSourceDisplayName` | `string` | | Display label for a connector-owned MCP server; `elicitationSource` remains its identity |
 | `toolCallId` | `string` | | The tool call that triggered the request, for correlating the request with it |
+| `_meta` | `Record<string, JsonValue>` | | Optional extension metadata; only built-in `ask_user` advertises image constraints and eligible field names under `github.com/copilot/ask-user-images` version 1. Images also require a supported local SDK transport; this is not an MCP image-response standard |
 
 ### `elicitation.completed`
 
@@ -807,6 +836,7 @@ Ephemeral. An elicitation request was resolved.
 | `requestId` | `string` | ✅ | Matches the corresponding `elicitation.requested` |
 | `action` | `"accept" \| "decline" \| "cancel"` | | The user's choice: submitted the form, explicitly refused, or dismissed |
 | `content` | `Record<string, JsonValue>` | | The submitted form values when `action` is `"accept"`; keys match the `requestedSchema` fields |
+| `_meta` | `Record<string, JsonValue>` | | Optional extension metadata; negotiated built-in image answers retain per-field attachment descriptors without inline bytes. Original images remain in canonical tool results |
 
 ## Sub-agent and skill events
 
@@ -901,6 +931,10 @@ The user sent a message. Recorded for the session timeline.
 | `agentMode` | `string` | | Agent mode: `"interactive"`, `"plan"`, `"autopilot"`, or `"shell"` |
 | `interactionId` | `string` | | CAPI interaction ID |
 
+### `pending_messages.modified`
+
+Ephemeral. The session's pending message queue changed: a message was queued, taken off the queue to run, or removed. **Data payload is empty (`{}`)**; call `session.rpc.queue.pendingItems()` (experimental) to read the queue.
+
 ### `system.message`
 
 A system or developer prompt was injected into the conversation.
@@ -979,7 +1013,7 @@ Ephemeral. A queued command was resolved.
 
 ### `session_limits_exhausted.requested`
 
-Ephemeral. The current session budget was exhausted and the runtime needs a user decision before continuing.
+Ephemeral. The session budget is used up, or 10% or less of it remains and the next model call would be the session's final call without tools; the runtime needs a user decision before continuing.
 
 | Data Field | Type | Required | Description |
 |------------|------|----------|-------------|
@@ -1012,9 +1046,9 @@ assistant.turn_start          → Turn begins
 ├── assistant.usage           → Token usage for this API call (ephemeral)
 │
 ├── [If tools were requested:]
-│   ├── permission.requested  → Needs user approval
+│   ├── tool.execution_start  → Tool call announced (not yet approved; held until approval for an unstarted extension's tool)
+│   ├── permission.requested  → Needs user approval (when no rule or mode allows it)
 │   ├── permission.completed  → Approval result
-│   ├── tool.execution_start  → Tool begins
 │   ├── tool.shell_output              → Stream-tagged terminal output (ephemeral, repeated)
 │   ├── tool.execution_progress        → Progress updates (ephemeral, repeated)
 │   ├── tool.execution_complete        → Tool finished
@@ -1024,6 +1058,17 @@ assistant.turn_start          → Turn begins
 assistant.turn_end            → Turn complete
 session.idle                  → Ready for next message (ephemeral)
 ```
+
+### Events around a sent message
+
+For a normal local send that starts a turn, `user.message` arrives before that turn's `assistant.turn_start`. A steering send (`mode: "immediate"` while a turn is running) joins the turn already in progress, so its `user.message` can arrive after that turn's `assistant.turn_start`.
+
+- **MCP snapshots are optional.** When local turn preparation emits `session.mcp_servers_loaded`, it comes before that turn's `user.message`. A send may have no snapshot, and a plugin change or MCP configuration refresh can emit one with no send. The event carries no message or turn ID, so don't wait for it or treat it as a sign that tools are ready.
+- **MCP status changes are independent of sends.** `session.mcp_server_status_changed` can arrive at any time, including during a turn.
+- **`pending_messages.modified` is a hint to refresh the queue,** not a log of transitions. Its payload is empty, and one send can produce more than one.
+- **A turn can fail after `send()` returns.** `send()` can return a message ID before the turn's preparation runs. A later failure surfaces as `session.error`, possibly with no `user.message`.
+
+These three events are ephemeral and are not replayed on resume. Where supported, read the current state with `session.rpc.mcp.list()` and `session.rpc.queue.pendingItems()` (both experimental) instead of rebuilding it from events. For queueing and steering, see [Steering and queueing](./steering-and-queueing.md).
 
 ## Documented event types at a glance
 
@@ -1039,15 +1084,14 @@ This table lists every event type documented on this page with its key `data` pa
 | `assistant.message` | | Assistant | `messageId`, `content`, `toolRequests?`, `outputTokens?`, `phase?` |
 | `assistant.message_delta` | ✅ | Assistant | `messageId`, `deltaContent` |
 | `assistant.turn_end` | | Assistant | `turnId` |
-| `assistant.usage` | ✅ | Assistant | `model`, `apiEndpoint?`, `inputTokens?`, `outputTokens?`, `cost?`, `duration?` |
+| `assistant.usage` | ✅ | Assistant | `model`, `apiEndpoint?`, `inputTokens?`, `outputTokens?`, `cacheReadTokens?`, `cacheWriteTokens?`, `cost?`, `duration?` |
 | `tool.user_requested` | | Tool | `toolCallId`, `toolName`, `arguments?` |
 | `tool.execution_start` | | Tool | `toolCallId`, `toolName`, `arguments?`, `mcpServerName?`, `mcpServerDisplayName?` |
-| `tool.execution_partial_result` | ✅ | Tool | `toolCallId`, `partialOutput` |
 | `tool.shell_output` | ✅ | Tool | `toolCallId`, `text`, `stream?`, `sequence` |
 | `tool.execution_progress` | ✅ | Tool | `toolCallId`, `progressMessage` |
 | `tool.execution_complete` | | Tool | `toolCallId`, `success`, `result?`, `error?` |
 | `session.idle` | ✅ | Session | `aborted?`, `mode?` |
-| `session.error` | | Session | `errorType`, `message`, `statusCode?` |
+| `session.error` | | Session | `errorType`, `errorCode?`, `message`, `statusCode?` |
 | `session.compaction_start` | | Session | *(empty)* |
 | `session.compaction_complete` | | Session | `success`, `preCompactionTokens?`, `summaryContent?` |
 | `session.title_changed` | ✅ | Session | `title` |
@@ -1057,6 +1101,9 @@ This table lists every event type documented on this page with its key `data` pa
 | `session.usage_checkpoint` | | Session | `totalNanoAiu`, `totalPremiumRequests?` |
 | `session.task_complete` | | Session | `summary?` |
 | `session.shutdown` | | Session | `shutdownType`, `codeChanges`, `modelMetrics` |
+| `session.mcp_servers_loaded` | ✅ | Session | `servers` |
+| `session.mcp_server_status_changed` | ✅ | Session | `serverName`, `status`, `error?` |
+| `pending_messages.modified` | ✅ | Queue | *(empty)* |
 | `permission.requested` | | Permission | `requestId`, `permissionRequest` |
 | `permission.completed` | | Permission | `requestId`, `result.kind` |
 | `user_input.requested` | ✅ | User Input | `requestId`, `question`, `choices?` |

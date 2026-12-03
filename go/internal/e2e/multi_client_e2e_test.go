@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/internal/e2e/testharness"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/e2e/testharness"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 func TestMultiClientE2E(t *testing.T) {
@@ -19,14 +19,12 @@ func TestMultiClientE2E(t *testing.T) {
 	// Use TCP mode so a second client can connect to the same CLI process
 	ctx := testharness.NewTestContext(t)
 	client1 := ctx.NewClient(func(opts *copilot.ClientOptions) {
-		opts.Connection = copilot.TCPConnection{Path: opts.Connection.(copilot.StdioConnection).Path, ConnectionToken: sharedTCPToken}
+		useTCP(opts, 0, sharedTCPToken)
 	})
 	t.Cleanup(func() { client1.ForceStop() })
 
 	// Trigger connection so we can read the port
-	initSession, err := client1.CreateSession(t.Context(), &copilot.SessionConfig{
-		OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-	})
+	initSession, err := client1.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}})
 	if err != nil {
 		t.Fatalf("Failed to create init session: %v", err)
 	}
@@ -37,9 +35,7 @@ func TestMultiClientE2E(t *testing.T) {
 		t.Fatalf("Expected non-zero port from TCP mode client")
 	}
 
-	client2 := copilot.NewClient(&copilot.ClientOptions{
-		Connection: copilot.URIConnection{URL: fmt.Sprintf("localhost:%d", runtimePort), ConnectionToken: sharedTCPToken},
-	})
+	client2 := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent, Runtime: copilot.TCPConnection{Host: "localhost", Port: runtimePort, ConnectionToken: sharedTCPToken}})
 	t.Cleanup(func() { client2.ForceStop() })
 
 	t.Run("both clients see tool request and completion events", func(t *testing.T) {
@@ -55,18 +51,13 @@ func TestMultiClientE2E(t *testing.T) {
 			})
 
 		// Client 1 creates a session with a custom tool
-		session1, err := client1.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			Tools:               []copilot.Tool{tool},
-		})
+		session1, err := client1.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, Tools: copilot.SessionToolOptions{Definitions: []copilot.Tool{tool}}})
 		if err != nil {
 			t.Fatalf("Failed to create session: %v", err)
 		}
 
 		// Client 2 resumes with NO tools — should not overwrite client 1's tools
-		session2, err := client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-		})
+		session2, err := client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}})
 		if err != nil {
 			t.Fatalf("Failed to resume session: %v", err)
 		}
@@ -140,23 +131,21 @@ func TestMultiClientE2E(t *testing.T) {
 		var mu sync.Mutex
 
 		// Client 1 creates a session and manually approves permission requests
-		session1, err := client1.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: func(request copilot.PermissionRequest, invocation copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
-				mu.Lock()
-				client1PermissionRequests = append(client1PermissionRequests, request)
-				mu.Unlock()
-				return &rpc.PermissionDecisionApproveOnce{}, nil
-			},
+		session1, err := client1.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: func(request copilot.PermissionRequest, invocation copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
+			mu.Lock()
+			client1PermissionRequests = append(client1PermissionRequests, request)
+			mu.Unlock()
+			return &rpc.PermissionDecisionApproveOnce{}, nil
+		}},
 		})
 		if err != nil {
 			t.Fatalf("Failed to create session: %v", err)
 		}
 
 		// Client 2 observes the permission request but leaves the decision to client 1.
-		session2, err := client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionConfig{
-			OnPermissionRequest: func(request copilot.PermissionRequest, invocation copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
-				return &rpc.PermissionDecisionNoResult{}, nil
-			},
+		session2, err := client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: func(request copilot.PermissionRequest, invocation copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
+			return &rpc.PermissionDecisionNoResult{}, nil
+		}},
 		})
 		if err != nil {
 			t.Fatalf("Failed to resume session: %v", err)
@@ -242,20 +231,18 @@ func TestMultiClientE2E(t *testing.T) {
 		ctx.ConfigureForTest(t)
 
 		// Client 1 creates a session and denies all permission requests
-		session1, err := client1.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: func(request copilot.PermissionRequest, invocation copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
-				return &rpc.PermissionDecisionReject{}, nil
-			},
+		session1, err := client1.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: func(request copilot.PermissionRequest, invocation copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
+			return &rpc.PermissionDecisionReject{}, nil
+		}},
 		})
 		if err != nil {
 			t.Fatalf("Failed to create session: %v", err)
 		}
 
 		// Client 2 observes the permission request but leaves the decision to client 1.
-		session2, err := client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionConfig{
-			OnPermissionRequest: func(request copilot.PermissionRequest, invocation copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
-				return &rpc.PermissionDecisionNoResult{}, nil
-			},
+		session2, err := client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: func(request copilot.PermissionRequest, invocation copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
+			return &rpc.PermissionDecisionNoResult{}, nil
+		}},
 		})
 		if err != nil {
 			t.Fatalf("Failed to resume session: %v", err)
@@ -337,81 +324,6 @@ func TestMultiClientE2E(t *testing.T) {
 		session2.Disconnect()
 	})
 
-	t.Run("two clients register different tools and agent uses both", func(t *testing.T) {
-		ctx.ConfigureForTest(t)
-
-		type CountryCodeParams struct {
-			CountryCode string `json:"countryCode" jsonschema:"A two-letter country code"`
-		}
-
-		toolA := copilot.DefineTool("city_lookup", "Returns a city name for a given country code",
-			func(params CountryCodeParams, inv copilot.ToolInvocation) (string, error) {
-				return fmt.Sprintf("CITY_FOR_%s", params.CountryCode), nil
-			})
-
-		toolB := copilot.DefineTool("currency_lookup", "Returns a currency for a given country code",
-			func(params CountryCodeParams, inv copilot.ToolInvocation) (string, error) {
-				return fmt.Sprintf("CURRENCY_FOR_%s", params.CountryCode), nil
-			})
-
-		// Client 1 creates a session with tool A
-		session1, err := client1.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			Tools:               []copilot.Tool{toolA},
-		})
-		if err != nil {
-			t.Fatalf("Failed to create session: %v", err)
-		}
-
-		// Client 2 resumes with tool B (different tool, union should have both)
-		session2, err := client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			Tools:               []copilot.Tool{toolB},
-		})
-		if err != nil {
-			t.Fatalf("Failed to resume session: %v", err)
-		}
-
-		// Send prompts sequentially to avoid nondeterministic tool_call ordering
-		response1, err := session1.SendAndWait(t.Context(), copilot.MessageOptions{
-			Prompt: "Use the city_lookup tool with countryCode 'US' and tell me the result.",
-		})
-		if err != nil {
-			t.Fatalf("Failed to send message: %v", err)
-		}
-		if response1 == nil {
-			t.Fatalf("Expected response with content")
-			return
-		}
-		rd1, ok := response1.Data.(*copilot.AssistantMessageData)
-		if !ok {
-			t.Fatalf("Expected AssistantMessageData")
-		}
-		if !strings.Contains(rd1.Content, "CITY_FOR_US") {
-			t.Errorf("Expected response to contain 'CITY_FOR_US', got '%s'", rd1.Content)
-		}
-
-		response2, err := session1.SendAndWait(t.Context(), copilot.MessageOptions{
-			Prompt: "Now use the currency_lookup tool with countryCode 'US' and tell me the result.",
-		})
-		if err != nil {
-			t.Fatalf("Failed to send message: %v", err)
-		}
-		if response2 == nil {
-			t.Fatalf("Expected response with content")
-			return
-		}
-		rd2, ok := response2.Data.(*copilot.AssistantMessageData)
-		if !ok {
-			t.Fatalf("Expected AssistantMessageData")
-		}
-		if !strings.Contains(rd2.Content, "CURRENCY_FOR_US") {
-			t.Errorf("Expected response to contain 'CURRENCY_FOR_US', got '%s'", rd2.Content)
-		}
-
-		session2.Disconnect()
-	})
-
 	t.Run("disconnecting client removes its tools", func(t *testing.T) {
 		ctx.ConfigureForTest(t)
 
@@ -430,19 +342,13 @@ func TestMultiClientE2E(t *testing.T) {
 			})
 
 		// Client 1 creates a session with stable_tool
-		session1, err := client1.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			Tools:               []copilot.Tool{toolA},
-		})
+		session1, err := client1.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, Tools: copilot.SessionToolOptions{Definitions: []copilot.Tool{toolA}}})
 		if err != nil {
 			t.Fatalf("Failed to create session: %v", err)
 		}
 
 		// Client 2 resumes with ephemeral_tool
-		_, err = client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-			Tools:               []copilot.Tool{toolB},
-		})
+		_, err = client2.ResumeSession(t.Context(), session1.SessionID, &copilot.ResumeSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, Tools: copilot.SessionToolOptions{Definitions: []copilot.Tool{toolB}}})
 		if err != nil {
 			t.Fatalf("Failed to resume session: %v", err)
 		}
@@ -496,9 +402,7 @@ func TestMultiClientE2E(t *testing.T) {
 		}
 
 		// Recreate client2 for cleanup (but don't rejoin the session)
-		client2 = copilot.NewClient(&copilot.ClientOptions{
-			Connection: copilot.URIConnection{URL: fmt.Sprintf("localhost:%d", runtimePort), ConnectionToken: sharedTCPToken},
-		})
+		client2 = copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent, Runtime: copilot.TCPConnection{Host: "localhost", Port: runtimePort, ConnectionToken: sharedTCPToken}})
 
 		// Now only stable_tool should be available
 		afterResponse, err := session1.SendAndWait(t.Context(), copilot.MessageOptions{

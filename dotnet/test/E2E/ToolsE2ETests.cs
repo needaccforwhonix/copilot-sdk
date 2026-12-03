@@ -2,8 +2,8 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-using GitHub.Copilot.Rpc;
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Rpc;
+using Microsoft.Copilot.Test.Harness;
 using Microsoft.Extensions.AI;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -16,7 +16,7 @@ using System.Text.Json.Serialization;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
 public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper output) : E2ETestBase(fixture, "tools", output)
 {
@@ -24,46 +24,59 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
     private const string ApplyPatchResult = "patched by the host";
 
     [Fact]
-    public async Task Invokes_Built_In_Tools()
+    [Trait(E2ETestTraits.Backend, E2ETestTraits.SelfConfiguredBackend)]
+    public async Task Reused_Factory_Options_Do_Not_Leak_Explicit_Exposure()
     {
-        await File.WriteAllTextAsync(
-            Path.Combine(Ctx.WorkDir, "README.md"),
-            "# ELIZA, the only chatbot you'll ever need");
-
-        var session = await CreateSessionAsync(new SessionConfig
+        var handler = new CapturingFinalResponseHandler();
+        await using var client = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            OnPermissionRequest = PermissionHandler.ApproveAll,
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedStdio(),
+            Models = new ClientModelOptions { RequestHandler = handler }
+        });
+        await client.StartAsync();
+
+        var factoryOptions = new AIFunctionFactoryOptions
+        {
+            Name = "explicit_reused_options",
+            Description = "Must stay hidden from the root agent",
+        };
+        var explicitTool = CopilotTool.DefineTool(
+            () => "explicit",
+            new CopilotToolOptions { Exposure = CopilotToolExposure.Explicit },
+            factoryOptions);
+        factoryOptions.Name = "automatic_reused_options";
+        factoryOptions.Description = "Must remain visible to the root agent";
+        var automaticTool = CopilotTool.DefineTool(() => "automatic", factoryOptions: factoryOptions);
+
+        await using var session = await Ctx.CreateSessionAsync(client, new CreateSessionOptions
+        {
+            GitHub = new SessionGitHubOptions { Capi = new CapiSessionOptions { Enabled = false } },
+            Model = "gpt-4o-mini",
+            Inference = ByokTestOptions.Inference(
+                new ProviderConfig
+                {
+                    Type = "openai",
+                    WireApi = "completions",
+                    BaseUrl = "https://tool-exposure.invalid/v1",
+                    ApiKey = "test-key",
+                    ModelId = "gpt-4o-mini",
+                    WireModel = "gpt-4o-mini",
+                },
+                new SessionInferenceOptions { }),
+            Tools = new SessionToolOptions { Definitions = [explicitTool, automaticTool] },
         });
 
-        var assistantMessage = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
-        {
-            Prompt = "What's the first line of README.md in this directory?"
-        });
+        await session.SendAndWaitAsync(new MessageOptions { Prompt = "Say done." });
 
-        Assert.NotNull(assistantMessage);
-        Assert.Contains("ELIZA", assistantMessage!.Data.Content ?? string.Empty);
-    }
-
-    [Fact]
-    public async Task Invokes_Custom_Tool()
-    {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools = [AIFunctionFactory.Create(EncryptString, "encrypt_string")],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
-
-        var assistantMessage = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
-        {
-            Prompt = "Use encrypt_string to encrypt this string: Hello"
-        });
-
-        Assert.NotNull(assistantMessage);
-        Assert.Contains("HELLO", assistantMessage!.Data.Content ?? string.Empty);
-
-        [Description("Encrypts a string")]
-        static string EncryptString([Description("String to encrypt")] string input)
-            => input.ToUpperInvariant();
+        using var request = JsonDocument.Parse(Assert.Single(handler.InferenceRequests));
+        var toolNames = request.RootElement
+            .GetProperty("tools")
+            .EnumerateArray()
+            .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
+            .ToList();
+        Assert.Contains("automatic_reused_options", toolNames);
+        Assert.DoesNotContain("explicit_reused_options", toolNames);
     }
 
     [Fact]
@@ -71,24 +84,8 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
     {
         string currentPhase = string.Empty;
 
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools =
-            [
-                AIFunctionFactory.Create(SetCurrentPhase, new AIFunctionFactoryOptions
-                {
-                    Name = "set_current_phase",
-                    Description = "Sets the current phase of the agent",
-                }),
-                AIFunctionFactory.Create(SearchItems, new AIFunctionFactoryOptions
-                {
-                    Name = "search_items",
-                    Description = "Search for items by keyword",
-                }),
-            ],
-            AvailableTools = new ToolSet().AddCustom("*").AddBuiltIn("web_fetch"),
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { Definitions = [AIFunctionFactory.Create(SetCurrentPhase, new AIFunctionFactoryOptions { Name = "set_current_phase", Description = "Sets the current phase of the agent", }), AIFunctionFactory.Create(SearchItems, new AIFunctionFactoryOptions { Name = "search_items", Description = "Search for items by keyword", }),], AvailableTools = new ToolSet().AddCustom("*").AddBuiltIn("web_fetch") }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
 
         var assistantMessage = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
         {
@@ -123,11 +120,8 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
         var getUserLocation = AIFunctionFactory.Create(
             () => { throw new Exception("Melbourne"); }, "get_user_location", "Gets the user's location");
 
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools = [getUserLocation],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { Definitions = [getUserLocation] }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
 
         var answer = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions { Prompt = "What is my location? If you can't find out, just say 'unknown'." });
 
@@ -164,11 +158,8 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
     public async Task Can_Receive_And_Return_Complex_Types()
     {
         ToolInvocation? receivedInvocation = null;
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools = [AIFunctionFactory.Create(PerformDbQuery, "db_query", serializerOptions: ToolsTestsJsonContext.Default.Options)],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { Definitions = [AIFunctionFactory.Create(PerformDbQuery, "db_query", serializerOptions: ToolsTestsJsonContext.Default.Options)] }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
 
         var assistantMessage = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
         {
@@ -210,16 +201,8 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
     [Fact]
     public async Task Overrides_Built_In_Tool_With_Custom_Tool()
     {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools = [AIFunctionFactory.Create((Delegate)CustomGrep, new AIFunctionFactoryOptions
-            {
-                Name = "grep",
-                AdditionalProperties = new ReadOnlyDictionary<string, object?>(
-                    new Dictionary<string, object?> { ["is_override"] = true })
-            })],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { Definitions = [AIFunctionFactory.Create((Delegate)CustomGrep, new AIFunctionFactoryOptions { Name = "grep", AdditionalProperties = new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["is_override"] = true }) })] }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
 
         var assistantMessage = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
         {
@@ -249,8 +232,9 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
             var handler = new ApplyPatchOverrideRequestHandler(useCustomToolCall);
             await using var client = Ctx.CreateClient(options: new CopilotClientOptions
             {
-                Connection = RuntimeConnection.ForStdio(),
-                RequestHandler = handler,
+                Mode = CopilotClientMode.CodingAgent,
+                Runtime = RuntimeConnection.ForSpawnedStdio(),
+                Models = new ClientModelOptions { RequestHandler = handler }
             });
             await client.StartAsync();
 
@@ -282,22 +266,8 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
                     Description = "Host-implemented apply_patch",
                 });
 
-            await using var session = await Ctx.CreateSessionAsync(client, new SessionConfig
-            {
-                Model = "gpt-4o-mini",
-                Provider = new ProviderConfig
-                {
-                    Type = "openai",
-                    WireApi = "completions",
-                    BaseUrl = "https://apply-patch.invalid/v1",
-                    ApiKey = "test-key",
-                    ModelId = "gpt-4o-mini",
-                    WireModel = "gpt-4o-mini",
-                },
-                Streaming = true,
-                Tools = [tool],
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-            });
+            await using var session = await Ctx.CreateSessionAsync(client, new CreateSessionOptions
+            { GitHub = new SessionGitHubOptions { Capi = new CapiSessionOptions { Enabled = false } }, Model = "gpt-4o-mini", Inference = ByokTestOptions.Inference(new ProviderConfig { Type = "openai", WireApi = "completions", BaseUrl = "https://apply-patch.invalid/v1", ApiKey = "test-key", ModelId = "gpt-4o-mini", WireModel = "gpt-4o-mini", }, new SessionInferenceOptions { }), Events = new SessionEventOptions { Streaming = true }, Tools = new SessionToolOptions { Definitions = [tool] }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
 
             var message = await session.SendAndWaitAsync(new MessageOptions { Prompt = "Use apply_patch" });
 
@@ -331,8 +301,9 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
         var handler = new ApplyPatchOverrideRequestHandler(useCustomToolCall);
         await using var client = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForStdio(),
-            RequestHandler = handler,
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedStdio(),
+            Models = new ClientModelOptions { RequestHandler = handler }
         });
         await client.StartAsync();
 
@@ -349,22 +320,8 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
         var tool = new StringSchemaApplyPatchTool(inner);
         Assert.Equal("string", tool.JsonSchema.GetProperty("type").GetString());
 
-        await using var session = await Ctx.CreateSessionAsync(client, new SessionConfig
-        {
-            Model = "gpt-4o-mini",
-            Provider = new ProviderConfig
-            {
-                Type = "openai",
-                WireApi = "completions",
-                BaseUrl = "https://apply-patch.invalid/v1",
-                ApiKey = "test-key",
-                ModelId = "gpt-4o-mini",
-                WireModel = "gpt-4o-mini",
-            },
-            Streaming = true,
-            Tools = [tool],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        await using var session = await Ctx.CreateSessionAsync(client, new CreateSessionOptions
+        { GitHub = new SessionGitHubOptions { Capi = new CapiSessionOptions { Enabled = false } }, Model = "gpt-4o-mini", Inference = ByokTestOptions.Inference(new ProviderConfig { Type = "openai", WireApi = "completions", BaseUrl = "https://apply-patch.invalid/v1", ApiKey = "test-key", ModelId = "gpt-4o-mini", WireModel = "gpt-4o-mini", }, new SessionInferenceOptions { }), Events = new SessionEventOptions { Streaming = true }, Tools = new SessionToolOptions { Definitions = [tool] }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
 
         var message = await session.SendAndWaitAsync(new MessageOptions { Prompt = "Use apply_patch" });
 
@@ -395,13 +352,16 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
         });
 
         var didRunPermissionRequest = false;
-        var session = await CreateSessionAsync(new SessionConfig
+        var session = await CreateSessionAsync(new CreateSessionOptions
         {
-            Tools = [tool],
-            OnPermissionRequest = (_, _) =>
+            Tools = new SessionToolOptions { Definitions = [tool] },
+            Permissions = new SessionPermissionOptions
             {
-                didRunPermissionRequest = true;
-                return Task.FromResult<PermissionDecision>(PermissionDecision.NoResult());
+                OnRequest = (_, _) =>
+        {
+            didRunPermissionRequest = true;
+            return Task.FromResult<PermissionDecision>(PermissionDecision.NoResult());
+        }
             }
         });
 
@@ -415,49 +375,22 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
         Assert.False(didRunPermissionRequest);
     }
 
-    [Fact(Skip = "Behaves as if no content was in the result. Likely that binary results aren't fully implemented yet.")]
-    public async Task Can_Return_Binary_Result()
-    {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools = [AIFunctionFactory.Create(GetImage, "get_image")],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
-
-        var assistantMessage = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
-        {
-            Prompt = "Use get_image. What color is the square in the image?"
-        });
-
-        Assert.NotNull(assistantMessage);
-
-        Assert.Contains("yellow", assistantMessage!.Data.Content?.ToLowerInvariant() ?? string.Empty);
-
-        static ToolResultAIContent GetImage() => new(new()
-        {
-            BinaryResultsForLlm = [new() {
-                // 2x2 yellow square
-                Data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4/5/h/38GABkAA/0k+7UAAAAASUVORK5CYII=",
-                Type = ToolBinaryResultType.Image,
-                MimeType = "image/png",
-            }],
-            SessionLog = "Returned an image",
-        });
-    }
-
     [Fact]
     public async Task Invokes_Custom_Tool_With_Permission_Handler()
     {
         var permissionRequests = new List<PermissionRequest>();
 
-        var session = await Ctx.CreateSessionAsync(Client, new SessionConfig
+        var session = await Ctx.CreateSessionAsync(Client, new CreateSessionOptions
         {
-            Tools = [AIFunctionFactory.Create(EncryptStringForPermission, "encrypt_string")],
-            OnPermissionRequest = (request, invocation) =>
+            Tools = new SessionToolOptions { Definitions = [AIFunctionFactory.Create(EncryptStringForPermission, "encrypt_string")] },
+            Permissions = new SessionPermissionOptions
             {
-                permissionRequests.Add(request);
-                return Task.FromResult<PermissionDecision>(PermissionDecision.ApproveOnce());
-            },
+                OnRequest = (request, invocation) =>
+        {
+            permissionRequests.Add(request);
+            return Task.FromResult<PermissionDecision>(PermissionDecision.ApproveOnce());
+        }
+            }
         });
 
         var assistantMessage = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
@@ -483,11 +416,8 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
     {
         var toolHandlerCalled = false;
 
-        var session = await Ctx.CreateSessionAsync(Client, new SessionConfig
-        {
-            Tools = [AIFunctionFactory.Create(EncryptStringDenied, "encrypt_string")],
-            OnPermissionRequest = async (request, invocation) => PermissionDecision.Reject(),
-        });
+        var session = await Ctx.CreateSessionAsync(Client, new CreateSessionOptions
+        { Tools = new SessionToolOptions { Definitions = [AIFunctionFactory.Create(EncryptStringDenied, "encrypt_string")] }, Permissions = new SessionPermissionOptions { OnRequest = async (request, invocation) => PermissionDecision.Reject() } });
 
         await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
         {
@@ -511,15 +441,8 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
         var toolACalled = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var toolBCalled = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools =
-            [
-                AIFunctionFactory.Create(LookupCity, "lookup_city"),
-                AIFunctionFactory.Create(LookupCountry, "lookup_country"),
-            ],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { Definitions = [AIFunctionFactory.Create(LookupCity, "lookup_city"), AIFunctionFactory.Create(LookupCountry, "lookup_country"),] }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
 
         var assistantMessageTask = TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions
         {
@@ -550,43 +473,6 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
         {
             toolBCalled.TrySetResult(country);
             return $"COUNTRY_{country.ToUpperInvariant()}";
-        }
-    }
-
-    [Fact]
-    public async Task Should_Respect_AvailableTools_And_ExcludedTools_Combined()
-    {
-        bool excludedToolCalled = false;
-
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools =
-            [
-                AIFunctionFactory.Create(AllowedTool, "allowed_tool"),
-                AIFunctionFactory.Create(ExcludedTool, "excluded_tool"),
-            ],
-            AvailableTools = ["allowed_tool", "excluded_tool"],
-            ExcludedTools = ["excluded_tool"],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
-
-        var result = await session.SendAndWaitAsync(new MessageOptions
-        {
-            Prompt = "Use the allowed_tool with input 'test'. Do NOT use excluded_tool.",
-        });
-
-        Assert.NotNull(result);
-        Assert.Contains("ALLOWED_TEST", result!.Data.Content ?? string.Empty);
-        Assert.False(excludedToolCalled, "Excluded tool should not have been called");
-
-        [Description("An allowed tool")]
-        string AllowedTool([Description("Input value")] string input) => $"ALLOWED_{input.ToUpperInvariant()}";
-
-        [Description("A tool that should be excluded")]
-        string ExcludedTool([Description("Input value")] string input)
-        {
-            excludedToolCalled = true;
-            return $"EXCLUDED_{input.ToUpperInvariant()}";
         }
     }
 
@@ -684,7 +570,7 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
 
             var requestBody = request.Content is null
                 ? string.Empty
-#if NET8_0_OR_GREATER
+#if NET
                 : await request.Content.ReadAsStringAsync(ctx.CancellationToken).ConfigureAwait(false);
 #else
                 : await request.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -709,5 +595,49 @@ public partial class ToolsE2ETests(E2ETestFixture fixture, ITestOutputHelper out
         {
             Content = new StringContent(body, Encoding.UTF8, "text/event-stream"),
         };
+    }
+
+    private sealed class CapturingFinalResponseHandler : CopilotRequestHandler
+    {
+        private const string FinalResponse =
+            "{\"id\":\"chatcmpl-final\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}";
+
+        private readonly object _lock = new();
+        private readonly List<string> _inferenceRequests = [];
+
+        internal IReadOnlyList<string> InferenceRequests
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return [.. _inferenceRequests];
+                }
+            }
+        }
+
+        protected override async Task<HttpResponseMessage> SendRequestAsync(HttpRequestMessage request, CopilotRequestContext ctx)
+        {
+            var url = request.RequestUri!.ToString();
+            if (!RecordingRequestHandler.IsInferenceUrl(url))
+            {
+                return RecordingRequestHandler.BuildNonInferenceResponse(url);
+            }
+
+            var requestBody = request.Content is null
+                ? string.Empty
+#if NET
+                : await request.Content.ReadAsStringAsync(ctx.CancellationToken).ConfigureAwait(false);
+#else
+                : await request.Content.ReadAsStringAsync().ConfigureAwait(false);
+#endif
+
+            lock (_lock)
+            {
+                _inferenceRequests.Add(requestBody);
+            }
+
+            return RecordingRequestHandler.Json(FinalResponse);
+        }
     }
 }

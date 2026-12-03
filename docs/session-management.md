@@ -41,6 +41,22 @@ In the CLI, the existing `@` picker searches session names, IDs and working dire
 Session entries stay on one line, truncating long names at the end and long working directories at the start while reserving space for the short ID.
 Selecting an entry stores its full ID, so later renames cannot redirect the reference.
 
+## Moving where tools run
+
+`change_session_directory` is an opt-in model tool that moves where a session's tools run, to any existing directory, without changing its project.
+It is offered only when the user setting `sessionDirectoryTool` is `true`; it is off by default and independent of the management group's master switch.
+The interactive CLI lists it under Session management tools in `/settings`.
+After a move, file, shell, search and LSP tools resolve relative paths against the new directory.
+`workspaces.diff` and language servers follow the move only into a directory the person trusts: the project, a folder inside it, a worktree of its repository, or a folder in the trusted folders; elsewhere they keep using the project, since git and language servers can run programs a repository configures.
+Instructions, skills, custom agents, hooks, MCP servers, LSP configuration and model policy stay with the session's `workingDirectory`, and running MCP servers are not restarted.
+Hook commands still run in the project, but their input `cwd` names the directory tools run in.
+A trusted directory outside the session's allowed folders takes one `custom-tool` permission request per move, and approving it grants read and write access to the destination's working tree (never the whole trusted-folders entry above it); a session-wide approval of the tool is not kept. Any other directory takes a `read` request.
+`session.rpc.metadata.snapshot()` reports the current directory as `executionWorkingDirectory` next to the unchanged `workingDirectory`.
+In Rust, read it from `session.rpc().metadata().snapshot_details().await?.execution_working_directory`; `snapshot()` returns the compatibility projection, which does not carry this field.
+No session event carries the new directory apart from the tool call itself.
+The move persists when the session resumes in the same project while the setting is on; changing the session's working directory clears it, and so does the first resume after the setting is turned off.
+Like other built-in tools it can be called through `session.rpc.tools.execute` while it is offered; the permission request still goes to the session's permission handler.
+
 ## Process scope
 
 ```typescript
@@ -68,7 +84,7 @@ Configuring scope does not add editor-side or proxy-side creation and close hand
 ## Creation
 
 ```typescript
-import type { CopilotSession } from "@github/copilot-sdk";
+import type { CopilotSession } from "@microsoft/copilot-sdk";
 
 declare const parent: CopilotSession; // a root session your host created
 
@@ -113,7 +129,7 @@ There is no separate ancestry registry.
 Close is enabled by default when the session-management group is enabled:
 
 ```typescript
-import type { CopilotSession, SessionManagementCreateResult } from "@github/copilot-sdk";
+import type { CopilotSession, SessionManagementCreateResult } from "@microsoft/copilot-sdk";
 
 declare const parent: CopilotSession;
 declare const created: SessionManagementCreateResult; // returned by parent.rpc.management.create
@@ -125,7 +141,7 @@ Enabling the main group enables list, create, message, close and self-renaming.
 Disable close in that same request's `tools` override or in a later request:
 
 ```typescript
-import type { CopilotSession } from "@github/copilot-sdk";
+import type { CopilotSession } from "@microsoft/copilot-sdk";
 
 declare const parent: CopilotSession;
 

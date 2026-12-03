@@ -35,6 +35,7 @@ interface FfiLibrary {
     hostStart: KoffiFunction;
     hostShutdown: KoffiFunction;
     connectionOpen: KoffiFunction;
+    connectionAdmitOwnedHost: KoffiFunction | undefined;
     connectionWrite: KoffiFunction;
     connectionClose: KoffiFunction;
     connectionSetUiThreadHandler: KoffiFunction;
@@ -66,6 +67,19 @@ function loadLibrary(libraryPath: string): FfiLibrary {
             `void ${SYMBOL_PREFIX}outbound(void *userData, uint8 *bytesPtr, size_t bytesLen)`
         )
     );
+    const admissionExport = `${SYMBOL_PREFIX}owned_host_connection_admit`;
+    let connectionAdmitOwnedHost: KoffiFunction | undefined;
+    try {
+        connectionAdmitOwnedHost = lib.func(admissionExport, "bool", ["uint32"]);
+    } catch (error) {
+        // Older compatible runtimes do not offer controller admission.
+        if (
+            !(error instanceof Error) ||
+            error.message !== `Cannot find function '${admissionExport}' in shared library`
+        ) {
+            throw error;
+        }
+    }
 
     loadedLibrary = {
         hostStart: lib.func(`${SYMBOL_PREFIX}host_start`, "uint32", [
@@ -92,6 +106,7 @@ function loadLibrary(libraryPath: string): FfiLibrary {
             "size_t",
         ]),
         connectionClose: lib.func(`${SYMBOL_PREFIX}connection_close`, "bool", ["uint32"]),
+        connectionAdmitOwnedHost,
         connectionSetUiThreadHandler: lib.func(
             `${SYMBOL_PREFIX}connection_set_ui_thread_handler`,
             "bool",
@@ -257,6 +272,12 @@ export class FfiRuntimeHost {
                 await this.shutdownHost();
                 this.serverId = 0;
                 throw new Error("copilot_runtime_connection_open failed.");
+            }
+            if (
+                this.lib.connectionAdmitOwnedHost &&
+                !this.lib.connectionAdmitOwnedHost(this.connectionId)
+            ) {
+                throw new Error("Failed to admit the SDK-owned runtime controller.");
             }
 
             // The in-process transport has no socket/pipe handle to keep the Node event loop

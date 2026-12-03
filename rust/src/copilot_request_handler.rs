@@ -1,7 +1,7 @@
 //! Connection-level interception of the model-layer HTTP and WebSocket traffic
 //! the runtime issues — for both CAPI and BYOK sessions.
 //!
-//! When [`ClientOptions::request_handler`](crate::ClientOptions::request_handler)
+//! When [`ClientModelOptions::request_handler`](crate::ClientModelOptions::request_handler)
 //! is set, the SDK registers itself as the runtime's request handler on
 //! [`Client::start`](crate::Client::start). From then on, whenever the runtime
 //! would issue a model-layer request (inference, `/models`, `/policy`, …) it
@@ -16,6 +16,8 @@
 //! mutate the handshake or return a custom [`CopilotWebSocketHandler`].
 //! Default pass-through uses platform-verified Rustls on macOS for TLS 1.3,
 //! and native-tls on other platforms, for HTTPS and secure WebSockets.
+//! macOS's native-tls adapter uses TLS-1.2-only Secure Transport; the native
+//! transport and OS-crypto migration boundaries are documented in `network_tls`.
 //!
 //! # Cancellation
 //!
@@ -23,12 +25,12 @@
 //! in-flight request (for example because the agent turn was aborted). Forward
 //! it to the upstream call so it is torn down too, and stop writing the response.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 #[cfg(feature = "network-forwarding")]
 use std::sync::LazyLock;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -60,7 +62,7 @@ use crate::generated::api_types::{
     LlmInferenceHttpResponseChunkRequest, LlmInferenceHttpResponseStartRequest,
 };
 use crate::{
-    Client, ClientInner, JsonRpcRequest, JsonRpcResponse, RequestId, SessionId, error_codes,
+    Client, JsonRpcRequest, JsonRpcResponse, RequestId, SessionId, WeakClientInner, error_codes,
 };
 
 mod http_response_reader;
@@ -788,7 +790,7 @@ struct CopilotRequestExchange {
     request_id: String,
     meta: OnceLock<RequestMeta>,
     cancel: CancellationToken,
-    client: Weak<ClientInner>,
+    client: WeakClientInner,
     /// Sender feeding the request body stream. Dropped (set to `None`) on `end`
     /// or `cancel` to close the stream.
     body_tx: Mutex<Option<mpsc::UnboundedSender<RequestBodyFrame>>>,
@@ -797,7 +799,7 @@ struct CopilotRequestExchange {
 }
 
 impl CopilotRequestExchange {
-    fn new(request_id: String, client: Weak<ClientInner>) -> Self {
+    fn new(request_id: String, client: WeakClientInner) -> Self {
         let (body_tx, body_rx) = mpsc::unbounded_channel();
         Self {
             request_id,
@@ -1241,12 +1243,46 @@ async fn fail_via_response(exchange: &CopilotRequestExchange, status: u16, messa
     let _ = exchange.error_response(message, None).await;
 }
 
+/// How many finished request IDs a dispatcher remembers. A frame the runtime
+/// sent before it saw a request finish arrives within about one round trip, so
+/// a small window covers it while a long-lived client stays at a fixed size.
+const MAX_FINISHED_REQUEST_IDS: usize = 256;
+
+/// The most recently finished request IDs. Once it holds
+/// [`MAX_FINISHED_REQUEST_IDS`], remembering another forgets the oldest.
+#[derive(Default)]
+struct FinishedRequestIds {
+    order: VecDeque<String>,
+    ids: HashSet<String>,
+}
+
+impl FinishedRequestIds {
+    fn add(&mut self, request_id: &str) {
+        if !self.ids.insert(request_id.to_string()) {
+            return;
+        }
+        self.order.push_back(request_id.to_string());
+        if self.order.len() > MAX_FINISHED_REQUEST_IDS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+    }
+
+    fn contains(&self, request_id: &str) -> bool {
+        self.ids.contains(request_id)
+    }
+}
+
 /// Routes inbound `llmInference.*` requests to the registered handler,
 /// reassembling each request's streaming body and acking every frame.
 pub(crate) struct CopilotRequestDispatcher {
     handler: Arc<dyn CopilotRequestHandler>,
-    client: OnceLock<Weak<ClientInner>>,
+    client: OnceLock<WeakClientInner>,
     pending: Mutex<HashMap<String, Arc<CopilotRequestExchange>>>,
+    /// Locked only while `pending` is held, so a frame cannot recreate an entry
+    /// for a request that is being removed.
+    finished: Mutex<FinishedRequestIds>,
 }
 
 impl CopilotRequestDispatcher {
@@ -1256,23 +1292,24 @@ impl CopilotRequestDispatcher {
             handler,
             client: OnceLock::new(),
             pending: Mutex::new(HashMap::new()),
+            finished: Mutex::new(FinishedRequestIds::default()),
         }
     }
 
     #[cfg(any(feature = "runtime", test))]
-    pub(crate) fn set_client(&self, client: Weak<ClientInner>) {
+    pub(crate) fn set_client(&self, client: WeakClientInner) {
         let _ = self.client.set(client);
     }
 
     fn client(&self) -> Option<Client> {
         self.client
             .get()
-            .and_then(Weak::upgrade)
+            .and_then(WeakClientInner::upgrade)
             .map(Client::from_inner)
     }
 
-    fn client_weak(&self) -> Weak<ClientInner> {
-        self.client.get().cloned().unwrap_or_else(Weak::new)
+    fn client_weak(&self) -> WeakClientInner {
+        self.client.get().cloned().unwrap_or_default()
     }
 
     pub(crate) async fn dispatch(self: &Arc<Self>, request: JsonRpcRequest) {
@@ -1287,19 +1324,30 @@ impl CopilotRequestDispatcher {
         }
     }
 
-    fn get_or_create_exchange(&self, request_id: String) -> Arc<CopilotRequestExchange> {
+    /// Returns `None` when the request already finished. A frame can still
+    /// arrive then, because the runtime may send one before it sees the finish:
+    /// it cancels a response it rejects, such as one over its size limit, while
+    /// the handler's end is in flight. An exchange created for that frame would
+    /// never be removed.
+    fn get_or_create_exchange(&self, request_id: &str) -> Option<Arc<CopilotRequestExchange>> {
         // The runtime dispatches httpRequestStart and httpRequestChunk frames
         // independently. get-or-create keeps the adapter correct regardless of
         // arrival order: a body chunk (including the terminal end frame) that
         // races ahead of its start frame is buffered into the same exchange
         // rather than dropped, which would otherwise hang the body drain.
-        self.pending
-            .lock()
-            .entry(request_id.clone())
-            .or_insert_with(|| {
-                Arc::new(CopilotRequestExchange::new(request_id, self.client_weak()))
-            })
-            .clone()
+        let mut pending = self.pending.lock();
+        if let Some(exchange) = pending.get(request_id) {
+            return Some(exchange.clone());
+        }
+        if self.finished.lock().contains(request_id) {
+            return None;
+        }
+        let exchange = Arc::new(CopilotRequestExchange::new(
+            request_id.to_owned(),
+            self.client_weak(),
+        ));
+        pending.insert(request_id.to_owned(), exchange.clone());
+        Some(exchange)
     }
 
     async fn handle_start(self: &Arc<Self>, request: JsonRpcRequest) {
@@ -1313,8 +1361,17 @@ impl CopilotRequestDispatcher {
 
         // Adopt any exchange a racing chunk already created — with its buffered
         // body — rather than dropping those frames.
-        let request_id = params.request_id.clone().into_inner();
-        let exchange = self.get_or_create_exchange(request_id.clone());
+        let request_id = params.request_id.as_ref();
+        let Some(exchange) = self.get_or_create_exchange(request_id) else {
+            self.send_error(
+                id,
+                &format!(
+                    "llmInference.httpRequestStart for request {request_id:?}, which already finished"
+                ),
+            )
+            .await;
+            return;
+        };
         exchange.set_context(params);
 
         let handler = self.handler.clone();
@@ -1332,7 +1389,7 @@ impl CopilotRequestDispatcher {
                     ))
                 });
             finalize_exchange(&exchange_for_task, result).await;
-            dispatcher.remove_pending(&request_id);
+            dispatcher.remove_pending(&exchange_for_task.request_id);
         });
 
         self.ack(id).await;
@@ -1349,14 +1406,18 @@ impl CopilotRequestDispatcher {
 
         // May arrive before the matching start frame; get-or-create so the body
         // is buffered, never lost.
-        let exchange = self.get_or_create_exchange(params.request_id.to_string());
-        apply_chunk(&exchange, params);
+        // A frame for a finished request has nothing left to deliver to.
+        if let Some(exchange) = self.get_or_create_exchange(&params.request_id) {
+            apply_chunk(&exchange, params);
+        }
 
         self.ack(id).await;
     }
 
     fn remove_pending(&self, request_id: &str) {
-        self.pending.lock().remove(request_id);
+        let mut pending = self.pending.lock();
+        pending.remove(request_id);
+        self.finished.lock().add(request_id);
     }
 
     async fn ack(&self, id: u64) {

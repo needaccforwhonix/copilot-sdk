@@ -2,22 +2,18 @@
 #![cfg(all(feature = "test-support", target_os = "linux"))]
 #![allow(clippy::unwrap_used)]
 
-#[allow(dead_code)]
-#[path = "e2e/runtime_host_support.rs"]
-mod host_support;
-#[allow(dead_code)]
-#[path = "e2e/support.rs"]
+mod runtime_host_callbacks;
 mod support;
 
-#[path = "e2e/runtime_host_callbacks.rs"]
-mod callbacks;
+use support::runtime_host_support as host_support;
 
 use std::time::Duration;
 
 use ahp_ws::WebSocketTransport;
-use github_copilot_sdk::rpc::{HostDisposeRequest, HostExitReason, HostLocalServerOptions};
-use github_copilot_sdk::{
-    AhpHostAuthentication, AhpHostOptions, Client, ResumeSessionConfig, SessionId, Transport,
+use copilot_sdk::rpc::{HostDisposeRequest, HostExitReason, HostLocalServerOptions};
+use copilot_sdk::{
+    AhpHostAuthentication, AhpHostOptions, Client, ResumeSessionOptions, RuntimeConnection,
+    TcpRuntimeOptions,
 };
 use host_support::*;
 use serde_json::{Value, json};
@@ -33,7 +29,7 @@ async fn streams_real_ahp_turn_beside_sdk_session_on_same_runtime() {
                 .create_session(
                     ctx.approve_all_session_config()
                         .with_model("claude-sonnet-5")
-                        .with_streaming(true),
+                        .with_events(|group| group.with_streaming(true)),
                 )
                 .await
                 .unwrap();
@@ -95,9 +91,11 @@ async fn streams_real_ahp_turn_beside_sdk_session_on_same_runtime() {
             );
             let observer = owner
                 .resume_session(
-                    ResumeSessionConfig::new(id.clone()).with_permission_handler(
-                        std::sync::Arc::new(github_copilot_sdk::handler::ApproveAllHandler),
-                    ),
+                    ResumeSessionOptions::new(id.clone()).with_permissions(|group| {
+                        group.with_on_request(std::sync::Arc::new(
+                            copilot_sdk::handler::ApproveAllHandler,
+                        ))
+                    }),
                 )
                 .await
                 .unwrap();
@@ -229,13 +227,13 @@ async fn same_catalog_and_other_owner_rejected_disconnect_cleans_up_without_stop
                 .create_session(ctx.approve_all_session_config())
                 .await
                 .unwrap();
-            // Startup resolves the program before selecting the external transport;
-            // use the attested artifact, not ambient CLI discovery.
-            let other = Client::start(options(ctx).with_transport(Transport::External {
-                host: "127.0.0.1".into(),
-                port,
-                connection_token: Some(RUNTIME_TOKEN.into()),
-            }))
+            let other = Client::start(ctx.client_options_with_transport(RuntimeConnection::Tcp(
+                TcpRuntimeOptions {
+                    host: "127.0.0.1".into(),
+                    port,
+                    connection_token: Some(RUNTIME_TOKEN.into()),
+                },
+            )))
             .await
             .unwrap();
             let (options, exits) = exit_observer();
@@ -578,7 +576,10 @@ async fn graceful_runtime_shutdown_closes_attached_ahp_session_and_reaps_runtime
             ahp.client.shutdown().await;
             owner.stop().await.unwrap();
             reaped(runtime_pid).await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // The host drops its exit callback once no further exit can be
+            // delivered, so a closed observer has recorded every exit.
+            let mut observer = exits.clone();
+            deadline(async { while observer.changed().await.is_ok() {} }).await;
             assert_eq!(exits.borrow().len(), 1);
         })
     })

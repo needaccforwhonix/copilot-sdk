@@ -1,11 +1,11 @@
 {
-    "name": "@github/copilot-sdk",
+    "name": "@microsoft/copilot-sdk",
     "repository": {
         "type": "git",
         "url": "https://github.com/github/copilot-sdk.git"
     },
     "version": "0.0.0-dev",
-    "copilotCliVersion": "1.0.108-1",
+    "copilotCliVersion": "1.0.120-2",
     "description": "TypeScript SDK for programmatic control of GitHub Copilot CLI via JSON-RPC",
     "main": "./dist/cjs/index.js",
     "types": "./dist/index.d.ts",
@@ -29,7 +29,8 @@
                 "types": "./dist/extension.d.ts",
                 "default": "./dist/cjs/extension.js"
             }
-        }
+        },
+        "./extension-manifest.schema.json": "./dist/extension-manifest.schema.json"
     },
     "type": "module",
     "keywords": [
@@ -39,10 +40,11 @@
         "jsonrpc",
         "agent"
     ],
-    "author": "GitHub",
+    "author": "Microsoft",
     "license": "MIT",
     "dependencies": {
-        "koffi": "3.3.4",
+        "koffi": "3.3.8",
+        "lossless-json": "4.3.3",
         "vscode-jsonrpc": "10.0.0",
         "zod": "4.6.7"
     },

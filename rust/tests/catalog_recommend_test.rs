@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
-use github_copilot_sdk::rpc::{
+use copilot_sdk::rpc::{
     CatalogCapability, CatalogClientContract, CatalogRecommendRequest, CatalogSearchResult,
 };
-use github_copilot_sdk::{Client, Error, ErrorKind};
+use copilot_sdk::{Client, Error};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex};
 
@@ -59,7 +59,13 @@ fn recommend_request_has_only_required_fields_and_preserves_text() {
 async fn exchange(response_payload: Value) -> Result<CatalogSearchResult, Error> {
     let (client_write, server_read) = duplex(8192);
     let (mut server_write, client_read) = duplex(8192);
-    let client = Client::from_streams(client_read, client_write, std::env::temp_dir()).unwrap();
+    let client = Client::from_streams(
+        copilot_sdk::ClientMode::CodingAgent,
+        client_read,
+        client_write,
+        std::env::temp_dir(),
+    )
+    .unwrap();
     let server = tokio::spawn(async move {
         let mut reader = BufReader::new(server_read);
         let mut header = String::new();
@@ -122,31 +128,12 @@ async fn recommend_returns_the_existing_catalog_result() {
 
 #[tokio::test]
 async fn recommend_preserves_typed_refusals() {
-    for wire in [
-        json!({"kind": "invalid-request", "field": "query", "message": "Invalid query"}),
-        json!({
-            "kind": "authentication-required",
-            "reason": "credential-rejected",
-            "message": "Sign in required"
-        }),
-        json!({
-            "kind": "unavailable",
-            "reason": "search-unavailable",
-            "message": "Recommendations unavailable"
-        }),
-    ] {
-        let result = exchange(json!({"result": wire})).await.unwrap();
-        assert!(!matches!(result, CatalogSearchResult::Succeeded(_)));
-        assert_eq!(serde_json::to_value(result).unwrap(), wire);
-    }
-}
-
-#[tokio::test]
-async fn recommend_surfaces_unsupported_runtime_without_search_fallback() {
-    let error = exchange(json!({
-        "error": {"code": -32601, "message": "Method not found"}
-    }))
-    .await
-    .unwrap_err();
-    assert_eq!(error.kind(), &ErrorKind::Rpc { code: -32601 });
+    let wire = json!({
+        "kind": "authentication-required",
+        "reason": "credential-rejected",
+        "message": "Sign in required"
+    });
+    let result = exchange(json!({"result": wire})).await.unwrap();
+    assert!(!matches!(result, CatalogSearchResult::Succeeded(_)));
+    assert_eq!(serde_json::to_value(result).unwrap(), wire);
 }

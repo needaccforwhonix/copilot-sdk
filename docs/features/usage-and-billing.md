@@ -33,12 +33,12 @@ Check `observationKind`, `quantityKind`, and `acquisitionStatus` before interpre
 
 For Microsoft 365 Copilot, access and capacity are service verdicts, while quantities are advisory. For example, `allowed`/`available` with both quantities explicitly zero means **0 / 0 AIC reported**, not 100% consumed or inconsistent state. A missing entitlement is different from a zero entitlement. The `-1` entitlement sentinel means unlimited entitlement without changing the reported capacity state. Inference headers can reflect cached admission state; neither those headers nor an on-demand quota refresh establish the charge for the preceding call.
 
-Usage totals belong to a session, not the active account. In the CLI, switching away from a non-empty Microsoft 365 Copilot session requires starting a new session. The previous session retains its usage and history for resume; the new session starts its own totals.
+Usage totals belong to a session, not the active account. In the interactive CLI, switching away from a non-empty Microsoft 365 Copilot session requires starting a new session. The previous session retains its usage and history for resume; the new session starts its own totals.
 
 > [!NOTE]
-> `session.quota`, `session.usage.getMetrics`, `session.metadata.contextInfo`, and `session.metadata.recomputeContextTokens` are marked experimental in the generated RPC surface. In .NET they raise the `GHCP001` experimental diagnostic, which you suppress with `#pragma warning disable GHCP001` or a project-level `<NoWarn>GHCP001</NoWarn>`. Pin both the SDK and the Copilot CLI runtime if your application depends on them.
+> `session.quota`, `session.usage.getMetrics`, `session.metadata.contextInfo`, and `session.metadata.recomputeContextTokens` are marked experimental in the generated RPC surface. In .NET they raise the `MCPSDK001` experimental diagnostic, which you suppress with `#pragma warning disable MCPSDK001` or a project-level `<NoWarn>MCPSDK001</NoWarn>`. Pin both the SDK and the Copilot runtime if your application depends on them.
 
-The field tables below list only the fields used in the examples on this page. The complete, always-current field reference is the generated SDK types plus [Streaming events](./streaming-events.md), which is regenerated from the CLI schema on every dependency bump. Treat those as the source of truth and this page as a task-oriented guide.
+The field tables below list only the fields used in the examples on this page. The complete, always-current field reference is the generated SDK types plus [Streaming events](./streaming-events.md), which is regenerated from the runtime schema on every dependency bump. Treat those as the source of truth and this page as a task-oriented guide.
 
 ## Per-call token counts
 
@@ -51,11 +51,11 @@ The example below uses `model`, `inputTokens`, `outputTokens` and `cost`; the ca
 | `model` | `string` | Model identifier for this call |
 | `inputTokens` | `number` | Total input tokens for this call, including the cache tokens below |
 | `outputTokens` | `number` | Output tokens produced |
-| `cacheReadTokens` | `number` | Input tokens read from the prompt cache; already counted in `inputTokens` |
+| `cacheReadTokens` | `number?` | Input tokens read from the prompt cache; already counted in `inputTokens`. On Chat Completions and Responses calls it is absent when the provider did not report cache reads, which is different from a reported `0`; Anthropic Messages and Gemini Interactions calls report `0` instead |
 | `cacheWriteTokens` | `number` | Input tokens written to the prompt cache; already counted in `inputTokens` |
 | `cost` | `number` | Premium request multiplier applied to this call |
 
-`inputTokens` already includes `cacheReadTokens` and `cacheWriteTokens`, so do not add them to it. The uncached part of the input is `inputTokens - cacheReadTokens - cacheWriteTokens`. Models price these three classes differently, so compute cost from the separate counts rather than from `inputTokens` alone.
+`inputTokens` already includes `cacheReadTokens` and `cacheWriteTokens`, so do not add them to it. The uncached part of the input is `inputTokens - (cacheReadTokens ?? 0) - (cacheWriteTokens ?? 0)`; default the cache counts to `0` because both fields are optional. Models price these three classes differently, so compute cost from the separate counts rather than from `inputTokens` alone.
 
 > [!TIP]
 > `assistant.usage` is ephemeral, so it is delivered live but not replayed when you resume a session. To read accumulated totals after the fact, call `session.usage.getMetrics` (see [Accumulated AI credit and token totals](#accumulated-ai-credit-and-token-totals)).
@@ -65,10 +65,14 @@ The example below uses `model`, `inputTokens`, `outputTokens` and `cost`; the ca
 
 <!-- docs-validate: hidden -->
 ```typescript
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient } from "@microsoft/copilot-sdk";
 
-const client = new CopilotClient();
-const session = await client.createSession({ streaming: true });
+const client = new CopilotClient({ mode: "coding-agent" });
+const session = await client.createSession({
+    events: {
+        streaming: true,
+    },
+});
 
 session.on("assistant.usage", (event) => {
     const { model, inputTokens, outputTokens, cost } = event.data;
@@ -98,13 +102,15 @@ session.on("assistant.usage", (event) => {
 from copilot import CopilotClient
 from copilot.session_events import SessionEventType
 
-client = CopilotClient()
-session = await client.create_session(streaming=True)
+client = CopilotClient(mode="coding-agent")
+session = await client.create_session(events={"streaming": True})
+
 
 def on_usage(event):
     if event.type == SessionEventType.ASSISTANT_USAGE:
         data = event.data
         print(f"{data.model}: in={data.input_tokens or 0} out={data.output_tokens or 0} cost={data.cost or 0}")
+
 
 session.on(on_usage)
 ```
@@ -132,19 +138,23 @@ import (
 	"context"
 	"fmt"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 func main() {
 	ctx := context.Background()
-	client := copilot.NewClient(nil)
+	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 	client.Start(ctx)
 
-	session, _ := client.CreateSession(ctx, &copilot.SessionConfig{
-		Streaming: copilot.Bool(true),
-		OnPermissionRequest: func(req copilot.PermissionRequest, inv copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
-			return &rpc.PermissionDecisionApproveOnce{}, nil
+	session, _ := client.CreateSession(ctx, &copilot.CreateSessionOptions{
+		Events: copilot.SessionEventOptions{
+			Streaming: copilot.Bool(true),
+		},
+		Permissions: copilot.SessionPermissionOptions{
+			OnRequest: func(req copilot.PermissionRequest, inv copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
+				return &rpc.PermissionDecisionApproveOnce{}, nil
+			},
 		},
 	})
 
@@ -196,7 +206,7 @@ session.On(func(event copilot.SessionEvent) {
 <summary><strong>.NET</strong></summary>
 
 ```csharp
-#pragma warning disable GHCP001 // The per-call Cost field is experimental.
+#pragma warning disable MCPSDK001 // The per-call Cost field is experimental.
 session.On<AssistantUsageEvent>(evt =>
 {
     var data = evt.Data;
@@ -212,8 +222,8 @@ session.On<AssistantUsageEvent>(evt =>
 
 <!-- docs-validate: hidden -->
 ```java
-import com.github.copilot.CopilotSession;
-import com.github.copilot.generated.AssistantUsageEvent;
+import com.microsoft.copilot.CopilotSession;
+import com.microsoft.copilot.generated.AssistantUsageEvent;
 
 public class AssistantUsageExample {
     static void printUsage(CopilotSession session) {
@@ -245,7 +255,7 @@ session.on(AssistantUsageEvent.class, event -> {
 <summary><strong>Rust</strong></summary>
 
 ```rust
-use github_copilot_sdk::session_events::AssistantUsageData;
+use copilot_sdk::session_events::AssistantUsageData;
 
 let mut events = session.subscribe();
 while let Ok(event) = events.recv().await {
@@ -283,10 +293,14 @@ The runtime emits a `session.usage_info` event whenever the context-window size 
 
 <!-- docs-validate: hidden -->
 ```typescript
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient } from "@microsoft/copilot-sdk";
 
-const client = new CopilotClient();
-const session = await client.createSession({ streaming: true });
+const client = new CopilotClient({ mode: "coding-agent" });
+const session = await client.createSession({
+    events: {
+        streaming: true,
+    },
+});
 
 session.on("session.usage_info", (event) => {
     const { currentTokens, tokenLimit } = event.data;
@@ -314,14 +328,16 @@ session.on("session.usage_info", (event) => {
 from copilot import CopilotClient
 from copilot.session_events import SessionEventType
 
-client = CopilotClient()
-session = await client.create_session(streaming=True)
+client = CopilotClient(mode="coding-agent")
+session = await client.create_session(events={"streaming": True})
+
 
 def on_usage_info(event):
     if event.type == SessionEventType.SESSION_USAGE_INFO:
         data = event.data
         pct = round(data.current_tokens / data.token_limit * 100)
         print(f"Context: {data.current_tokens}/{data.token_limit} ({pct}%)")
+
 
 session.on(on_usage_info)
 ```
@@ -350,19 +366,23 @@ import (
 	"context"
 	"fmt"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 func main() {
 	ctx := context.Background()
-	client := copilot.NewClient(nil)
+	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 	client.Start(ctx)
 
-	session, _ := client.CreateSession(ctx, &copilot.SessionConfig{
-		Streaming: copilot.Bool(true),
-		OnPermissionRequest: func(req copilot.PermissionRequest, inv copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
-			return &rpc.PermissionDecisionApproveOnce{}, nil
+	session, _ := client.CreateSession(ctx, &copilot.CreateSessionOptions{
+		Events: copilot.SessionEventOptions{
+			Streaming: copilot.Bool(true),
+		},
+		Permissions: copilot.SessionPermissionOptions{
+			OnRequest: func(req copilot.PermissionRequest, inv copilot.PermissionInvocation) (rpc.PermissionDecision, error) {
+				return &rpc.PermissionDecisionApproveOnce{}, nil
+			},
 		},
 	})
 
@@ -410,8 +430,8 @@ session.On<SessionUsageInfoEvent>(evt =>
 
 <!-- docs-validate: hidden -->
 ```java
-import com.github.copilot.CopilotSession;
-import com.github.copilot.generated.SessionUsageInfoEvent;
+import com.microsoft.copilot.CopilotSession;
+import com.microsoft.copilot.generated.SessionUsageInfoEvent;
 
 public class ContextUtilizationExample {
     static void printContext(CopilotSession session) {
@@ -439,7 +459,7 @@ session.on(SessionUsageInfoEvent.class, event -> {
 <summary><strong>Rust</strong></summary>
 
 ```rust
-use github_copilot_sdk::session_events::SessionUsageInfoData;
+use copilot_sdk::session_events::SessionUsageInfoData;
 
 let mut events = session.subscribe();
 while let Ok(event) = events.recv().await {
@@ -465,9 +485,9 @@ The result's `contextInfo` is `null` until the session has been initialized (the
 
 <!-- docs-validate: hidden -->
 ```typescript
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient } from "@microsoft/copilot-sdk";
 
-const client = new CopilotClient();
+const client = new CopilotClient({ mode: "coding-agent" });
 const session = await client.createSession({});
 
 const { contextInfo } = await session.rpc.metadata.contextInfo({
@@ -508,7 +528,7 @@ if (contextInfo) {
 from copilot import CopilotClient
 from copilot.rpc import MetadataContextInfoRequest
 
-client = CopilotClient()
+client = CopilotClient(mode="coding-agent")
 session = await client.create_session()
 
 result = await session.rpc.metadata.context_info(
@@ -550,16 +570,16 @@ import (
 	"context"
 	"fmt"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 func main() {
 	ctx := context.Background()
-	client := copilot.NewClient(nil)
+	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 	client.Start(ctx)
 
-	session, _ := client.CreateSession(ctx, &copilot.SessionConfig{})
+	session, _ := client.CreateSession(ctx, &copilot.CreateSessionOptions{})
 
 	result, _ := session.RPC.Metadata.ContextInfo(ctx, &rpc.MetadataContextInfoRequest{
 		PromptTokenLimit: 0,
@@ -592,7 +612,7 @@ if info := result.ContextInfo; info != nil {
 <summary><strong>.NET</strong></summary>
 
 ```csharp
-#pragma warning disable GHCP001 // The context-info API is experimental.
+#pragma warning disable MCPSDK001 // The context-info API is experimental.
 var result = await session.Rpc.Metadata.ContextInfoAsync(promptTokenLimit: 0, outputTokenLimit: 0);
 var info = result.ContextInfo;
 
@@ -610,9 +630,9 @@ if (info is not null)
 <summary><strong>Java</strong></summary>
 
 ```java
-import com.github.copilot.AllowCopilotExperimental;
-import com.github.copilot.CopilotSession;
-import com.github.copilot.generated.rpc.SessionMetadataContextInfoParams;
+import com.microsoft.copilot.AllowCopilotExperimental;
+import com.microsoft.copilot.CopilotSession;
+import com.microsoft.copilot.generated.rpc.SessionMetadataContextInfoParams;
 
 @AllowCopilotExperimental
 class ContextInfoExample {
@@ -640,7 +660,7 @@ class ContextInfoExample {
 <summary><strong>Rust</strong></summary>
 
 ```rust
-use github_copilot_sdk::rpc::MetadataContextInfoRequest;
+use copilot_sdk::rpc::MetadataContextInfoRequest;
 
 let result = session
     .rpc()
@@ -672,7 +692,7 @@ The example uses the fields below. The generated `UsageGetMetricsResult` type is
 |---|---|---|
 | `totalNanoAiu` | `number` | Session-wide AI credit cost, in nano-AI units |
 | `totalPremiumRequestCost` | `number` | Premium request cost across all models, after multipliers |
-| `modelMetrics` | `Record<string, ModelMetric>` | Per-model breakdown; each entry has `usage.inputTokens` (which includes `usage.cacheReadTokens` and `usage.cacheWriteTokens`), `usage.outputTokens`, and `totalNanoAiu` |
+| `modelMetrics` | `Record<string, ModelMetric>` | Per-model breakdown; each entry reports `usage.inputTokens`, `usage.outputTokens`, `usage.cacheReadTokens`, `usage.cacheWriteTokens`, and `totalNanoAiu`. `usage.inputTokens` includes both cache counts |
 
 > [!NOTE]
 > Cost is reported in **nano-AI units** (the field is named `totalNanoAiu`). The exact conversion to AI credits and the precise meaning of premium request accounting are defined by GitHub Copilot billing, not by the SDK—treat [GitHub's Copilot billing documentation](https://docs.github.com/en/copilot/managing-copilot/understanding-and-managing-copilot-usage) as the source of truth and verify before surfacing currency-like values to users. The examples divide by `1e9` as a convenience, following the SI `nano` prefix; confirm this matches current billing before relying on it. The `modelMetrics` and `tokenDetails` maps are keyed by runtime strings (model IDs and token-type names) that the SDK type system does not validate.
@@ -682,9 +702,9 @@ The example uses the fields below. The generated `UsageGetMetricsResult` type is
 
 <!-- docs-validate: hidden -->
 ```typescript
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient } from "@microsoft/copilot-sdk";
 
-const client = new CopilotClient();
+const client = new CopilotClient({ mode: "coding-agent" });
 const session = await client.createSession({});
 
 const metrics = await session.rpc.usage.getMetrics();
@@ -728,7 +748,7 @@ for (const [model, m] of Object.entries(metrics.modelMetrics)) {
 ```python
 from copilot import CopilotClient
 
-client = CopilotClient()
+client = CopilotClient(mode="coding-agent")
 session = await client.create_session()
 
 metrics = await session.rpc.usage.get_metrics()
@@ -766,15 +786,15 @@ import (
 	"context"
 	"fmt"
 
-	copilot "github.com/github/copilot-sdk/go"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
 )
 
 func main() {
 	ctx := context.Background()
-	client := copilot.NewClient(nil)
+	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 	client.Start(ctx)
 
-	session, _ := client.CreateSession(ctx, &copilot.SessionConfig{})
+	session, _ := client.CreateSession(ctx, &copilot.CreateSessionOptions{})
 
 	metrics, _ := session.RPC.Usage.GetMetrics(ctx)
 
@@ -821,7 +841,7 @@ for model, m := range metrics.ModelMetrics {
 <summary><strong>.NET</strong></summary>
 
 ```csharp
-#pragma warning disable GHCP001 // The accumulated usage metrics API is experimental.
+#pragma warning disable MCPSDK001 // The accumulated usage metrics API is experimental.
 var metrics = await session.Rpc.Usage.GetMetricsAsync();
 
 var aiCredits = (metrics.TotalNanoAiu ?? 0) / 1e9;
@@ -842,7 +862,7 @@ foreach (var (model, m) in metrics.ModelMetrics)
 
 <!-- docs-validate: hidden -->
 ```java
-import com.github.copilot.CopilotSession;
+import com.microsoft.copilot.CopilotSession;
 
 public class AccumulatedMetricsExample {
     static void printMetrics(CopilotSession session) {
@@ -901,7 +921,7 @@ for (model, m) in &metrics.model_metrics {
 
 ## Per-model AI credit pricing
 
-To estimate cost before you run a turn, read each model's token prices from `models.list`. This is a server-scoped call on the client, so it does not need a session. Prices are expressed in AI credits per billing batch of tokens. The generated `ModelBillingTokenPrices` type lists every field, including `cachePrice`.
+To estimate cost before you run a turn, read each model's token prices from `models.list`. This is a server-scoped call on the client, so it does not need a session. Prices are expressed in AI credits per billing batch of tokens. The generated `ModelBillingTokenPrices` type lists every field, including `cacheReadPrice`.
 
 | Field | Type | Description |
 |---|---|---|
@@ -918,9 +938,9 @@ To estimate cost before you run a turn, read each model's token prices from `mod
 
 <!-- docs-validate: hidden -->
 ```typescript
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient } from "@microsoft/copilot-sdk";
 
-const client = new CopilotClient();
+const client = new CopilotClient({ mode: "coding-agent" });
 
 const { models } = await client.rpc.models.list({});
 
@@ -958,7 +978,7 @@ for (const model of models) {
 from copilot import CopilotClient
 from copilot.rpc import ModelsListRequest
 
-client = CopilotClient()
+client = CopilotClient(mode="coding-agent")
 
 result = await client.rpc.models.list(ModelsListRequest())
 
@@ -1001,13 +1021,13 @@ import (
 	"context"
 	"fmt"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 func main() {
 	ctx := context.Background()
-	client := copilot.NewClient(nil)
+	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 	client.Start(ctx)
 
 	list, _ := client.RPC.Models.List(ctx, &rpc.ModelsListRequest{})
@@ -1072,9 +1092,9 @@ for _, model := range list.Models {
 
 <!-- docs-validate: hidden -->
 ```csharp
-using GitHub.Copilot;
+using Microsoft.Copilot;
 
-await using var client = new CopilotClient();
+await using var client = new CopilotClient(new CopilotClientOptions { Mode = CopilotClientMode.CodingAgent });
 
 var list = await client.Rpc.Models.ListAsync();
 
@@ -1109,7 +1129,7 @@ foreach (var model in list.Models)
 
 <!-- docs-validate: hidden -->
 ```java
-import com.github.copilot.CopilotClient;
+import com.microsoft.copilot.CopilotClient;
 
 public class ModelPricingExample {
     static void printPricing(CopilotClient client) {
@@ -1190,9 +1210,9 @@ The example uses the fields below; the generated `AccountQuotaSnapshot` type is 
 
 <!-- docs-validate: hidden -->
 ```typescript
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient } from "@microsoft/copilot-sdk";
 
-const client = new CopilotClient();
+const client = new CopilotClient({ mode: "coding-agent" });
 
 const { quotaSnapshots } = await client.rpc.account.getQuota({});
 const premium = quotaSnapshots["premium_interactions"];
@@ -1228,7 +1248,7 @@ if (premium) {
 from copilot import CopilotClient
 from copilot.rpc import AccountGetQuotaRequest
 
-client = CopilotClient()
+client = CopilotClient(mode="coding-agent")
 
 result = await client.rpc.account.get_quota(AccountGetQuotaRequest())
 premium = result.quota_snapshots.get("premium_interactions")
@@ -1266,13 +1286,13 @@ import (
 	"fmt"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 func main() {
 	ctx := context.Background()
-	client := copilot.NewClient(nil)
+	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 	client.Start(ctx)
 
 	result, _ := client.RPC.Account.GetQuota(ctx, &rpc.AccountGetQuotaRequest{})
@@ -1309,9 +1329,9 @@ if premium, ok := result.QuotaSnapshots["premium_interactions"]; ok {
 
 <!-- docs-validate: hidden -->
 ```csharp
-using GitHub.Copilot;
+using Microsoft.Copilot;
 
-await using var client = new CopilotClient();
+await using var client = new CopilotClient(new CopilotClientOptions { Mode = CopilotClientMode.CodingAgent });
 
 var result = await client.Rpc.Account.GetQuotaAsync();
 
@@ -1342,7 +1362,7 @@ if (result.QuotaSnapshots.TryGetValue("premium_interactions", out var premium))
 
 <!-- docs-validate: hidden -->
 ```java
-import com.github.copilot.CopilotClient;
+import com.microsoft.copilot.CopilotClient;
 
 public class AccountQuotaExample {
     static void printQuota(CopilotClient client) {

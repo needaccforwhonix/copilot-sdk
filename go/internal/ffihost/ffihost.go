@@ -1,4 +1,4 @@
-//go:build copilot_inprocess && (darwin || linux || windows)
+//go:build !copilot_no_inprocess && (darwin || linux || windows) && (amd64 || arm64)
 
 // Package ffihost hosts the Copilot runtime in-process by loading its native
 // library and driving JSON-RPC over the runtime's C ABI.
@@ -59,6 +59,7 @@ type ffiLibrary struct {
 	connectionOpen               func(serverID uint32, cb uintptr, userData uintptr, a unsafe.Pointer, aLen uintptr, b unsafe.Pointer, bLen uintptr, c unsafe.Pointer, cLen uintptr) uint32
 	connectionWrite              func(connID uint32, bytes unsafe.Pointer, length uintptr) bool
 	connectionClose              func(connID uint32) bool
+	connectionAdmitOwnedHost     func(connID uint32) bool
 	connectionSetUiThreadHandler func(connID uint32, enabled bool) bool
 	connectionRunUiAction        func(connID uint32, actionID uint32) bool
 }
@@ -177,6 +178,10 @@ func loadLibrary(libraryPath string) (lib *ffiLibrary, err error) {
 	purego.RegisterLibFunc(&bound.connectionClose, handle, symbolPrefix+"connection_close")
 	purego.RegisterLibFunc(&bound.connectionSetUiThreadHandler, handle, symbolPrefix+"connection_set_ui_thread_handler")
 	purego.RegisterLibFunc(&bound.connectionRunUiAction, handle, symbolPrefix+"connection_run_ui_action")
+	// Older compatible runtimes support ordinary sessions without controller admission.
+	if address, lookupErr := lookupSymbol(handle, symbolPrefix+"owned_host_connection_admit"); lookupErr == nil {
+		purego.RegisterFunc(&bound.connectionAdmitOwnedHost, address)
+	}
 
 	loadedLibrary = bound
 	loadedLibraryPath = libraryPath
@@ -300,6 +305,9 @@ func (h *Host) Start() error {
 	// Connection initialization may install Tokio's SIGCHLD handler after
 	// host startup, so repair it again before any child process can exit.
 	h.rearmForeignSignalHandlers()
+	if h.lib.connectionAdmitOwnedHost != nil && !h.lib.connectionAdmitOwnedHost(h.connectionID) {
+		return fmt.Errorf("failed to admit the SDK-owned runtime controller")
+	}
 	return nil
 }
 

@@ -90,14 +90,16 @@ pub(crate) async fn dispatch_transform(
     session_id: &SessionId,
     sections: HashMap<String, TransformSection>,
 ) -> TransformResponse {
-    let ctx = TransformContext {
-        session_id: session_id.clone(),
-    };
-
     let mut result = HashMap::with_capacity(sections.len());
     for (section_id, data) in sections {
         let content = match transform
-            .transform_section(&section_id, &data.content, ctx.clone())
+            .transform_section(
+                &section_id,
+                &data.content,
+                TransformContext {
+                    session_id: session_id.clone(),
+                },
+            )
             .await
         {
             Some(transformed) => transformed,

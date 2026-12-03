@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/internal/e2e/testharness"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/e2e/testharness"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 // TestInProcessFfiE2E exercises native-host startup and overlapping callbacks
@@ -21,14 +22,10 @@ func TestInProcessFfiE2E(t *testing.T) {
 		t.Skip("in-process FFI smoke test runs only under the inprocess transport cell")
 	}
 
-	cliPath := testharness.CLIPath()
-	if cliPath == "" {
-		t.Fatal("CLI not found. Run 'npm install' in the nodejs directory first.")
-	}
-	t.Run("should start and connect over in-process FFI", func(t *testing.T) {
-		client := copilot.NewClient(&copilot.ClientOptions{
-			Connection:    copilot.InProcessConnection{},
-			BaseDirectory: t.TempDir(),
+	t.Run("should host a transport from the original in-process connection", func(t *testing.T) {
+		fixture := testharness.NewTestContext(t)
+		client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent,
+			Runtime: copilot.InProcessConnection{BaseDirectory: fixture.HomeDir},
 		})
 		t.Cleanup(func() { client.ForceStop() })
 
@@ -36,17 +33,19 @@ func TestInProcessFfiE2E(t *testing.T) {
 			t.Fatalf("Failed to start client over in-process FFI: %v", err)
 		}
 
-		pong, err := client.Ping(t.Context(), "ffi message")
+		listener, err := client.RPC.Host.Transports().Start(t.Context(), &rpc.HostTransportStartRequest{
+			Protocol: rpc.HostTransportProtocolJSONRPC, Transport: rpc.HostTransportKindTCP,
+		})
 		if err != nil {
-			t.Fatalf("Failed to ping: %v", err)
+			t.Fatalf("Original in-process SDK connection cannot host a transport: %v", err)
 		}
-
-		if pong.Message != "pong: ffi message" {
-			t.Errorf("Expected pong.message to be 'pong: ffi message', got %q", pong.Message)
+		if listener.TransportID == "" || listener.Address == nil || *listener.Address == "" {
+			t.Fatalf("Runtime returned an incomplete listener: %+v", listener)
 		}
-
-		if pong.Timestamp.IsZero() {
-			t.Errorf("Expected non-zero pong.timestamp, got %s", pong.Timestamp)
+		if _, err := client.RPC.Host.Transports().Stop(t.Context(), &rpc.HostTransportRequest{
+			TransportID: listener.TransportID,
+		}); err != nil {
+			t.Fatalf("Stop the SDK-owned listener: %v", err)
 		}
 
 		if err := client.Stop(); err != nil {
@@ -75,8 +74,10 @@ func TestInProcessFfiE2E(t *testing.T) {
 				t.Fatal(err)
 			}
 			client := fixture.NewClient(func(options *copilot.ClientOptions) {
-				options.GitHubToken = token
-				options.BaseDirectory = fixture.HomeDir
+				options.GitHub.Token = token
+				connection := options.Runtime.(copilot.SpawnedStdioConnection)
+				connection.BaseDirectory = fixture.HomeDir
+				options.Runtime = connection
 			})
 			clients[i] = client
 			t.Cleanup(func() { client.ForceStop() })
@@ -85,22 +86,20 @@ func TestInProcessFfiE2E(t *testing.T) {
 			t.Cleanup(releases[i])
 			results[i] = make(chan result, 1)
 			go func() {
-				session, err := client.CreateSession(ctx, &copilot.SessionConfig{
-					OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-					Hooks: &copilot.SessionHooks{
-						OnSessionStart: func(input copilot.SessionStartHookInput, _ copilot.HookInvocation) (*copilot.SessionStartHookOutput, error) {
-							if input.WorkingDirectory != fixture.WorkDir {
-								return nil, fmt.Errorf("host %d cwd = %q, want %q", i, input.WorkingDirectory, fixture.WorkDir)
-							}
-							entered <- i
-							select {
-							case <-release:
-								return nil, nil
-							case <-ctx.Done():
-								return nil, ctx.Err()
-							}
-						},
+				session, err := client.CreateSession(ctx, &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, Hooks: copilot.SessionHookOptions{Handlers: &copilot.SessionHooks{
+					OnSessionStart: func(input copilot.SessionStartHookInput, _ copilot.HookInvocation) (*copilot.SessionStartHookOutput, error) {
+						if input.WorkingDirectory != fixture.WorkDir {
+							return nil, fmt.Errorf("host %d cwd = %q, want %q", i, input.WorkingDirectory, fixture.WorkDir)
+						}
+						entered <- i
+						select {
+						case <-release:
+							return nil, nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
 					},
+				}},
 				})
 				if err != nil {
 					results[i] <- result{err: err}

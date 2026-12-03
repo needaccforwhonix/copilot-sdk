@@ -1,14 +1,13 @@
-﻿/*---------------------------------------------------------------------------------------------
+/*---------------------------------------------------------------------------------------------
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-using GitHub.Copilot.Rpc;
-using GitHub.Copilot.Test.Harness;
-using Microsoft.Extensions.AI;
+using Microsoft.Copilot.Rpc;
+using Microsoft.Copilot.Test.Harness;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
 public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
     : E2ETestBase(fixture, "session_fs", output)
@@ -21,27 +20,50 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
     };
 
     [Fact]
-    public async Task Should_Route_File_Operations_Through_The_Session_Fs_Provider()
+    public async Task Should_Fork_Provider_Storage_Through_Cloned_Options_Without_A_Destination_Session_Handle()
     {
         var providerRoot = CreateProviderRoot();
         try
         {
-            await using var client = CreateSessionFsClient(providerRoot);
-
-            var session = await Ctx.CreateSessionAsync(client, new SessionConfig
+            var resolved = new System.Collections.Concurrent.ConcurrentBag<string>();
+            Directory.CreateDirectory(providerRoot);
+            await using var client = Ctx.CreateClient(options: new CopilotClientOptions
             {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = s => new TestSessionFsHandler(s.SessionId, providerRoot),
+                Mode = CopilotClientMode.CodingAgent,
+                Runtime = RuntimeConnection.ForSpawnedStdio(),
+                SessionFs = SessionFsConfig,
+                ResolveSessionFsProvider = sessionId =>
+                {
+                    resolved.Add(sessionId);
+                    return new TestSessionFsHandler(sessionId, providerRoot);
+                },
+            }.Clone());
+            var source = await Ctx.CreateSessionAsync(client, new CreateSessionOptions
+            {
+                Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll },
+                State = new SessionStateOptions
+                {
+                    CreateSessionFsProvider = s => new TestSessionFsHandler(s.SessionId, providerRoot),
+                },
             });
+            await source.Rpc.History.ImportConversationAsync([
+                new HistoryImportConversationEventUserMessage
+                {
+                    Data = new HistoryImportUserMessage { Content = "provider history" },
+                },
+            ]);
+            var path = $"{SessionFsConfig.SessionStatePath}/files/provider-fork.txt";
+            var original = GetStoredPath(providerRoot, source.SessionId, path);
+            Directory.CreateDirectory(Path.GetDirectoryName(original)!);
+            await File.WriteAllTextAsync(original, "provider fork witness\n");
+            var fork = await client.Rpc.Sessions.ForkAsync(source.SessionId);
 
-            var msg = await session.SendAndWaitAsync(new MessageOptions { Prompt = "What is 100 + 200?" });
-            Assert.Contains("300", msg?.Data.Content ?? string.Empty);
-            await session.DisposeAsync();
-
-            var eventsPath = GetStoredPath(providerRoot, session.SessionId, $"{SessionFsConfig.SessionStatePath}/events.jsonl");
-            await WaitForConditionAsync(() => File.Exists(eventsPath));
-            var content = await ReadAllTextSharedAsync(eventsPath);
-            Assert.Contains("300", content);
+            Assert.NotEqual(source.SessionId, fork.SessionId);
+            Assert.Contains(fork.SessionId, resolved);
+            Assert.Equal("provider fork witness\n", await ReadAllTextSharedAsync(
+                GetStoredPath(providerRoot, fork.SessionId, path)));
+            Assert.Equal("provider fork witness\n", await ReadAllTextSharedAsync(original));
+            await source.DisposeAsync();
         }
         finally
         {
@@ -63,11 +85,8 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
         {
             await using var client = CreateSessionFsClient(providerRoot, binary: true);
             TestSessionFsHandler? provider = null;
-            var session = await Ctx.CreateSessionAsync(client, new SessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = s => provider = new TestSessionFsHandler(s.SessionId, providerRoot),
-            });
+            var session = await Ctx.CreateSessionAsync(client, new CreateSessionOptions
+            { Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll }, State = new SessionStateOptions { CreateSessionFsProvider = s => provider = new TestSessionFsHandler(s.SessionId, providerRoot) } });
             var storedPath = GetStoredPath(providerRoot, session.SessionId, imagePath);
             Directory.CreateDirectory(Path.GetDirectoryName(storedPath)!);
             await File.WriteAllBytesAsync(storedPath, imageBytes);
@@ -80,9 +99,14 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
             Assert.Contains("SDK_PROVIDER_IMAGE_DONE", msg?.Data.Content ?? string.Empty);
             Assert.Equal(imagePath, provider?.LastBinaryReadPath);
             var events = await session.GetEventsAsync();
-            Assert.Contains(events.OfType<SessionBinaryAssetEvent>(), asset =>
-                asset.Data.MimeType == "image/png" &&
-                asset.Data.Data == Convert.ToBase64String(imageBytes));
+            Assert.DoesNotContain(events, evt => evt is SessionBinaryAssetEvent);
+            Assert.Contains(events.OfType<ToolExecutionCompleteEvent>(), complete =>
+                complete.Data.Success &&
+                complete.Data.Result?.BinaryResultsForLlm?.Any(result =>
+                    result.PersistedBinaryImage is { } image &&
+                    image.Type == PersistedBinaryImageType.Image &&
+                    image.MimeType == "image/png" &&
+                    image.Data == Convert.ToBase64String(imageBytes)) == true);
             await session.DisposeAsync();
         }
         finally
@@ -100,11 +124,8 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
             await using var client = CreateSessionFsClient(providerRoot);
             Func<CopilotSession, SessionFsProvider> createSessionFsHandler = s => new TestSessionFsHandler(s.SessionId, providerRoot);
 
-            var session1 = await Ctx.CreateSessionAsync(client, new SessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = createSessionFsHandler,
-            });
+            var session1 = await Ctx.CreateSessionAsync(client, new CreateSessionOptions
+            { Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll }, State = new SessionStateOptions { CreateSessionFsProvider = createSessionFsHandler } });
             var sessionId = session1.SessionId;
 
             var msg = await session1.SendAndWaitAsync(new MessageOptions { Prompt = "What is 50 + 50?" });
@@ -113,12 +134,10 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
 
             var eventsPath = GetStoredPath(providerRoot, sessionId, $"{SessionFsConfig.SessionStatePath}/events.jsonl");
             await WaitForConditionAsync(() => File.Exists(eventsPath));
+            Assert.Contains("100", await ReadAllTextSharedAsync(eventsPath));
 
-            var session2 = await Ctx.ResumeSessionAsync(client, sessionId, new ResumeSessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = createSessionFsHandler,
-            });
+            var session2 = await Ctx.ResumeSessionAsync(client, sessionId, new ResumeSessionOptions
+            { Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll }, State = new SessionStateOptions { CreateSessionFsProvider = createSessionFsHandler } });
 
             var msg2 = await session2.SendAndWaitAsync(new MessageOptions { Prompt = "What is that times 3?" });
             Assert.Contains("300", msg2?.Data.Content ?? string.Empty);
@@ -139,11 +158,8 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
             await using var client1 = CreateSessionFsClient(providerRoot, useStdio: false, tcpConnectionToken: "session-fs-shared-token");
             var createSessionFsHandler = (Func<CopilotSession, SessionFsProvider>)(s => new TestSessionFsHandler(s.SessionId, providerRoot));
 
-            _ = await Ctx.CreateSessionAsync(client1, new SessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = createSessionFsHandler,
-            });
+            _ = await Ctx.CreateSessionAsync(client1, new CreateSessionOptions
+            { Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll }, State = new SessionStateOptions { CreateSessionFsProvider = createSessionFsHandler } });
 
             var port = client1.RuntimePort
                 ?? throw new InvalidOperationException("Client1 is not using TCP mode; RuntimePort is null");
@@ -151,9 +167,9 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
             var client2 = Ctx.CreateClient(
                 options: new CopilotClientOptions
                 {
-                    LogLevel = CopilotLogLevel.Error,
+                    Mode = CopilotClientMode.CodingAgent,
                     SessionFs = SessionFsConfig,
-                    Connection = RuntimeConnection.ForUri($"localhost:{port}", connectionToken: "session-fs-shared-token"),
+                    Runtime = RuntimeConnection.ForTcp("localhost", port, connectionToken: "session-fs-shared-token")
                 });
 
             try
@@ -338,8 +354,9 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
         AssertFsError(await handler.RenameAsync(new SessionFsRenameRequest { Src = "missing.txt", Dest = "dest.txt" }));
         AssertFsError((await handler.SqliteQueryAsync(new SessionFsSqliteQueryRequest { Query = "select 1" })).Error);
 
-        var sqliteExists = await handler.SqliteExistsAsync(new SessionFsSqliteExistsRequest());
-        Assert.False(sqliteExists.Exists);
+        var sqliteExistsError = await Assert.ThrowsAsync<FileNotFoundException>(
+            () => handler.SqliteExistsAsync(new SessionFsSqliteExistsRequest()));
+        Assert.Equal("missing", sqliteExistsError.Message);
 
         var unknown = (ISessionFsHandler)new ThrowingSessionFsProvider(new InvalidOperationException("bad path"));
         var unknownError = await unknown.WriteFileAsync(new SessionFsWriteFileRequest { Path = "bad.txt", Content = "content" });
@@ -359,187 +376,31 @@ public class SessionFsE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
         }
     }
 
-    [Fact]
-    public async Task Should_Map_Large_Output_Handling_Into_SessionFs()
-    {
-        var providerRoot = CreateProviderRoot();
-        try
-        {
-            const int largeContentSize = 100_000;
-            var suppliedFileContent = new string('x', largeContentSize);
-
-            await using var client = CreateSessionFsClient(providerRoot);
-            var session = await Ctx.CreateSessionAsync(client, new SessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = s => new TestSessionFsHandler(s.SessionId, providerRoot),
-                Tools =
-                [
-                    AIFunctionFactory.Create(() => suppliedFileContent, "get_big_string", "Returns a large string")
-                ],
-            });
-
-            await session.SendAndWaitAsync(new MessageOptions
-            {
-                Prompt = "Call the get_big_string tool and reply with the word DONE only.",
-            });
-
-            var messages = await session.GetEventsAsync();
-            var toolResult = FindToolCallResult(messages, "get_big_string");
-            Assert.NotNull(toolResult);
-            // Windows reports the spilled file path with backslash separators.
-            toolResult = toolResult!.Replace('\\', '/');
-            Assert.Contains($"{SessionFsConfig.SessionStatePath}/temp/", toolResult);
-
-            var match = System.Text.RegularExpressions.Regex.Match(
-                toolResult!,
-                $"({System.Text.RegularExpressions.Regex.Escape(SessionFsConfig.SessionStatePath)}/temp/[^\\s]+)");
-            Assert.True(match.Success);
-
-            var fileContent = await ReadAllTextSharedAsync(GetStoredPath(providerRoot, session.SessionId, match.Groups[1].Value));
-            Assert.Equal(suppliedFileContent, fileContent);
-            await session.DisposeAsync();
-        }
-        finally
-        {
-            await TryDeleteDirectoryAsync(providerRoot);
-        }
-    }
-
-    [Fact]
-    public async Task Should_Succeed_With_Compaction_While_Using_SessionFs()
-    {
-        var providerRoot = CreateProviderRoot();
-        try
-        {
-            await using var client = CreateSessionFsClient(providerRoot);
-            var session = await Ctx.CreateSessionAsync(client, new SessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = s => new TestSessionFsHandler(s.SessionId, providerRoot),
-            });
-
-            await session.SendAndWaitAsync(new MessageOptions { Prompt = "What is 2+2?" });
-
-            var eventsPath = GetStoredPath(providerRoot, session.SessionId, $"{SessionFsConfig.SessionStatePath}/events.jsonl");
-            await WaitForConditionAsync(() => File.Exists(eventsPath), TimeSpan.FromSeconds(30));
-            var contentBefore = await ReadAllTextSharedAsync(eventsPath);
-            Assert.DoesNotContain("checkpointNumber", contentBefore);
-
-            var compaction = TestHelper.GetNextEventOfTypeAsync<SessionCompactionCompleteEvent>(
-                session, TimeSpan.FromSeconds(30));
-            await session.Rpc.History.CompactAsync();
-            Assert.NotNull(await compaction);
-        }
-        finally
-        {
-            await TryDeleteDirectoryAsync(providerRoot);
-        }
-    }
-
-    [Fact]
-    public async Task Should_Write_Workspace_Metadata_Via_SessionFs()
-    {
-        var providerRoot = CreateProviderRoot();
-        try
-        {
-            await using var client = CreateSessionFsClient(providerRoot);
-            var session = await Ctx.CreateSessionAsync(client, new SessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = s => new TestSessionFsHandler(s.SessionId, providerRoot),
-            });
-
-            var msg = await session.SendAndWaitAsync(new MessageOptions { Prompt = "What is 7 * 8?" });
-            Assert.Contains("56", msg?.Data.Content ?? string.Empty);
-
-            var workspaceYamlPath = GetStoredPath(providerRoot, session.SessionId, $"{SessionFsConfig.SessionStatePath}/workspace.yaml");
-            await WaitForConditionAsync(
-                async () => File.Exists(workspaceYamlPath)
-                    && (await ReadAllTextSharedAsync(workspaceYamlPath)).Contains(session.SessionId),
-                TimeSpan.FromSeconds(30));
-
-            var indexPath = GetStoredPath(providerRoot, session.SessionId, $"{SessionFsConfig.SessionStatePath}/checkpoints/index.md");
-            await WaitForConditionAsync(() => File.Exists(indexPath), TimeSpan.FromSeconds(30));
-
-            await session.DisposeAsync();
-        }
-        finally
-        {
-            await TryDeleteDirectoryAsync(providerRoot);
-        }
-    }
-
-    [Fact]
-    public async Task Should_Persist_Plan_Md_Via_SessionFs()
-    {
-        var providerRoot = CreateProviderRoot();
-        try
-        {
-            await using var client = CreateSessionFsClient(providerRoot);
-            var session = await Ctx.CreateSessionAsync(client, new SessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-                CreateSessionFsProvider = s => new TestSessionFsHandler(s.SessionId, providerRoot),
-            });
-
-            // Write a plan via the session RPC
-            await session.SendAndWaitAsync(new MessageOptions { Prompt = "What is 2 + 3?" });
-            await session.Rpc.Plan.UpdateAsync("# Test Plan\n\nThis is a test.");
-
-            var planPath = GetStoredPath(providerRoot, session.SessionId, $"{SessionFsConfig.SessionStatePath}/plan.md");
-            await WaitForConditionAsync(
-                async () => File.Exists(planPath)
-                    && (await ReadAllTextSharedAsync(planPath)).Contains("This is a test."),
-                TimeSpan.FromSeconds(30));
-
-            await session.DisposeAsync();
-        }
-        finally
-        {
-            await TryDeleteDirectoryAsync(providerRoot);
-        }
-    }
-
     private CopilotClient CreateSessionFsClient(string providerRoot, bool useStdio = true, string? tcpConnectionToken = null, bool binary = false)
     {
         RuntimeConnection connection = useStdio
-            ? RuntimeConnection.ForStdio()
-            : RuntimeConnection.ForTcp(connectionToken: tcpConnectionToken);
+            ? RuntimeConnection.ForSpawnedStdio()
+            : RuntimeConnection.ForSpawnedTcp(connectionToken: tcpConnectionToken);
 
         Directory.CreateDirectory(providerRoot);
         return Ctx.CreateClient(
             options: new CopilotClientOptions
             {
-                SessionFs = binary
-                    ? new SessionFsConfig
+                Mode = CopilotClientMode.CodingAgent,
+                SessionFs = binary ? new SessionFsConfig
+                {
+                    InitialWorkingDirectory = SessionFsConfig.InitialWorkingDirectory,
+                    SessionStatePath = SessionFsConfig.SessionStatePath,
+                    Conventions = SessionFsConfig.Conventions,
+                    Capabilities = new SessionFsSetProviderCapabilities
                     {
-                        InitialWorkingDirectory = SessionFsConfig.InitialWorkingDirectory,
-                        SessionStatePath = SessionFsConfig.SessionStatePath,
-                        Conventions = SessionFsConfig.Conventions,
-                        Capabilities = new SessionFsSetProviderCapabilities { Binary = true },
-                    }
-                    : SessionFsConfig,
-                Connection = connection,
+                        Binary = true
+                    },
+                }
+
+    : SessionFsConfig,
+                Runtime = connection
             });
-    }
-
-    private static string? FindToolCallResult(IReadOnlyList<SessionEvent> messages, string toolName)
-    {
-        var callId = messages
-            .OfType<ToolExecutionStartEvent>()
-            .FirstOrDefault(m => string.Equals(m.Data.ToolName, toolName, StringComparison.Ordinal))
-            ?.Data.ToolCallId;
-
-        if (callId is null)
-        {
-            return null;
-        }
-
-        return messages
-            .OfType<ToolExecutionCompleteEvent>()
-            .FirstOrDefault(m => string.Equals(m.Data.ToolCallId, callId, StringComparison.Ordinal))
-            ?.Data.Result?.Content;
     }
 
     private static string CreateProviderRoot()

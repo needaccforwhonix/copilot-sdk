@@ -5,16 +5,42 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"strings"
 	"testing"
 
-	"github.com/github/copilot-sdk/go/internal/jsonrpc2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/jsonrpc2"
 )
 
 var _ interface {
 	List(context.Context) (*MCPServerList, error)
 	ListConfigured(context.Context) (*MCPConfiguredServerList, error)
 } = (*MCPAPI)(nil)
+
+// The legacy result name must stay assignable to the canonical save result.
+var _ *MCPSecretSaveResult = (*MCPSecretsSaveResult)(nil)
+
+func TestMCPSecretSaveDisplayRedactsWithoutChangingWire(t *testing.T) {
+	request := MCPSecretSaveRequest{SecretID: "server/key", Value: "synthetic-mcp-credential"}
+	for _, format := range []string{"%v", "%+v", "%#v"} {
+		display := fmt.Sprintf(format, request)
+		if strings.Contains(display, request.Value) || !strings.Contains(display, "<redacted>") {
+			t.Errorf("%s exposes credential: %s", format, display)
+		}
+	}
+	data, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]string
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire["value"] != request.Value || wire["secretId"] != request.SecretID {
+		t.Fatalf("wire fields changed: %s", data)
+	}
+}
 
 func TestMCPListUsesParameterlessWireContract(t *testing.T) {
 	clientToServerReader, clientToServerWriter := io.Pipe()

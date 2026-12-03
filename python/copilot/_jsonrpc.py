@@ -52,6 +52,30 @@ class _RequestCancelledError(Exception):
     """Raised when the peer cancels an incoming request."""
 
 
+def _is_dispatch_cancellation(error: BaseException) -> bool:
+    """Whether ``error`` cancels the running dispatch task rather than reports a handler failure.
+
+    A CancelledError raised by a handler itself, for example from awaiting a future
+    that its owner cancelled, is a handler failure that still needs an answer.
+    """
+    task = asyncio.current_task()
+    return isinstance(error, asyncio.CancelledError) and task is not None and task.cancelling() > 0
+
+
+def _propagates_unanswered(error: BaseException) -> bool:
+    """Whether a dispatch re-raises ``error`` instead of answering its request with a failure.
+
+    A cancellation of the running dispatch task, an exit or interrupt (``SystemExit``,
+    ``KeyboardInterrupt``) and the coroutine being closed (``GeneratorExit``) propagate.
+    Anything else a handler raises is a handler failure that still needs an answer,
+    including a ``BaseException`` that is not an ``Exception``, such as the one
+    ``pytest.fail()`` raises.
+    """
+    return isinstance(
+        error, (KeyboardInterrupt, SystemExit, GeneratorExit)
+    ) or _is_dispatch_cancellation(error)
+
+
 RequestHandler = Callable[[dict], dict | None | Awaitable[dict | None]]
 RawRequestHandler = Callable[[dict], None | Awaitable[None]]
 
@@ -138,6 +162,7 @@ class JsonRpcClient:
         self._pending_inline_callbacks: dict[str, Callable[[Any], None]] = {}
         self.notification_handler: Callable[[str, dict], None] | None = None
         self.notification_method_handlers: dict[str, Callable[[dict], Any]] = {}
+        self._inline_notification_methods: set[str] = set()
         self.request_handlers: dict[str, RequestHandler] = {}
         self._cancellable_request_methods: set[str] = set()
         self._ordered_request_methods: set[str] = set()
@@ -149,6 +174,7 @@ class JsonRpcClient:
         self._stderr_thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._write_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._transport_closed = False
         self._pending_lock = threading.Lock()
         self._process_exit_error: str | None = None
@@ -189,6 +215,11 @@ class JsonRpcClient:
         """Get captured stderr output"""
         with self._stderr_lock:
             return "".join(self._stderr_output).strip()
+
+    @property
+    def is_closed(self) -> bool:
+        with self._pending_lock:
+            return self._transport_closed or not self._running
 
     async def stop(self):
         """Stop listening and fail outstanding requests."""
@@ -266,18 +297,66 @@ class JsonRpcClient:
         }
 
         completion_cancellation = (
-            _CompletionCancellation() if method == "session.sendAndWait" else None
+            _CompletionCancellation()
+            if method
+            in (
+                "session.sendAndWait",
+                "session.featureFlags.read",
+                "localModels.watch",
+                "feedback.upload.read",
+                "taskAnalytics.classifyTrajectory",
+                "session.resume",
+                "host.transports.start",
+                "host.transports.wait",
+            )
+            else None
         )
+        start_write = None
         try:
-            if completion_cancellation is None:
+            if method == "host.transports.start":
+                # Keep the accepted write and final response alive across task cancellation.
+                start_write = asyncio.create_task(self._send_message(message))
+                await asyncio.shield(start_write)
+            elif completion_cancellation is None:
                 await self._send_message(message)
             else:
                 await self._send_message(message, completion_cancellation=completion_cancellation)
             if timeout is not None:
-                result = await asyncio.wait_for(future, timeout=timeout)
+                result = await asyncio.wait_for(
+                    asyncio.shield(future) if start_write is not None else future,
+                    timeout=timeout,
+                )
             else:
-                result = await future
+                result = await asyncio.shield(future) if start_write is not None else await future
         except (asyncio.CancelledError, TimeoutError):
+            if start_write is not None:
+
+                async def cleanup_start() -> None:
+                    await start_write
+                    await self.notify("$/cancelRequest", {"id": request_id})
+                    try:
+                        result = await future
+                    except JsonRpcError as error:
+                        if (
+                            error.code == -32800
+                            and error.message == "Request cancelled"
+                            and error.data is None
+                        ):
+                            return
+                        raise
+                    await self.request(
+                        "host.transports.stop", {"transportId": result["transportId"]}
+                    )
+
+                cleanup = asyncio.create_task(cleanup_start())
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        if cleanup.done():
+                            break
+                cleanup.result()
+                raise
             if completion_cancellation is not None:
                 completion_cancellation.cancelled.set()
             if completion_cancellation is not None and completion_cancellation.written.is_set():
@@ -296,7 +375,7 @@ class JsonRpcClient:
                 method,
                 request_id,
                 "failed",
-                exc_info=True,
+                exc_info=method not in ("sessions.import", "memories.import"),
             )
             raise
         else:
@@ -339,18 +418,32 @@ class JsonRpcClient:
         """Set the handler for incoming notifications from the server."""
         self.notification_handler = handler
 
-    def set_notification_method_handler(self, method: str, handler: Callable[[dict], Any] | None):
+    def set_notification_method_handler(
+        self,
+        method: str,
+        handler: Callable[[dict], Any] | None,
+        *,
+        prepare_inline: bool = False,
+    ):
         """Register a handler for a specific server-to-client notification method.
 
         Notifications carry no ``id`` and expect no response, so they are
         dispatched separately from request handlers. A registered method
         handler takes precedence over the generic notification handler. The
         handler may be a coroutine function; its result is awaited.
+
+        With ``prepare_inline``, the handler captures bounded state on the reader
+        thread and returns an awaitable for event-loop delivery. Preparation must
+        not invoke application callbacks.
         """
         if handler is None:
             self.notification_method_handlers.pop(method, None)
         else:
             self.notification_method_handlers[method] = handler
+        if handler is not None and prepare_inline:
+            self._inline_notification_methods.add(method)
+        else:
+            self._inline_notification_methods.discard(method)
 
     def set_request_handler(
         self,
@@ -444,15 +537,33 @@ class JsonRpcClient:
                     raise ProcessExitedError(self._get_process_exit_error()) from exc
 
         # Run in thread pool to avoid blocking
-        await loop.run_in_executor(None, write)
+        try:
+            await loop.run_in_executor(None, write)
+        except ProcessExitedError:
+            # Publish connection loss even if the writer detects it before the reader.
+            # Do not hold _write_lock: on_close may need to unblock other writers.
+            await loop.run_in_executor(None, self._report_close)
+            raise
 
     def _read_loop(self):
         """Read messages from the stream (runs in thread)"""
         try:
-            while self._running:
+            while self._running and not self._transport_closed:
                 message = self._read_message()
                 if message:
-                    self._handle_message(message)
+                    if "id" in message and ("result" in message or "error" in message):
+                        # Inline application callbacks must not delay close publication.
+                        # Response admission checks retirement under _pending_lock.
+                        if not self._running:
+                            break
+                        self._handle_message(message)
+                        continue
+                    # Queue dispatch before close cleanup, or discard a read
+                    # that completed after a writer published connection loss.
+                    with self._close_lock:
+                        if not self._running or self._transport_closed:
+                            break
+                        self._handle_message(message)
                 else:
                     # No message means stream closed - process likely exited
                     break
@@ -460,15 +571,28 @@ class JsonRpcClient:
             # Stream closed - check if process exited
             pass
         except Exception:
-            if self._running:
+            # A read from a stream this client already closed (force_stop on a
+            # socket transport) is the end of the stream, not a malformed message.
+            if self._running and not getattr(self.process.stdout, "closed", False):
                 logger.warning("Failed to parse incoming JSON-RPC message", exc_info=True)
 
         # Process exited or read failed - fail all pending requests
         if self._running:
             logger.debug("JSON-RPC read loop ended")
-            self._fail_pending_requests()
-            if self.on_close is not None:
-                self.on_close()
+            self._report_close()
+
+    def _report_close(self):
+        """Publish connection loss before either readers or writers report failure."""
+        with self._close_lock:
+            with self._pending_lock:
+                if not self._running or self._transport_closed:
+                    return
+                self._transport_closed = True
+            try:
+                if self.on_close is not None:
+                    self.on_close()
+            finally:
+                self._fail_pending_requests()
 
     def _fail_pending_requests(self, error_msg: str | None = None):
         """Latch transport closure and fail all pending requests."""
@@ -570,6 +694,8 @@ class JsonRpcClient:
         # Check if it's a response to our request
         if "id" in message:
             with self._pending_lock:
+                if self._transport_closed:
+                    return
                 future = self.pending_requests.get(message["id"])
                 inline_cb = self._pending_inline_callbacks.pop(message["id"], None)
 
@@ -627,7 +753,15 @@ class JsonRpcClient:
             handler = self.notification_method_handlers.get(method)
             if handler is not None and self._loop:
                 # Method-specific notification handler takes precedence.
-                self._loop.call_soon_threadsafe(self._dispatch_notification, handler, params)
+                if method in self._inline_notification_methods:
+                    try:
+                        outcome = handler(params)
+                    except Exception:  # pylint: disable=broad-except
+                        logger.warning("Notification handler raised", exc_info=True)
+                        return
+                    self._loop.call_soon_threadsafe(self._schedule_notification, outcome)
+                else:
+                    self._loop.call_soon_threadsafe(self._dispatch_notification, handler, params)
                 return
             if self.notification_handler and self._loop:
                 # Schedule notification handler on the event loop for thread safety
@@ -690,7 +824,9 @@ class JsonRpcClient:
     ) -> None:
         try:
             outcome = handler(message.get("params", {}))
-        except Exception as error:
+        except BaseException as error:  # pylint: disable=broad-except
+            if _propagates_unanswered(error):
+                raise
 
             async def failed(error=error):
                 raise error
@@ -723,6 +859,9 @@ class JsonRpcClient:
         except Exception:  # pylint: disable=broad-except
             logger.warning("Notification handler raised", exc_info=True)
             return
+        self._schedule_notification(outcome)
+
+    def _schedule_notification(self, outcome: Any) -> None:
         if inspect.isawaitable(outcome):
 
             async def _await_outcome():
@@ -740,7 +879,11 @@ class JsonRpcClient:
             outcome = handler(message)
             if inspect.isawaitable(outcome):
                 await outcome
-        except Exception:  # pylint: disable=broad-except
+        except BaseException as exc:  # pylint: disable=broad-except
+            # A handler's own CancelledError or another BaseException that is not an
+            # Exception still needs an answer, or the runtime waits for it forever.
+            if _propagates_unanswered(exc):
+                raise
             logger.debug(
                 "Error handling raw JSON-RPC method %s",
                 message.get("method", ""),
@@ -793,6 +936,22 @@ class JsonRpcClient:
                 exc_info=True,
             )
             await self._send_error_response(message["id"], -32603, str(exc), None)
+        except BaseException as exc:  # pylint: disable=broad-except
+            # A handler's own CancelledError (from awaiting a future that its owner
+            # cancelled, say) or another BaseException that is not an Exception still
+            # needs an answer, or the runtime waits for this request forever.
+            if _propagates_unanswered(exc):
+                raise
+            logger.debug(
+                "Error handling JSON-RPC method %s: %s",
+                message.get("method", ""),
+                type(exc).__name__,
+                exc_info=True,
+            )
+            if not self._transport_closed:
+                await self._send_error_response(
+                    message["id"], -32603, str(exc) or type(exc).__name__, None
+                )
         finally:
             if cancellation_id is not None:
                 with self._pending_lock:

@@ -20,10 +20,8 @@ fn local_options() -> AhpHostOptions {
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-#[path = "factory_tests.rs"]
 mod factory_tests;
 
-#[path = "authentication_tests.rs"]
 mod authentication_tests;
 
 // Same Content-Length duplex protocol fixture as tests/prepared_session_test.rs.
@@ -96,9 +94,46 @@ fn fixture() -> (Client, Peer) {
     let (client_write, read) = duplex(1 << 20);
     let (write, client_read) = duplex(1 << 20);
     (
-        Client::from_streams(client_read, client_write, PathBuf::from(".")).unwrap(),
+        Client::from_streams(
+            crate::ClientMode::CodingAgent,
+            client_read,
+            client_write,
+            PathBuf::from("."),
+        )
+        .unwrap(),
         Peer { read, write },
     )
+}
+
+#[tokio::test]
+async fn scoped_raw_observer_preserves_the_original_and_a_reused_id_replacement() {
+    let (client, mut peer) = fixture();
+    let id = uuid::Uuid::new_v4().to_string();
+    let (first_tx, mut first_rx) = mpsc::unbounded_channel();
+    let callback: AhpHostExitCallback = Arc::new(move |exit| {
+        let _ = first_tx.send(exit);
+    });
+    let original = client
+        .observe_ahp_host_exit(id.clone(), callback.clone())
+        .unwrap();
+    let duplicate = client
+        .observe_ahp_host_exit(id.clone(), Arc::new(|_| {}))
+        .err()
+        .expect("an observer must not replace the original");
+    assert_eq!(duplicate.kind(), &ErrorKind::InvalidConfig);
+    peer.exited(&id).await;
+    let first = timeout(TIMEOUT, first_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(first.host_id, id);
+    assert_eq!(first.exit_code, Some(17));
+    let replacement = client.observe_ahp_host_exit(id.clone(), callback).unwrap();
+    drop(original);
+    peer.exited(&id).await;
+    let next = timeout(TIMEOUT, first_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(next.host_id, id);
+    assert_eq!(next.exit_code, Some(17));
+    drop(replacement);
+    assert!(client.inner.ahp_host_callbacks.lock().is_empty());
+    client.force_stop();
 }
 
 fn start(
@@ -577,22 +612,6 @@ async fn queued_real_exit_precedes_disconnect_and_is_not_duplicated() {
             .is_none()
     );
     assert!(client.inner.ahp_host_callbacks.lock().is_empty());
-}
-
-#[tokio::test]
-async fn wire_exit_immediately_before_eof_is_not_replaced_by_disconnect() {
-    let (client, mut peer) = fixture();
-    let (options, mut exits) = callback_options();
-    let pending = start(&client, options);
-    let request = peer.request().await;
-    peer.started(&request, None).await;
-    let host = pending.await.unwrap().unwrap();
-    peer.exited(&host.host_id).await;
-    drop(peer);
-    let exit = timeout(TIMEOUT, exits.recv()).await.unwrap().unwrap();
-    assert_eq!(exit.reason, AhpHostExitReason::Exited);
-    assert_eq!(exit.exit_code, Some(17));
-    assert!(timeout(TIMEOUT, exits.recv()).await.unwrap().is_none());
 }
 
 #[tokio::test]

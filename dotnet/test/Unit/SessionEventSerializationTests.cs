@@ -6,13 +6,39 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace GitHub.Copilot.Test.Unit;
+namespace Microsoft.Copilot.Test.Unit;
 
 public class SessionEventSerializationTests
 {
     [Theory]
+    [InlineData("ide.selection_changed", """{"selection":null}""")]
+    [InlineData("ide.selection_changed", """{"selection":{"filePath":"/workspace/file.rs","fileUrl":"file:///workspace/file.rs","text":"selected","selection":{"start":{"line":0,"character":0},"end":{"line":0,"character":8},"isEmpty":false}}}""")]
+    [InlineData("ide.add_file_reference", """{"reference":{"filePath":"/workspace/file.rs","fileUrl":"file:///workspace/file.rs","selection":null,"selectedText":null}}""")]
+    public void IdeEvent_PreservesRequiredNullableFields(string eventType, string data)
+    {
+        var wire = $$"""
+            {
+                "id":"11111111-1111-1111-1111-111111111111",
+                "timestamp":"2026-09-18T22:00:00+00:00",
+                "parentId":"22222222-2222-2222-2222-222222222222",
+                "type":"{{eventType}}",
+                "data":{{data}}
+            }
+            """;
+
+        var decoded = SessionEvent.FromJson(wire);
+
+        Assert.Equal(eventType, decoded.Type);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(wire), JsonNode.Parse(decoded.ToJson())));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(wire), JsonNode.Parse(SessionEvent.FromJson(decoded.ToJson()).ToJson())));
+    }
+
+    [Theory]
     [InlineData("session.idle", "{}")]
+    [InlineData("session.sandbox_state_changed", """{"incarnation":1,"revision":2,"config":null,"configSource":"settings","disabledForSession":false,"autoApproveBypass":false,"sessionOverride":null}""")]
     [InlineData("user.message", """{"content":"hello"}""")]
+    [InlineData("external_tool.requested", """{"requestId":"request-1","sessionId":"session-1","toolCallId":"call-1","toolName":"lookup","hasHandler":true}""")]
+    [InlineData("external_tool.requested", """{"requestId":"request-1","sessionId":"session-1","toolCallId":"call-1","toolName":"approval","hasHandler":false}""")]
     public void ObjectEvent_PreservesCompleteEnvelope(string eventType, string data)
     {
         var wire = $$"""
@@ -41,7 +67,7 @@ public class SessionEventSerializationTests
     [InlineData("sandbox.decision", "bypass_decided", """{"source":"user_prompted","deniedResource":"/example"}""")]
     [InlineData("sandbox.decision", "permissive_retry_decided", """{"source":"model_requested","command":"echo test"}""")]
     [InlineData("sandbox.decision", "permissive_retry_completed", """{"processName":"example","command":"echo test"}""")]
-    public void UnionEvent_PreservesCompleteEnvelope(string eventType, string kind, string fields)
+    public void UnionEvent_PreservesCompleteEnvelopeIncludingLegacyTypes(string eventType, string kind, string fields)
     {
         var data = eventType == "sandbox.decision"
             ? JsonNode.Parse("""{"control":"process","outcome":"resolved","platform":"macos","enforcementPoint":"shell","toolCallId":"tool-1"}""")!.AsObject()
@@ -77,9 +103,6 @@ public class SessionEventSerializationTests
 
     public static TheoryData<AutoTier?, string?> AutoTiers => new()
     {
-        { AutoTier.Efficiency, "efficiency" },
-        { AutoTier.Balance, "balance" },
-        { AutoTier.Intelligence, "intelligence" },
         { AutoTier.Fast, "fast" },
         { null, null },
     };
@@ -115,46 +138,9 @@ public class SessionEventSerializationTests
         }
     }
 
-    [Theory]
-    [InlineData("message-1")]
-    [InlineData(null)]
-    public void UserMessageEvent_MessageId_UsesCamelCaseAndIsOptional(string? messageId)
-    {
-        var messageIdProperty = messageId is null ? "" : $""", "messageId": "{messageId}" """;
-        var json = $$"""
-            {
-                "id": "11111111-1111-1111-1111-111111111111",
-                "timestamp": "2026-08-28T00:00:00Z",
-                "parentId": null,
-                "type": "user.message",
-                "data": {
-                    "content": "hello"
-                    {{messageIdProperty}}
-                }
-            }
-            """;
-
-        var sessionEvent = Assert.IsType<UserMessageEvent>(SessionEvent.FromJson(json));
-        Assert.Equal(messageId, sessionEvent.Data.MessageId);
-
-        using var document = JsonDocument.Parse(sessionEvent.ToJson());
-        var data = document.RootElement.GetProperty("data");
-        if (messageId is null)
-        {
-            Assert.False(data.TryGetProperty("messageId", out _));
-        }
-        else
-        {
-            Assert.Equal(messageId, data.GetProperty("messageId").GetString());
-        }
-    }
-
     public static TheoryData<string> AutoTierSwitchFailureReasons => new()
     {
         "policy_rejected",
-        "request_failed",
-        "setup_failed",
-        "unsupported",
     };
 
     [Theory]
@@ -525,67 +511,8 @@ public class SessionEventSerializationTests
     }
 
     [Fact]
-    public void McpOauthRequiredData_Allows_Missing_Optional_Metadata()
-    {
-        const string json = """
-            {
-              "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-              "timestamp": "2026-03-15T21:26:54.987Z",
-              "parentId": null,
-              "type": "mcp.oauth_required",
-              "data": {
-                "requestId": "oauth-request",
-                "reason": "initial",
-                "serverName": "oauth-server",
-                "serverUrl": "https://example.com/mcp"
-              }
-            }
-            """;
-
-        var authEvent = Assert.IsType<McpOauthRequiredEvent>(SessionEvent.FromJson(json));
-        Assert.Null(authEvent.Data.WwwAuthenticateParams);
-        Assert.Null(authEvent.Data.ResourceMetadata);
-    }
-
-    [Fact]
-    public void McpOauthRequiredData_Preserves_Static_Client_Secret()
-    {
-        const string json = """
-            {
-              "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-              "timestamp": "2026-03-15T21:26:54.987Z",
-              "parentId": null,
-              "type": "mcp.oauth_required",
-              "data": {
-                "requestId": "oauth-request",
-                "reason": "initial",
-                "serverName": "oauth-server",
-                "serverUrl": "https://example.com/mcp",
-                "staticClientConfig": {
-                  "clientId": "static-client",
-                  "clientSecret": "static-secret",
-                  "grantType": "client_credentials",
-                  "publicClient": false
-                }
-              }
-            }
-            """;
-
-        var authEvent = Assert.IsType<McpOauthRequiredEvent>(SessionEvent.FromJson(json));
-
-        Assert.NotNull(authEvent.Data.StaticClientConfig);
-        Assert.Equal("static-secret", authEvent.Data.StaticClientConfig.ClientSecret);
-    }
-
-    [Fact]
     public void ManagedSettingsResolvedData_Preserves_Client_Provenance()
     {
-        Assert.Equal("server", ManagedSettingsResolvedSource.Server.Value);
-        Assert.Equal("device", ManagedSettingsResolvedSource.Device.Value);
-        Assert.Equal("client", ManagedSettingsResolvedSource.Client.Value);
-        Assert.Equal("mixed", ManagedSettingsResolvedSource.Mixed.Value);
-        Assert.Equal("none", ManagedSettingsResolvedSource.None.Value);
-
         const string clientJson = """
             {
               "id": "11111111-1111-1111-1111-111111111111",

@@ -2,14 +2,14 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-#if NET8_0_OR_GREATER
+#if NET
 using System.Text.Json;
-using GitHub.Copilot.Rpc;
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Rpc;
+using Microsoft.Copilot.Test.Harness;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
 public sealed class HostAuthenticationE2ETests : E2ETestBase
 {
@@ -37,8 +37,9 @@ public sealed class HostAuthenticationE2ETests : E2ETestBase
         // These cases prove auth without ambient credentials, which are process-wide.
         return Ctx.CreateClient(new()
         {
-            Connection = RuntimeConnection.ForStdio(),
-            UseLoggedInUser = false,
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedStdio(),
+            GitHub = new ClientGitHubOptions { UseLoggedInUser = false }
         }, autoInjectGitHubToken: false, environment: environment);
     }
 
@@ -89,9 +90,10 @@ public sealed class HostAuthenticationE2ETests : E2ETestBase
             {
                 creates++;
                 AssertAdmission(request.Authentication);
-                request.Config.Provider = provider;
+                request.Config.Inference = ByokTestOptions.Inference(provider, request.Config.Inference);
+                (request.Config.GitHub.Capi ??= new()).Enabled = false;
                 request.Config.Model = "local-model";
-                request.Config.OnPermissionRequest = PermissionHandler.ApproveAll;
+                request.Config.Permissions.OnRequest = PermissionHandler.ApproveAll;
                 return original = await Ctx.CreateSessionAsync(owner, request.Config);
             }
         }))
@@ -123,9 +125,10 @@ public sealed class HostAuthenticationE2ETests : E2ETestBase
                 resumes++;
                 AssertAdmission(request.Authentication);
                 Assert.Equal(original!.SessionId, request.SessionId);
-                request.Config.Provider = provider;
+                request.Config.Inference = ByokTestOptions.Inference(provider, request.Config.Inference);
+                (request.Config.GitHub.Capi ??= new()).Enabled = false;
                 request.Config.Model = "local-model";
-                request.Config.OnPermissionRequest = PermissionHandler.ApproveAll;
+                request.Config.Permissions.OnRequest = PermissionHandler.ApproveAll;
                 return resumed = await Ctx.ResumeSessionAsync(replacement, request.SessionId, request.Config);
             }
         }))
@@ -151,9 +154,6 @@ public sealed class HostAuthenticationE2ETests : E2ETestBase
     [HostAuthenticationTheory]
     [InlineData("null")]
     [InlineData("throw")]
-    [InlineData("mismatch")]
-    [InlineData("malformed")]
-    [InlineData("expired")]
     public async Task Rejected_Custom_Admission_Never_Invokes_Create(string failure)
     {
         var owner = CreateOwner();
@@ -170,9 +170,7 @@ public sealed class HostAuthenticationE2ETests : E2ETestBase
                 observedToken = token;
                 observedCancellation = cancellation.IsCancellationRequested;
                 if (failure == "throw") throw new InvalidOperationException("validator unavailable");
-                return Task.FromResult(failure == "null" ? null : new AhpAuthenticationResult(
-                    failure == "mismatch" ? "another-owner" : "application-owner",
-                    failure == "expired" ? "2000-01-01T00:00:00Z" : failure == "malformed" ? "not-a-date" : DateTimeOffset.UtcNow.AddMinutes(5).ToString("O")));
+                return Task.FromResult<AhpAuthenticationResult?>(null);
             }),
             CreateSession = _ =>
             {

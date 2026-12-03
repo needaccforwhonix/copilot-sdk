@@ -19,27 +19,45 @@ fn listener_negotiation_logs_do_not_echo_remote_errors() {
 }
 
 #[test]
-fn deserialize_notification() {
-    let json = r#"{"jsonrpc":"2.0","method":"session.event","params":{"id":"e1"}}"#;
-    let msg: JsonRpcMessage = serde_json::from_str(json).unwrap();
-    assert!(matches!(msg, JsonRpcMessage::Notification(n) if n.method == "session.event"));
+fn import_logs_do_not_echo_remote_errors() {
+    let message = "Unsupported session record type 'private-import-content'.";
+    for method in ["sessions.import", "memories.import"] {
+        assert_eq!(
+            remote_error_log_message(method, message),
+            "import request rejected"
+        );
+    }
+    assert_eq!(remote_error_log_message("ping", message), message);
 }
 
 #[test]
-fn deserialize_request() {
-    let json =
-        r#"{"jsonrpc":"2.0","id":5,"method":"permission.request","params":{"kind":"shell"}}"#;
-    let msg: JsonRpcMessage = serde_json::from_str(json).unwrap();
-    assert!(
-        matches!(msg, JsonRpcMessage::Request(r) if r.id == 5 && r.method == "permission.request")
-    );
-}
-
-#[test]
-fn deserialize_response_with_result() {
-    let json = r#"{"jsonrpc":"2.0","id":3,"result":{"ok":true}}"#;
-    let msg: JsonRpcMessage = serde_json::from_str(json).unwrap();
-    assert!(matches!(msg, JsonRpcMessage::Response(r) if r.id == 3 && !r.is_error()));
+fn deserialize_classifies_messages_by_id_and_method() {
+    for (json, id, method) in [
+        (
+            r#"{"jsonrpc":"2.0","method":"session.event","params":{"id":"e1"}}"#,
+            None,
+            Some("session.event"),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":5,"method":"permission.request","params":{"kind":"shell"}}"#,
+            Some(5),
+            Some("permission.request"),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"result":{"ok":true}}"#,
+            Some(3),
+            None,
+        ),
+    ] {
+        let msg = serde_json::from_str(json).unwrap();
+        let actual = match &msg {
+            JsonRpcMessage::Notification(n) => (None, Some(n.method.as_str())),
+            JsonRpcMessage::Request(r) => (Some(r.id), Some(r.method.as_str())),
+            JsonRpcMessage::Response(r) if !r.is_error() => (Some(r.id), None),
+            other => panic!("unexpected message for {json}: {other:?}"),
+        };
+        assert_eq!(actual, (id, method), "{json}");
+    }
 }
 
 #[test]
@@ -123,13 +141,20 @@ fn a_peer_message_is_repeated_without_its_quoted_values() {
 }
 
 #[test]
-fn deserialize_rejects_non_object() {
-    let result = serde_json::from_str::<JsonRpcMessage>(r#""not an object""#);
-    assert!(result.is_err());
-}
-
-#[test]
 fn frame_decoder_preserves_message_classification_payloads_and_errors() {
+    let raw_count = Arc::new(AtomicUsize::new(0));
+    let pending = RwLock::new(HashMap::from([1, 2].map(|id| {
+        let (sender, _) = oneshot::channel();
+        (
+            id,
+            PendingRequest {
+                sender: Some(sender),
+                mode: ResponseMode::Raw {
+                    _request: RawRequest::new(raw_count.clone()),
+                },
+            },
+        )
+    })));
     for body in [
         r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
         r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
@@ -143,6 +168,9 @@ fn frame_decoder_preserves_message_classification_payloads_and_errors() {
         r#"{"jsonrpc":"2.0","id":2,"met\u0068od":"request","params":{}}"#,
         r#"{"jsonrpc":"2.0","id":1,"result":{},"extra":{"nested":[1,2]}}"#,
         r#"{"jsonrpc":"2.0","id":1,"id":2,"result":{}}"#,
+        r#"{"result":{"nested":{"key":1,"key":2}},"id":1,"jsonrpc":"2.0"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"ignored":1e1000}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"ignored":"\ud83d"}}"#,
         r#"{"jsonrpc":"2.0","method":false,"method":"notify","params":{}}"#,
         r#"{"jsonrpc":"2.0","method":"notify","params":{},"params":[1,2]}"#,
         r#"{"jsonrpc":"1.0","id":1,"result":{}}"#,
@@ -171,6 +199,81 @@ fn frame_decoder_preserves_message_classification_payloads_and_errors() {
             .map(|message| serde_json::to_value(message).unwrap())
             .map_err(|error| error.to_string());
         assert_eq!(actual, expected, "{body}");
+        let mut bytes = body.as_bytes().to_vec();
+        let typed = match JsonRpcClient::try_raw_message(&mut bytes, &pending) {
+            Some(IncomingMessage::RawResponse(response)) => {
+                response.into_response().map(JsonRpcMessage::Response)
+            }
+            Some(IncomingMessage::Message(message)) => Ok(message),
+            Some(
+                IncomingMessage::InvalidResponse { .. } | IncomingMessage::InvalidRequest { .. },
+            ) => unreachable!(),
+            None => JsonRpcMessage::from_slice(body.as_bytes()).map_err(Error::from),
+        }
+        .map(|message| serde_json::to_value(message).unwrap())
+        .map_err(|error| error.to_string());
+        assert_eq!(typed, expected, "typed: {body}");
+    }
+}
+
+#[test]
+fn typed_results_keep_value_normalization_and_frame_depth() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(untagged)]
+    enum ResultType {
+        Number { value: u64 },
+        Other(Value),
+    }
+
+    let raw_count = Arc::new(AtomicUsize::new(0));
+    let (sender, _) = oneshot::channel();
+    let pending = RwLock::new(HashMap::from([(
+        1,
+        PendingRequest {
+            sender: Some(sender),
+            mode: ResponseMode::Raw {
+                _request: RawRequest::new(raw_count),
+            },
+        },
+    )]));
+    for (result, is_raw) in [
+        (r#"{"value":2}"#.to_string(), true),
+        (r#"{"value":1,"value":2}"#.to_string(), false),
+        (
+            format!(r#"{{"ignored":{}0{}}}"#, "[".repeat(125), "]".repeat(125)),
+            true,
+        ),
+        (
+            format!(r#"{{"ignored":{}0{}}}"#, "[".repeat(126), "]".repeat(126)),
+            false,
+        ),
+    ] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+        let expected = JsonRpcMessage::from_slice(body.as_bytes()).map(|message| {
+            let JsonRpcMessage::Response(response) = message else {
+                panic!("expected response");
+            };
+            serde_json::from_value::<ResultType>(response.result.unwrap()).unwrap()
+        });
+        let fast = JsonRpcClient::try_raw_message(&mut body.as_bytes().to_vec(), &pending);
+        assert_eq!(
+            matches!(fast, Some(IncomingMessage::RawResponse(_))),
+            is_raw,
+            "{body}"
+        );
+        let actual = match fast {
+            Some(IncomingMessage::RawResponse(response)) => response.deserialize::<ResultType>(),
+            None => JsonRpcMessage::from_slice(body.as_bytes())
+                .map_err(Error::from)
+                .and_then(|message| {
+                    let JsonRpcMessage::Response(response) = message else {
+                        panic!("expected response");
+                    };
+                    Response::from(response).deserialize()
+                }),
+            _ => panic!("expected response"),
+        };
+        assert_eq!(actual.ok(), expected.ok(), "{body}");
     }
 }
 
@@ -213,8 +316,9 @@ fn deserialize_preserves_optional_payloads() {
 }
 
 #[test]
-fn deserialize_rejects_invalid_metadata() {
+fn deserialize_rejects_invalid_envelopes() {
     for json in [
+        r#""not an object""#,
         r#"{"jsonrpc":null,"method":"notify","params":{"nested":[1]}}"#,
         r#"{"jsonrpc":"2.0","method":42,"params":{"nested":[1]}}"#,
         r#"{"jsonrpc":"2.0","id":null,"result":{}}"#,
@@ -380,7 +484,7 @@ async fn request_after_the_read_loop_ended_leaves_no_pending_entry() {
     for eager in [false, true] {
         let (client_write, _server_read) = tokio::io::duplex(4096);
         let (server_write, client_read) = tokio::io::duplex(4096);
-        let (notification_tx, _) = broadcast::channel(16);
+        let (notification_tx, _) = mpsc::unbounded_channel();
         let (request_tx, _request_rx) = mpsc::unbounded_channel();
         let client = JsonRpcClient::new(client_write, client_read, notification_tx, request_tx);
         let closed = client.connection_closed_token();
@@ -412,38 +516,163 @@ async fn request_after_the_read_loop_ended_leaves_no_pending_entry() {
     }
 }
 
-#[tokio::test]
-async fn notification_receivers_share_one_parsed_notification() {
-    let (client_write, _server_read) = tokio::io::duplex(4096);
-    let (mut server_write, client_read) = tokio::io::duplex(4096);
-    let (notification_tx, mut first) = broadcast::channel(16);
-    let mut second = notification_tx.subscribe();
-    let (request_tx, _request_rx) = mpsc::unbounded_channel();
-    let _client = JsonRpcClient::new(client_write, client_read, notification_tx, request_tx);
+/// Takes every byte but never finishes a flush, as a pipe a descendant holds does.
+struct StalledFlush(tokio::io::DuplexStream);
 
-    let body = br#"{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"s1","event":{"data":{"deltaContent":"hi"}}}}"#;
+impl AsyncWrite for StalledFlush {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn a_response_delivered_before_the_writer_is_abandoned_completes_the_request() {
+    let (client_write, mut server_read) = tokio::io::duplex(4096);
+    let (mut server_write, client_read) = tokio::io::duplex(4096);
+    let (notification_tx, _) = mpsc::unbounded_channel();
+    let (request_tx, _request_rx) = mpsc::unbounded_channel();
+    let client = JsonRpcClient::new(
+        StalledFlush(client_write),
+        client_read,
+        notification_tx,
+        request_tx,
+    );
+    let request = client.send_request("ping", None);
+    tokio::pin!(request);
+    assert!(futures_util::poll!(&mut request).is_pending());
+
+    // The writer forwarded the frame and waits for a flush that never ends.
+    let mut frame = [0; 64];
+    let read = server_read.read(&mut frame).await.unwrap();
+    assert!(read > 0);
+
+    // The reader delivers the response while the write is still unacknowledged.
+    let body = br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
     server_write
         .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
         .await
         .unwrap();
     server_write.write_all(body).await.unwrap();
+    while !client.pending_requests.read().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 
-    let deadline = std::time::Duration::from_secs(5);
-    let first = tokio::time::timeout(deadline, first.recv())
+    // Closing aborts the writer, which drops its acknowledgement unanswered.
+    client.force_close();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let response = request
         .await
-        .expect("first receiver got no notification")
+        .expect("the delivered response was replaced by the abandoned write");
+    assert_eq!(response.id, 1);
+    assert!(!response.is_error());
+}
+
+#[tokio::test]
+async fn unwritten_deletes_release_their_callbacks_when_the_writer_fails() {
+    for abandon_wait in [false, true] {
+        let pending = Arc::new(RwLock::new(HashMap::new()));
+        let closed = CancellationToken::new();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let sender = FrameSender::Stream(sender);
+        let first = JsonRpcClient::begin_owned_request(
+            pending.clone(),
+            &sender,
+            closed.clone(),
+            JsonRpcRequest::new(1, "ping", None),
+            ResponseMode::Parsed(None),
+        )
         .unwrap();
-    let second = tokio::time::timeout(deadline, second.recv())
+        let capture = Arc::new(());
+        let released = Arc::downgrade(&capture);
+        let delete = JsonRpcClient::begin_owned_request(
+            pending.clone(),
+            &sender,
+            closed.clone(),
+            JsonRpcRequest::new(2, "session.delete", None),
+            ResponseMode::Parsed(Some(Box::new(move |_| {
+                let _ = &capture;
+                Ok(())
+            }))),
+        )
+        .unwrap();
+        let delete = if abandon_wait {
+            drop(delete);
+            None
+        } else {
+            Some(delete)
+        };
+        let (writer, peer) = tokio::io::duplex(1);
+        drop(peer);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            JsonRpcClient::write_loop(writer, receiver, closed.clone()),
+        )
         .await
-        .expect("second receiver got no notification")
-        .unwrap();
-    // Each receiver gets the same parsed notification, not a deep copy of it.
-    assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(first.method, "session.event");
-    assert_eq!(
-        first.params.as_ref().unwrap()["event"]["data"]["deltaContent"],
-        "hi"
-    );
+        .expect("the failed writer did not stop");
+        assert!(first.await.is_err());
+        if let Some(delete) = delete {
+            assert!(delete.await.is_err());
+        }
+        assert!(!closed.is_cancelled(), "the read side must remain open");
+        assert!(
+            released.upgrade().is_none(),
+            "an unwritten delete retained its callback (abandoned wait: {abandon_wait})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn buffered_and_fragmented_frames_preserve_boundaries_after_repair() {
+    let bodies = [
+        r#"{"jsonrpc":"2.0","method":"session.event","params":{"text":"first"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session.event","params":{"text":"\ud800"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session.event","params":{"text":"last"}}"#,
+    ];
+    let frames = bodies
+        .iter()
+        .map(|body| format!("Content-Length: {}\r\n\r\n{body}", body.len()))
+        .collect::<String>();
+    for capacity in [1, frames.len()] {
+        let mut reader = BufReader::with_capacity(capacity, frames.as_bytes());
+        let pending = RwLock::new(HashMap::new());
+        let raw_requests = AtomicUsize::new(0);
+        for expected in ["first", "\u{fffd}", "last"] {
+            let Some(IncomingMessage::Message(JsonRpcMessage::Notification(notification))) =
+                JsonRpcClient::read_message(&mut reader, &pending, &raw_requests)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected {expected:?} with buffer capacity {capacity}");
+            };
+            assert_eq!(notification.params.unwrap()["text"], expected);
+        }
+        assert!(
+            JsonRpcClient::read_message(&mut reader, &pending, &raw_requests)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -452,7 +681,7 @@ async fn a_frame_body_is_reserved_as_it_arrives_not_as_declared() {
     // Completing this write requires the read loop to consume body bytes after
     // parsing the header, rather than merely buffering the whole partial frame.
     let (mut server_write, client_read) = tokio::io::duplex(1);
-    let (notification_tx, _) = broadcast::channel(16);
+    let (notification_tx, _) = mpsc::unbounded_channel();
     let (request_tx, _request_rx) = mpsc::unbounded_channel();
     let client = JsonRpcClient::new(client_write, client_read, notification_tx, request_tx);
     let closed = client.connection_closed_token();
@@ -479,7 +708,7 @@ async fn a_frame_body_is_reserved_as_it_arrives_not_as_declared() {
 async fn a_frame_body_larger_than_the_first_reserve_arrives_whole() {
     let (client_write, _server_read) = tokio::io::duplex(4096);
     let (mut server_write, client_read) = tokio::io::duplex(4096);
-    let (notification_tx, mut notifications) = broadcast::channel(16);
+    let (notification_tx, mut notifications) = mpsc::unbounded_channel();
     let (request_tx, _request_rx) = mpsc::unbounded_channel();
     let _client = JsonRpcClient::new(client_write, client_read, notification_tx, request_tx);
 

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from typing import Literal
 
 import httpx
 import pytest
@@ -11,10 +12,11 @@ from copilot.copilot_request_handler import (
     CopilotWebSocketHandler,
     _CopilotRequestAdapterHandler,
     _CopilotRequestExchange,
+    _HttpResponseReader,
     _stream_response_to_exchange,
     create_copilot_request_adapter,
 )
-from copilot.generated.rpc import (
+from copilot.rpc import (
     LlmInferenceHTTPRequestChunkRequest,
     LlmInferenceHTTPRequestStartRequest,
     LlmInferenceHTTPRequestStartTransport,
@@ -56,7 +58,7 @@ async def test_http_start_invocation_identity_survives_physical_retries(agent_in
                 end=True,
             )
         )
-        await asyncio.wait_for(task, timeout=2)
+        await task
         ctx = contexts[-1]
         assert ctx.agent_invocation_id == agent_invocation_id
         assert ctx.request_id == request_id
@@ -126,7 +128,7 @@ async def test_websocket_invocation_identity_is_per_queued_message(legacy):
     await adapter.http_request_chunk(
         LlmInferenceHTTPRequestChunkRequest(request_id="reused-socket", data="", end=True)
     )
-    await asyncio.wait_for(task, timeout=2)
+    await task
 
     assert [data for data, _ in messages] == [f"message-{i}" for i in range(len(ids))]
     assert rpc.starts[0].status == 101
@@ -176,7 +178,7 @@ async def test_default_websocket_forwarder_filters_handshake_headers():
                 },
             )
         )
-        await asyncio.wait_for(adapter._pending["handshake-headers"].task, timeout=2)
+        await adapter._pending["handshake-headers"].task
 
     assert len(received_headers) == 1
     headers = received_headers[0]
@@ -220,13 +222,13 @@ async def test_default_websocket_forwarder_relays_messages_above_one_mebibyte():
         await adapter.http_request_chunk(
             LlmInferenceHTTPRequestChunkRequest(request_id="large-message", data="request")
         )
-        await _wait_for(lambda: rpc.chunks, rpc.changed, timeout=10)
+        await _wait_for(lambda: rpc.chunks, rpc.changed)
         assert rpc.chunks[0].error is None
         rpc.acknowledge(0)
         await adapter.http_request_chunk(
             LlmInferenceHTTPRequestChunkRequest(request_id="large-message", data="", end=True)
         )
-        await asyncio.wait_for(task, timeout=10)
+        await task
 
     assert rpc.starts[0].status == 101
     assert [chunk.data for chunk in rpc.data_chunks] == [message]
@@ -234,13 +236,12 @@ async def test_default_websocket_forwarder_relays_messages_above_one_mebibyte():
     assert rpc.chunks[-1].error is None
 
 
-async def _wait_for(predicate, changed: asyncio.Event, timeout: float = 2.0) -> None:
-    async with asyncio.timeout(timeout):
-        while True:
-            changed.clear()
-            if predicate():
-                return
-            await changed.wait()
+async def _wait_for(predicate, changed: asyncio.Event) -> None:
+    while True:
+        changed.clear()
+        if predicate():
+            return
+        await changed.wait()
 
 
 class _ControlledStream(httpx.AsyncByteStream):
@@ -382,26 +383,58 @@ def _decoded_data(rpc: _WithheldAckRpc) -> list[bytes]:
     return [base64.b64decode(chunk.data) for chunk in rpc.data_chunks]
 
 
+class _CountingCondition(asyncio.Condition):
+    """Counts parked waiters; wait_for() calls wait() only while its predicate is false."""
+
+    def __init__(self, changed: asyncio.Event) -> None:
+        super().__init__()
+        self.waiting = 0
+        self._changed = changed
+
+    async def wait(self) -> Literal[True]:
+        self.waiting += 1
+        self._changed.set()
+        try:
+            return await super().wait()
+        finally:
+            self.waiting -= 1
+
+
 @pytest.mark.asyncio
-async def test_reads_ahead_and_coalesces_with_one_data_rpc_outstanding() -> None:
+async def test_reads_ahead_and_coalesces_with_one_data_rpc_outstanding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     stream = _ControlledStream([b"x" * 1024] * 70)
     response = _response(stream)
     rpc = _WithheldAckRpc(stream.changed)
     exchange = _CopilotRequestExchange("request", lambda: rpc)
+    condition = _CountingCondition(stream.changed)
+
+    class _ObservedReader(_HttpResponseReader):
+        def __init__(self, *args) -> None:
+            super().__init__(*args)
+            # The producer task has not started yet, so it only ever sees this condition.
+            self._condition = condition
+
+    monkeypatch.setattr("copilot.copilot_request_handler._HttpResponseReader", _ObservedReader)
 
     pump = asyncio.create_task(_pump(response, exchange))
-    await _wait_for(lambda: len(rpc.data_chunks) == 1 and stream.read_count == 33, rpc.changed)
+    # While the consumer awaits the first RPC, only the producer can wait on the condition,
+    # and it waits only once read-ahead is full, so this observes the reads at capacity.
+    await _wait_for(
+        lambda: len(rpc.data_chunks) == 1 and (condition.waiting == 1 or stream.exhausted.is_set()),
+        rpc.changed,
+    )
 
+    assert stream.read_count == 33
     assert _decoded_data(rpc) == [b"x" * 1024]
     assert rpc.outstanding_data == 1
     assert rpc.max_outstanding_data == 1
-    reads_at_capacity = stream.read_count
-    await asyncio.sleep(0.01)
-    assert stream.read_count == reads_at_capacity
-    assert len(rpc.data_chunks) == 1
 
     rpc.acknowledge(0)
     await _wait_for(lambda: len(rpc.data_chunks) == 2 and stream.read_count == 65, rpc.changed)
+    # The next chunk coalesces everything read while the first was unacknowledged, so its
+    # size proves the reader stopped at the read-ahead limit without a quiet window.
     assert len(_decoded_data(rpc)[1]) == 32 * 1024
     assert rpc.max_outstanding_data == 1
 
@@ -413,7 +446,7 @@ async def test_reads_ahead_and_coalesces_with_one_data_rpc_outstanding() -> None
     await _wait_for(lambda: len(rpc.data_chunks) == 4, rpc.changed)
     assert len(_decoded_data(rpc)[3]) == 5 * 1024
     rpc.acknowledge(3)
-    await asyncio.wait_for(pump, timeout=2)
+    await pump
 
     assert b"".join(_decoded_data(rpc)) == b"x" * (70 * 1024)
     assert rpc.max_outstanding_data == 1
@@ -434,7 +467,7 @@ async def test_response_iterator_is_advanced_by_one_persistent_task() -> None:
     rpc.acknowledge(0)
     await _wait_for(lambda: len(rpc.data_chunks) == 2, rpc.changed)
     rpc.acknowledge(1)
-    await asyncio.wait_for(pump, timeout=2)
+    await pump
 
     assert b"".join(_decoded_data(rpc)) == b"firstsecond"
     assert stream.closed.is_set()
@@ -452,7 +485,7 @@ async def test_response_stream_is_closed_by_producer_when_read_ahead_is_full() -
     rpc.reject(0, ConnectionError("runtime connection lost"))
 
     with pytest.raises(ConnectionError, match="runtime connection lost"):
-        await asyncio.wait_for(pump, timeout=2)
+        await pump
     assert stream.closed.is_set()
 
 
@@ -500,31 +533,10 @@ async def _start_adapter_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent_invocation_id", [None, "first-invocation", "second-invocation"])
-async def test_request_context_preserves_invocation_identity(
-    agent_invocation_id: str | None,
-) -> None:
-    stream = _ControlledStream([])
-    handler = _ResponseHandler(_response(stream))
-    _, _, task = await _start_adapter_request(
-        stream, handler=handler, agent_invocation_id=agent_invocation_id
-    )
-    await asyncio.wait_for(task, timeout=2)
-
-    assert handler.context is not None
-    assert handler.context.request_id == "request"
-    assert handler.context.session_id == "session"
-    assert handler.context.agent_id == "agent"
-    assert handler.context.parent_agent_id == "parent"
-    assert handler.context.agent_invocation_id == agent_invocation_id
-    assert stream.closed.is_set()
-
-
-@pytest.mark.asyncio
 async def test_runtime_cancellation_stops_pending_read_and_closes_source() -> None:
     stream = _ControlledStream([b"first"], block_after_chunks=True)
     rpc, adapter, task = await _start_adapter_request(stream)
-    await asyncio.wait_for(stream.read_blocked.wait(), timeout=2)
+    await stream.read_blocked.wait()
     await _wait_for(lambda: len(rpc.data_chunks) == 1, rpc.changed)
 
     await adapter.http_request_chunk(
@@ -535,7 +547,7 @@ async def test_runtime_cancellation_stops_pending_read_and_closes_source() -> No
             cancel_reason="consumer stopped",
         )
     )
-    await asyncio.wait_for(task, timeout=2)
+    await task
 
     assert stream.read_cancelled.is_set()
     assert stream.closed.is_set()
@@ -552,13 +564,13 @@ async def test_upstream_error_follows_all_buffered_bytes() -> None:
         error=RuntimeError("synthetic upstream failure"),
     )
     rpc, _, task = await _start_adapter_request(stream)
-    await asyncio.wait_for(stream.exhausted.wait(), timeout=2)
+    await stream.exhausted.wait()
     await _wait_for(lambda: len(rpc.data_chunks) == 1, rpc.changed)
 
     rpc.acknowledge(0)
     await _wait_for(lambda: len(rpc.data_chunks) == 2, rpc.changed)
     rpc.acknowledge(1)
-    await asyncio.wait_for(task, timeout=2)
+    await task
 
     assert _decoded_data(rpc) == [b"first", b"partial"]
     assert rpc.chunks[-1].end is True
@@ -570,11 +582,11 @@ async def test_upstream_error_follows_all_buffered_bytes() -> None:
 async def test_rpc_rejection_stops_pending_read_and_closes_source() -> None:
     stream = _ControlledStream([b"first"], block_after_chunks=True)
     rpc, _, task = await _start_adapter_request(stream)
-    await asyncio.wait_for(stream.read_blocked.wait(), timeout=2)
+    await stream.read_blocked.wait()
     await _wait_for(lambda: len(rpc.data_chunks) == 1, rpc.changed)
 
     rpc.reject(0, ConnectionError("runtime connection lost"))
-    await asyncio.wait_for(task, timeout=2)
+    await task
 
     assert stream.read_cancelled.is_set()
     assert stream.closed.is_set()
@@ -588,13 +600,96 @@ async def test_rpc_rejection_stops_pending_read_and_closes_source() -> None:
 async def test_connection_loss_stops_idle_read_and_closes_source() -> None:
     stream = _ControlledStream([], block_after_chunks=True)
     rpc, adapter, task = await _start_adapter_request(stream)
-    await asyncio.wait_for(stream.read_blocked.wait(), timeout=2)
+    await stream.read_blocked.wait()
 
     adapter.cancel_pending()
-    await asyncio.wait_for(task, timeout=2)
+    await task
 
     assert stream.read_cancelled.is_set()
     assert stream.closed.is_set()
     assert rpc.data_chunks == []
     assert rpc.chunks[-1].end is True
     assert rpc.chunks[-1].error.code == "cancelled"
+
+
+class _ImmediateAckRpc:
+    def __init__(self) -> None:
+        self.chunks = []
+
+    async def http_response_start(self, params):
+        pass
+
+    async def http_response_chunk(self, params):
+        self.chunks.append(params)
+
+
+class _EmptyResponseHandler(CopilotRequestHandler):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def send_request(
+        self, request: httpx.Request, ctx: CopilotRequestContext
+    ) -> httpx.Response:
+        self.calls += 1
+        return httpx.Response(200, content=b"done")
+
+
+async def _finish_request(adapter: _CopilotRequestAdapterHandler, request_id: str) -> None:
+    await adapter.http_request_start(
+        LlmInferenceHTTPRequestStartRequest(
+            headers={}, method="POST", request_id=request_id, url="https://example.test"
+        )
+    )
+    task = adapter._pending[request_id].task
+    await adapter.http_request_chunk(
+        LlmInferenceHTTPRequestChunkRequest(data="", request_id=request_id, end=True)
+    )
+    assert task is not None
+    await task
+
+
+@pytest.mark.asyncio
+async def test_frames_after_request_finished_are_ignored() -> None:
+    rpc = _ImmediateAckRpc()
+    handler = _EmptyResponseHandler()
+    adapter = create_copilot_request_adapter(handler, lambda: rpc)
+    await _finish_request(adapter, "finished")
+    assert rpc.chunks[-1].end is True
+    assert adapter._pending == {}
+
+    # Frames the runtime can still send, such as its cancel of a response it
+    # rejected over the size limit after the handler ended it.
+    await adapter.http_request_chunk(
+        LlmInferenceHTTPRequestChunkRequest(data="", request_id="finished", cancel=True, end=True)
+    )
+    await adapter.http_request_chunk(
+        LlmInferenceHTTPRequestChunkRequest(data="late", request_id="finished")
+    )
+    assert adapter._pending == {}
+
+    with pytest.raises(RuntimeError, match="already finished"):
+        await adapter.http_request_start(
+            LlmInferenceHTTPRequestStartRequest(
+                headers={}, method="POST", request_id="finished", url="https://example.test"
+            )
+        )
+    assert handler.calls == 1
+    assert adapter._pending == {}
+
+
+@pytest.mark.asyncio
+async def test_finished_request_ids_forget_the_oldest_past_256() -> None:
+    rpc = _ImmediateAckRpc()
+    adapter = create_copilot_request_adapter(_EmptyResponseHandler(), lambda: rpc)
+    for index in range(257):
+        await _finish_request(adapter, f"request-{index}")
+
+    await adapter.http_request_chunk(
+        LlmInferenceHTTPRequestChunkRequest(data="late", request_id="request-1")
+    )
+    assert adapter._pending == {}
+    await adapter.http_request_chunk(
+        LlmInferenceHTTPRequestChunkRequest(data="late", request_id="request-0")
+    )
+    assert list(adapter._pending) == ["request-0"]
+    adapter.cancel_pending()

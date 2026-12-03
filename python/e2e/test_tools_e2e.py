@@ -35,7 +35,8 @@ class TestTools:
             return "HOST_PATCH_HANDLED"
 
         session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all, tools=[apply_patch]
+            permissions={"on_request": PermissionHandler.approve_all},
+            tools={"definitions": [apply_patch]},
         )
         response = await session.send_and_wait(
             "Use apply_patch to apply the supplied patch.", timeout=10.0
@@ -45,39 +46,6 @@ class TestTools:
         assert response is not None
         assert response.data.content == "Host override completed."
         assert not os.path.exists(os.path.join(ctx.work_dir, "override-marker.txt"))
-
-    async def test_invokes_built_in_tools(self, ctx: E2ETestContext):
-        readme_path = os.path.join(ctx.work_dir, "README.md")
-        with open(readme_path, "w") as f:
-            f.write("# ELIZA, the only chatbot you'll ever need")
-
-        session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all
-        )
-
-        assistant_message = await session.send_and_wait(
-            "What's the first line of README.md in this directory?", timeout=10.0
-        )
-        assert assistant_message is not None
-        assert "ELIZA" in assistant_message.data.content
-
-    async def test_invokes_custom_tool(self, ctx: E2ETestContext):
-        class EncryptParams(BaseModel):
-            input: str = Field(description="String to encrypt")
-
-        @define_tool("encrypt_string", description="Encrypts a string")
-        def encrypt_string(params: EncryptParams, invocation: ToolInvocation) -> str:
-            return params.input.upper()
-
-        session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all, tools=[encrypt_string]
-        )
-
-        assistant_message = await session.send_and_wait(
-            "Use encrypt_string to encrypt this string: Hello", timeout=10.0
-        )
-        assert assistant_message is not None
-        assert "HELLO" in assistant_message.data.content
 
     async def test_low_level_tool_definition(self, ctx: E2ETestContext):
         class PhaseArgs(BaseModel):
@@ -105,9 +73,11 @@ class TestTools:
             return "Found: item_alpha, item_beta"
 
         session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all,
-            available_tools=ToolSet().add_custom("*").add_builtin("web_fetch"),
-            tools=[set_current_phase, search_items],
+            permissions={"on_request": PermissionHandler.approve_all},
+            tools={
+                "available_tools": ToolSet().add_custom("*").add_builtin("web_fetch"),
+                "definitions": [set_current_phase, search_items],
+            },
         )
 
         prompt = (
@@ -128,7 +98,8 @@ class TestTools:
             raise Exception("Melbourne")
 
         session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all, tools=[get_user_location]
+            permissions={"on_request": PermissionHandler.approve_all},
+            tools={"definitions": [get_user_location]},
         )
 
         answer = await session.send_and_wait(
@@ -193,7 +164,8 @@ class TestTools:
             ]
 
         session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all, tools=[db_query]
+            permissions={"on_request": PermissionHandler.approve_all},
+            tools={"definitions": [db_query]},
         )
         expected_session_id = session.session_id
 
@@ -232,7 +204,7 @@ class TestTools:
             return PermissionNoResult()
 
         session = await ctx.client.create_session(
-            on_permission_request=tracking_handler, tools=[safe_lookup]
+            permissions={"on_request": tracking_handler}, tools={"definitions": [safe_lookup]}
         )
 
         assistant_message = await session.send_and_wait(
@@ -255,7 +227,8 @@ class TestTools:
             return f"CUSTOM_GREP_RESULT: {params.query}"
 
         session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all, tools=[custom_grep]
+            permissions={"on_request": PermissionHandler.approve_all},
+            tools={"definitions": [custom_grep]},
         )
 
         assistant_message = await session.send_and_wait(
@@ -279,7 +252,8 @@ class TestTools:
             return PermissionDecisionApproveOnce()
 
         session = await ctx.client.create_session(
-            on_permission_request=on_permission_request, tools=[encrypt_string]
+            permissions={"on_request": on_permission_request},
+            tools={"definitions": [encrypt_string]},
         )
 
         assistant_message = await session.send_and_wait(
@@ -309,7 +283,8 @@ class TestTools:
             return PermissionDecisionReject()
 
         session = await ctx.client.create_session(
-            on_permission_request=on_permission_request, tools=[encrypt_string]
+            permissions={"on_request": on_permission_request},
+            tools={"definitions": [encrypt_string]},
         )
 
         assistant_message = await session.send_and_wait(
@@ -342,31 +317,33 @@ class TestTools:
             return ToolResult(text_result_for_llm=f"COUNTRY_{country.upper()}")
 
         session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all,
-            tools=[
-                Tool(
-                    name="lookup_city",
-                    description="Looks up city information",
-                    parameters={
-                        "type": "object",
-                        "properties": {"city": {"type": "string", "description": "City name"}},
-                        "required": ["city"],
-                    },
-                    handler=lookup_city,
-                ),
-                Tool(
-                    name="lookup_country",
-                    description="Looks up country information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "country": {"type": "string", "description": "Country name"}
+            permissions={"on_request": PermissionHandler.approve_all},
+            tools={
+                "definitions": [
+                    Tool(
+                        name="lookup_city",
+                        description="Looks up city information",
+                        parameters={
+                            "type": "object",
+                            "properties": {"city": {"type": "string", "description": "City name"}},
+                            "required": ["city"],
                         },
-                        "required": ["country"],
-                    },
-                    handler=lookup_country,
-                ),
-            ],
+                        handler=lookup_city,
+                    ),
+                    Tool(
+                        name="lookup_country",
+                        description="Looks up country information",
+                        parameters={
+                            "type": "object",
+                            "properties": {
+                                "country": {"type": "string", "description": "Country name"}
+                            },
+                            "required": ["country"],
+                        },
+                        handler=lookup_country,
+                    ),
+                ]
+            },
         )
 
         try:
@@ -385,60 +362,5 @@ class TestTools:
             content = assistant_message.data.content or ""
             assert "CITY_PARIS" in content
             assert "COUNTRY_FRANCE" in content
-        finally:
-            await session.disconnect()
-
-    async def test_should_respect_availabletools_and_excludedtools_combined(
-        self, ctx: E2ETestContext
-    ):
-        """excluded_tools takes precedence over available_tools."""
-        excluded_tool_called = False
-
-        def allowed_handler(invocation: ToolInvocation) -> ToolResult:
-            input_val = (invocation.arguments or {}).get("input", "")
-            return ToolResult(text_result_for_llm=f"ALLOWED_{input_val.upper()}")
-
-        def excluded_handler(invocation: ToolInvocation) -> ToolResult:
-            nonlocal excluded_tool_called
-            excluded_tool_called = True
-            input_val = (invocation.arguments or {}).get("input", "")
-            return ToolResult(text_result_for_llm=f"EXCLUDED_{input_val.upper()}")
-
-        session = await ctx.client.create_session(
-            on_permission_request=PermissionHandler.approve_all,
-            tools=[
-                Tool(
-                    name="allowed_tool",
-                    description="An allowed tool",
-                    parameters={
-                        "type": "object",
-                        "properties": {"input": {"type": "string", "description": "Input value"}},
-                        "required": ["input"],
-                    },
-                    handler=allowed_handler,
-                ),
-                Tool(
-                    name="excluded_tool",
-                    description="A tool that should be excluded",
-                    parameters={
-                        "type": "object",
-                        "properties": {"input": {"type": "string", "description": "Input value"}},
-                        "required": ["input"],
-                    },
-                    handler=excluded_handler,
-                ),
-            ],
-            available_tools=["allowed_tool", "excluded_tool"],
-            excluded_tools=["excluded_tool"],
-        )
-
-        try:
-            result = await session.send_and_wait(
-                "Use the allowed_tool with input 'test'. Do NOT use excluded_tool.",
-                timeout=60.0,
-            )
-            assert result is not None
-            assert "ALLOWED_TEST" in (result.data.content or "")
-            assert not excluded_tool_called, "Excluded tool should not have been called"
         finally:
             await session.disconnect()

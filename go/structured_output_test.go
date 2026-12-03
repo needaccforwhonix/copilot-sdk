@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/github/copilot-sdk/go/internal/jsonrpc2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/jsonrpc2"
 )
 
 type structuredInventory struct {
@@ -245,74 +245,6 @@ func TestSendAndWaitCorrelatesPolicyBlockedPrompts(t *testing.T) {
 				})
 			})
 		}
-	}
-}
-
-func TestSendAndWaitCompletesPolicyBlockedPromptOnCorrelatedWarning(t *testing.T) {
-	stub, server := newSetToolsTestSession(t)
-	session := newSession("session-1", stub.client, "", false)
-	t.Cleanup(session.stopEventProcessing)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	type outcome struct {
-		event *SessionEvent
-		err   error
-	}
-	resultCh := make(chan outcome, 1)
-	go func() {
-		event, err := session.SendAndWait(ctx, MessageOptions{Prompt: "blocked"})
-		resultCh <- outcome{event: event, err: err}
-	}()
-	request := server.expectRequest(t, "session.send")
-	server.respond(t, request.ID, map[string]any{"messageId": "message-1"})
-
-	idleProcessed := make(chan struct{}, 2)
-	unsubscribe := session.On(func(event SessionEvent) {
-		if _, ok := event.Data.(*SessionIdleData); ok {
-			idleProcessed <- struct{}{}
-		}
-	})
-	defer unsubscribe()
-
-	session.dispatchEvent(SessionEvent{Data: &SessionWarningData{
-		Message:              "blocked",
-		WarningType:          "policy_blocked",
-		OriginatingMessageID: ptr("other"),
-	}})
-	session.dispatchEvent(SessionEvent{Data: &SessionIdleData{}})
-	select {
-	case <-idleProcessed:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for the unrelated idle to be dispatched")
-	}
-	select {
-	case result := <-resultCh:
-		t.Fatalf("unrelated warning and idle ended the wait: %+v, %v", result.event, result.err)
-	default:
-	}
-
-	session.dispatchEvent(SessionEvent{Data: &SessionWarningData{
-		Message:              "blocked",
-		WarningType:          "policy_blocked",
-		OriginatingMessageID: ptr("message-1"),
-	}})
-	session.dispatchEvent(SessionEvent{Data: &SessionIdleData{}})
-	select {
-	case <-idleProcessed:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for the blocked request idle to be dispatched")
-	}
-	select {
-	case result := <-resultCh:
-		if result.err != nil {
-			t.Fatalf("SendAndWait returned an error: %v", result.err)
-		}
-		if result.event != nil {
-			t.Fatalf("expected no assistant message, got %+v", result.event)
-		}
-	case <-ctx.Done():
-		t.Fatal("SendAndWait did not complete after the correlated policy warning")
 	}
 }
 

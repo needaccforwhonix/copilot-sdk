@@ -1,14 +1,65 @@
-//go:build copilot_inprocess && (darwin || linux || windows)
+//go:build !copilot_no_inprocess && (darwin || linux || windows) && (amd64 || arm64)
 
 package ffihost
 
 import (
 	"encoding/json"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 )
+
+func TestRejectedControllerAdmissionRetainsNativeHandlesForCleanup(t *testing.T) {
+	var closed, shutdown bool
+	host := &Host{
+		lib: &ffiLibrary{
+			hostStart: func(_ unsafe.Pointer, _ uintptr, _ unsafe.Pointer, _ uintptr) uint32 {
+				return 11
+			},
+			connectionOpen: func(_ uint32, _ uintptr, _ uintptr, _ unsafe.Pointer, _ uintptr, _ unsafe.Pointer, _ uintptr, _ unsafe.Pointer, _ uintptr) uint32 {
+				return 21
+			},
+			connectionAdmitOwnedHost: func(connectionID uint32) bool {
+				if connectionID != 21 {
+					t.Fatalf("Admitted the wrong connection: %d", connectionID)
+				}
+				return false
+			},
+			connectionClose: func(connectionID uint32) bool {
+				if connectionID != 21 {
+					t.Fatalf("Closed the wrong connection: %d", connectionID)
+				}
+				closed = true
+				return true
+			},
+			hostShutdown: func(serverID uint32) bool {
+				if !closed || serverID != 11 {
+					t.Fatalf("Shutdown did not follow connection cleanup: closed=%v server=%d", closed, serverID)
+				}
+				shutdown = true
+				return true
+			},
+		},
+		recv: newReceiveBuffer(),
+	}
+	defer host.Dispose()
+	if err := host.Start(); err == nil || !strings.Contains(err.Error(), "failed to admit") {
+		t.Fatalf("Expected controller admission rejection, got %v", err)
+	}
+	token := host.callbackToken
+	if _, ok := outboundTargets.Load(token); !ok {
+		t.Fatal("Native callbacks lost their root before connection cleanup")
+	}
+	host.Dispose()
+	if !shutdown {
+		t.Fatal("Admission failure left the native host alive")
+	}
+	if _, ok := outboundTargets.Load(token); ok {
+		t.Fatal("Retired native callbacks stayed rooted")
+	}
+}
 
 func TestDisposeUnregistersOutboundTarget(t *testing.T) {
 	token := uintptr(nextOutboundToken.Add(1))
@@ -125,7 +176,10 @@ func TestDisposeRetainsOutboundTargetUntilConnectionCloseSucceeds(t *testing.T) 
 
 	closeCallsAfterCleanup := closeCalls.Load()
 	host.Dispose()
-	time.Sleep(150 * time.Millisecond)
+	// Dispose registers any deferred cleanup before it returns, so once cleanup
+	// is idle the repeated disposal can make no further native calls.
+	for !WaitForCleanup(5 * time.Second) {
+	}
 	if got := closeCalls.Load(); got != closeCallsAfterCleanup {
 		t.Fatalf("Expected repeated disposal to be a no-op, got %d additional close calls", got-closeCallsAfterCleanup)
 	}

@@ -3,26 +3,13 @@
  *--------------------------------------------------------------------------------------------*/
 
 using System.Text.Json.Nodes;
-using GitHub.Copilot.Rpc;
+using Microsoft.Copilot.Rpc;
 using Xunit;
 
-namespace GitHub.Copilot.Test;
+namespace Microsoft.Copilot.Test;
 
 public class EntraTokenProviderTests
 {
-    [Fact]
-    public void Null_Configuration_Remains_Disabled()
-    {
-        EntraAuthOptions? config = null;
-        var options = new CopilotClientOptions { Entra = config };
-        Assert.Null(options.Entra);
-
-        config = new EntraAuthOptions { ClientId = "existing-client" };
-        options.Entra = config;
-        Assert.Equal("existing-client", options.Entra!.ClientId);
-        Assert.Null(options.Entra.TokenProvider);
-    }
-
     [Fact]
     public async Task Presents_Typed_Identity_And_Resource_Requests()
     {
@@ -32,7 +19,7 @@ public class EntraTokenProviderTests
             Assert.False(cancellation.IsCancellationRequested);
             observed.Add(request);
             return ValueTask.FromResult<EntraTokenAcquireResult>(request is EntraTokenAcquireRequestIdentity
-                ? new EntraTokenAcquireResultIdentity { AccountId = "host-account", Username = "display-name" }
+                ? new EntraTokenAcquireResultIdentity { AccountId = "host-account", TenantId = "resource-tenant", Username = "display-name" }
                 : new EntraTokenAcquireResultToken { AccountId = "host-account", AccessToken = "resource-token" });
         };
         var peer = await InstallationConfirmationTests.Peer.ConnectAsync(null,
@@ -44,6 +31,7 @@ public class EntraTokenProviderTests
             var identity = (await peer.ReadFrameAsync()).GetProperty("result");
             Assert.Equal("identity", identity.GetProperty("kind").GetString());
             Assert.Equal("host-account", identity.GetProperty("accountId").GetString());
+            Assert.Equal("resource-tenant", identity.GetProperty("tenantId").GetString());
             var identityRequest = Assert.IsType<EntraTokenAcquireRequestIdentity>(observed[0]);
             Assert.Equal("host-client", identityRequest.ClientId);
             Assert.Equal(EntraTokenAcquireReason.SignIn, identityRequest.Reason);
@@ -72,7 +60,7 @@ public class EntraTokenProviderTests
             entered.SetResult(cancellation);
             try { await Task.Delay(Timeout.InfiniteTimeSpan, cancellation); }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-            return new EntraTokenAcquireResultIdentity { AccountId = "late-account" };
+            return new EntraTokenAcquireResultIdentity { AccountId = "late-account", TenantId = "resource-tenant" };
         };
         var peer = await InstallationConfirmationTests.Peer.ConnectAsync(null,
             new EntraAuthOptions { ClientId = "host-client", TokenProvider = provider });

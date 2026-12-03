@@ -15,6 +15,9 @@ extensions_manage({ operation: "scaffold", name: "my-extension" })
 This creates `.github/extensions/my-extension/extension.mjs` with a working skeleton.
 For user-scoped extensions (persist across all repos), add `location: "user"`.
 
+With `kind: "canvas"`, the scaffold also writes an `extension.json` that declares the example canvas, so the canvas is listed without starting the extension and the extension starts when the canvas is first opened ([request-driven activation](extensions.md#opting-into-request-driven-activation)).
+The generated `extension.mjs` imports that file and registers the canvas from it. Declare the canvas's actions in `extension.json` and add a handler in `extension.mjs` for each declared action. A further canvas needs both a declaration in `extension.json` and its own `createCanvas` registration.
+
 ### Step 2: Edit the extension file
 
 Modify the generated `extension.mjs` using `edit` or `create` tools. The file must:
@@ -29,7 +32,7 @@ Modify the generated `extension.mjs` using `edit` or `create` tools. The file mu
 extensions_reload({})
 ```
 
-This stops all running extensions and re-discovers/re-launches them. New tools are available immediately in the same turn (mid-turn refresh).
+This refreshes discovery and running extensions. [Opted-in dormant extensions](extensions.md#opting-into-request-driven-activation) remain unstarted until requested; their declared tools, canvases, and slash commands are immediately discoverable.
 
 ### Step 4: Verify
 
@@ -54,14 +57,14 @@ Discovery rules:
 - It also scans the user's copilot config extensions directory
 - Only immediate subdirectories are checked (not recursive)
 - Each subdirectory must contain a file named `extension.mjs`, `extension.cjs` or `extension.js`
-- Project extensions shadow user extensions on name collision
+- A project extension and a user extension with the same name do not replace each other: both are discovered, with the IDs `project:<name>` and `user:<name>`, and `inspect` needs the full ID to tell them apart
 
 ---
 
 ## Minimal Skeleton
 
 ```js
-import { joinSession } from "@github/copilot-sdk/extension";
+import { joinSession } from "@microsoft/copilot-sdk/extension";
 
 await joinSession({
     tools: [], // Optional — custom tools
@@ -170,7 +173,7 @@ runtime-generated context.
 |-------|------|--------|
 | `permissionDecision` | `"allow" \| "deny" \| "ask"` | Override the permission check |
 | `permissionDecisionReason` | `string` | Shown to user if denied |
-| `modifiedArgs` | `unknown` | Replaces the tool arguments |
+| `modifiedArgs` | `unknown` | Replaces the tool arguments when `permissionDecision` is `"allow"` or not set; ignored with `"ask"` |
 | `additionalContext` | `string` | Injected into the conversation |
 
 ### onPreMcpToolCall
@@ -341,16 +344,16 @@ const unsub = session.on("tool.execution_complete", (event) => {
 
 ### Key Event Types
 
-| Event                     | Key Data Fields                                        |
-| ------------------------- | ------------------------------------------------------ |
-| `assistant.message`       | `content`, `messageId`                                 |
-| `tool.execution_start`    | `toolCallId`, `toolName`, `arguments`                  |
-| `tool.execution_complete` | `toolCallId`, `success`, `result`, `error`             |
-| `user.message`            | `content`, `attachments`, `source`                     |
-| `session.idle`            | `aborted`                                              |
-| `session.error`           | `errorType`, `message`, `stack`                        |
-| `permission.requested`    | `requestId`, `permissionRequest.kind`                  |
-| `session.shutdown`        | `shutdownType`, `totalPremiumRequests`                 |
+| Event                     | Key Data Fields                            |
+| ------------------------- | ------------------------------------------ |
+| `assistant.message`       | `content`, `messageId`                     |
+| `tool.execution_start`    | `toolCallId`, `toolName`, `arguments`      |
+| `tool.execution_complete` | `toolCallId`, `success`, `result`, `error` |
+| `user.message`            | `content`, `attachments`, `source`         |
+| `session.idle`            | `aborted`                                  |
+| `session.error`           | `errorType`, `message`, `stack`            |
+| `permission.requested`    | `requestId`, `permissionRequest.kind`      |
+| `session.shutdown`        | `shutdownType`, `totalPremiumRequests`     |
 
 ### session.workspacePath
 
@@ -369,4 +372,4 @@ Low-level typed RPC access to all session APIs (model, mode, plan, workspace, et
 - **Don't call `session.send()` synchronously from `onUserPromptSubmitted`.** Use `setTimeout(() => session.send(...), 0)` to avoid infinite loops.
 - **Extensions are reloaded on `/clear`.** Any in-memory state is lost between sessions.
 - **The entry file must be `.mjs`, `.cjs` or `.js`.** TypeScript (`.ts`) is not yet supported.
-- **The handler's return value is the tool result.** Returning `undefined` sends an empty success. Throwing sends a failure with the error message.
+- **The handler's return value is the tool result.** Returning `undefined` sends an empty success. Throwing sends a failure, but the model only sees the generic `Tool execution failed`: the thrown message is written to the runtime log and never forwarded, because exceptions can carry secrets or internal details. To tell the model why a call failed, return `{ textResultForLlm: "<explanation>", resultType: "failure" }` instead.

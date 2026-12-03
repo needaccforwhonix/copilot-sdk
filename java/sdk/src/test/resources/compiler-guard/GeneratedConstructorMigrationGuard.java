@@ -26,7 +26,6 @@ import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
-import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
@@ -37,389 +36,69 @@ import javax.tools.ToolProvider;
 
 public final class GeneratedConstructorMigrationGuard {
     private static final String MODEL_SWITCH_DESCRIPTOR =
-            "(Ljava/lang/String;Ljava/lang/String;Lcom/github/copilot/generated/rpc/AutoTier;Ljava/lang/String;"
-                    + "Lcom/github/copilot/generated/rpc/ReasoningSummary;Lcom/github/copilot/generated/rpc/Verbosity;"
-                    + "Lcom/github/copilot/generated/rpc/ModelCapabilitiesOverride;"
-                    + "Lcom/github/copilot/generated/rpc/ContextTier;"
-                    + "Lcom/github/copilot/generated/rpc/ModelChangeSource;Ljava/lang/Boolean;Ljava/lang/String;"
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+                    + "Lcom/microsoft/copilot/generated/rpc/AutoTier;Lcom/microsoft/copilot/generated/rpc/FusionTier;Ljava/lang/String;"
+                    + "Lcom/microsoft/copilot/generated/rpc/ReasoningSummary;Lcom/microsoft/copilot/generated/rpc/Verbosity;"
+                    + "Lcom/microsoft/copilot/generated/rpc/ModelCapabilitiesOverride;"
+                    + "Lcom/microsoft/copilot/generated/rpc/ContextTier;"
+                    + "Lcom/microsoft/copilot/generated/rpc/ModelChangeSource;Ljava/lang/Boolean;Ljava/lang/String;"
                     + "Ljava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;"
-                    + "Lcom/github/copilot/generated/rpc/ModelPickerPersistenceRequest;)V";
+                    + "Lcom/microsoft/copilot/generated/rpc/ModelPickerPersistenceRequest;Ljava/util/Set;)V";
     private static final List<CompatibilityConstruction> APPROVED = List.of(
             new CompatibilityConstruction(
                     new Construction(
-                            "src/main/java/com/github/copilot/CopilotSession.java",
-                            "com.github.copilot.CopilotSession#setModel(Ljava/lang/String;Ljava/lang/String;)"
+                            "src/main/java/com/microsoft/copilot/CopilotSession.java",
+                            "com.microsoft.copilot.CopilotSession#setModel(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+                                    + "Lcom/microsoft/copilot/rpc/ModelCapabilitiesOverride;)"
                                     + "Ljava/util/concurrent/CompletableFuture;",
-                            "com.github.copilot.generated.rpc.SessionModelSwitchToParams",
+                            "com.microsoft.copilot.generated.rpc.SessionModelSwitchToParams",
                             MODEL_SWITCH_DESCRIPTOR,
                             "new"),
-                    "Preserves the released model-switch request constructor for the existing setModel overload."),
+                    "Canonical construction preserves null-model omission in the existing setModel overload."),
             new CompatibilityConstruction(
                     new Construction(
-                            "src/test/java/com/github/copilot/AutoModeRecoveryTest.java",
-                            "com.github.copilot.AutoModeRecoveryTest"
-                                    + "#prefixLookupKeepsLegacyRecordsMethodReferencesAndNullCalls()V",
-                            "com.github.copilot.generated.rpc.SessionsFindByPrefixParams",
-                            "(Ljava/lang/String;)V",
+                            "src/test/java/com/microsoft/copilot/SessionEventDeserializationTest.java",
+                            "com.microsoft.copilot.SessionEventDeserializationTest"
+                                    + "#testToolStartCanonicalConstructorAcceptsNullOptionalArguments()V",
+                            "com.microsoft.copilot.generated.ToolExecutionStartEvent$ToolExecutionStartEventData",
+                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;"
+                                    + "Ljava/lang/Object;Lcom/microsoft/copilot/generated/ToolExecutionStartShellToolInfo;"
+                                    + "Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;"
+                                    + "Ljava/lang/String;Lcom/microsoft/copilot/generated/McpServerTransport;"
+                                    + "Lcom/microsoft/copilot/generated/McpServerSource;Ljava/lang/String;Ljava/lang/Boolean;"
+                                    + "Lcom/microsoft/copilot/generated/ToolExecutionStartToolDescription;"
+                                    + "Lcom/microsoft/copilot/generated/FusionAttribution;Ljava/lang/String;Ljava/util/Set;)V",
                             "new"),
-                    "Protects the released prefix-lookup record and its method-reference and null-call compatibility."),
+                    "Canonical serialization probe verifies normalization of null optional arguments and presence set."),
             new CompatibilityConstruction(
                     new Construction(
-                            "src/test/java/com/github/copilot/AutoModeRecoveryTest.java",
-                            "com.github.copilot.AutoModeRecoveryTest#uiCapabilityChangesKeepThePublishedConstructor()V",
-                            "com.github.copilot.generated.CapabilitiesChangedUI",
-                            "(Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released UI capability constructor and omission of the later Auto recovery field."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/AutoModeRecoveryTest.java",
-                            "com.github.copilot.AutoModeRecoveryTest#directRegistrationRecordsKeepThePublishedConstructors()V",
-                            "com.github.copilot.generated.rpc.SessionUiRegisterDirectAutoModeSwitchHandlerParams",
-                            "(Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released registration request descriptor and omission of recovery enrollment."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/AutoModeRecoveryTest.java",
-                            "com.github.copilot.AutoModeRecoveryTest#directRegistrationRecordsKeepThePublishedConstructors()V",
-                            "com.github.copilot.generated.rpc.SessionUiRegisterDirectAutoModeSwitchHandlerResult",
-                            "(Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released registration result descriptor and omission of the recovery acknowledgment."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/ClientTurnIdCompatibilityTest.java",
-                            "com.github.copilot.ClientTurnIdCompatibilityTest"
-                                    + "#releasedUserMessageConstructorKeepsArgumentMeaning()V",
-                            "com.github.copilot.generated.UserMessageEvent$UserMessageEventData",
-                            "(Ljava/util/List;Ljava/lang/String;Lcom/github/copilot/generated/ResponsesReasoning;"
-                                    + "Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/util/List;Ljava/util/List;"
-                                    + "Ljava/lang/String;Lcom/github/copilot/generated/UserMessageDelivery;"
-                                    + "Lcom/github/copilot/generated/UserMessageAgentMode;Ljava/lang/Boolean;"
+                            "src/test/java/com/microsoft/copilot/ClientTurnIdCompatibilityTest.java",
+                            "com.microsoft.copilot.ClientTurnIdCompatibilityTest"
+                                    + "#userMessageConstructorWithClientTurnIdKeepsArgumentMeaning()V",
+                            "com.microsoft.copilot.generated.UserMessageEvent$UserMessageEventData",
+                            "(Ljava/util/List;Ljava/lang/String;Lcom/microsoft/copilot/generated/ResponsesReasoning;"
+                                    + "Lcom/microsoft/copilot/generated/ResponsesTextFormat;"
+                                    + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;"
+                                    + "Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/Boolean;"
+                                    + "Lcom/microsoft/copilot/generated/UserMessageDelivery;"
+                                    + "Lcom/microsoft/copilot/generated/UserMessageAgentMode;Ljava/lang/Boolean;"
                                     + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
                             "new"),
-                    "Protects released user-message argument meanings and omission of the later client-turn ID."),
+                    "Canonical event constructor preserves clientTurnId and neighboring argument meanings."),
             new CompatibilityConstruction(
                     new Construction(
-                            "src/test/java/com/github/copilot/ClientTurnIdCompatibilityTest.java",
-                            "com.github.copilot.ClientTurnIdCompatibilityTest"
-                                    + "#releasedSendParamsKeepTheirShapeAndRequestsCarryClientTurnId()V",
-                            "com.github.copilot.generated.rpc.SessionSendParams",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;"
-                                    + "Lcom/github/copilot/generated/rpc/SendMode;Ljava/lang/Boolean;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/String;Ljava/lang/String;Lcom/github/copilot/generated/rpc/SendAgentMode;"
-                                    + "Ljava/util/Map;"
-                                    + "Lcom/github/copilot/generated/rpc/SessionSendParams$SessionSendParamsResponseFormat;"
-                                    + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released send descriptor and its wire shape alongside client-turn request support."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/ClientTurnIdCompatibilityTest.java",
-                            "com.github.copilot.ClientTurnIdCompatibilityTest"
-                                    + "#releasedSendMessagesParamsKeepTheirShapeAndRequestsCarryClientTurnId()V",
-                            "com.github.copilot.generated.rpc.SessionSendMessagesParams",
-                            "(Ljava/lang/String;Ljava/util/List;Lcom/github/copilot/generated/rpc/SendMode;"
-                                    + "Ljava/lang/Boolean;Lcom/github/copilot/generated/rpc/SendAgentMode;Ljava/util/Map;"
-                                    + "Lcom/github/copilot/generated/rpc/SessionSendMessagesParams"
-                                    + "$SessionSendMessagesParamsResponseFormat;"
-                                    + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released send-messages descriptor and omission of the later client-turn ID."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/main/java/com/github/copilot/CopilotSession.java",
-                            "com.github.copilot.CopilotSession#setModel(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/rpc/ModelCapabilitiesOverride;)"
-                                    + "Ljava/util/concurrent/CompletableFuture;",
-                            "com.github.copilot.generated.rpc.SessionModelSwitchToParams",
-                            MODEL_SWITCH_DESCRIPTOR,
-                            "new"),
-                    "Preserves the released model-switch request constructor for the existing setModel overload."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/LegacyRequestCompatibilityTest.java",
-                            "com.github.copilot.LegacyRequestCompatibilityTest#existingRecordCallsOmitTheAddedFields()V",
-                            "com.github.copilot.generated.rpc.McpPlanInstallParams",
-                            "(Lcom/github/copilot/generated/rpc/CatalogClientContract;Ljava/lang/Object;"
-                                    + "Lcom/github/copilot/generated/rpc/McpPlanScope;)V",
-                            "new"),
-                    "Protects the released record descriptor and omission of the later policy-session field."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/LegacyRequestCompatibilityTest.java",
-                            "com.github.copilot.LegacyRequestCompatibilityTest#existingRecordCallsOmitTheAddedFields()V",
-                            "com.github.copilot.generated.rpc.CatalogSearchParams",
-                            "(Lcom/github/copilot/generated/rpc/CatalogClientContract;Ljava/lang/String;Ljava/lang/Long;"
-                                    + "Ljava/util/List;Lcom/github/copilot/generated/rpc/CatalogSearchPage;)V",
-                            "new"),
-                    "Protects the released record descriptor and omission of the later policy-session field."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/ImageGenerationConfigTest.java",
-                            "com.github.copilot.ImageGenerationConfigTest"
-                                    + "#protocolOptionsReleasedConstructorPreservesOmittedFields(Ljava/lang/Boolean;)V",
-                            "com.github.copilot.generated.rpc.ProtocolImageGenerationOptions",
-                            "(Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released one-component descriptor and omission of later image-generation fields."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/McpServerLegacyConstructorCompatibilityTest.java",
-                            "com.github.copilot.McpServerLegacyConstructorCompatibilityTest"
-                                    + "#releasedConstructorOmitsTheOwnedMarker()V",
-                            "com.github.copilot.generated.rpc.McpServer",
-                            "(Ljava/lang/String;Lcom/github/copilot/generated/rpc/McpServerStatus;"
-                                    + "Lcom/github/copilot/generated/rpc/McpServerSource;Ljava/lang/String;"
-                                    + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/generated/rpc/McpServerMetadata;)V",
-                            "new"),
-                    "Protects the released McpServer descriptor and omission of the new owned marker."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/OwnedMcpLegacyRequestCompatibilityTest.java",
-                            "com.github.copilot.OwnedMcpLegacyRequestCompatibilityTest"
-                                    + "#existingRecordCallsOmitOwnedIdentity()V",
-                            "com.github.copilot.generated.rpc.SessionMcpEnableParams",
-                            "(Ljava/lang/String;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released two-component descriptor and omission of owned-identity fields."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/OwnedMcpLegacyRequestCompatibilityTest.java",
-                            "com.github.copilot.OwnedMcpLegacyRequestCompatibilityTest"
-                                    + "#existingRecordCallsOmitOwnedIdentity()V",
-                            "com.github.copilot.generated.rpc.SessionMcpOauthLoginParams",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/String;"
+                            "src/test/java/com/microsoft/copilot/PluginWireCompatibilityTest.java",
+                            "com.microsoft.copilot.PluginWireCompatibilityTest"
+                                    + "#canonicalConstructorPreservesTeamWithoutVerifiedSource()V",
+                            "com.microsoft.copilot.generated.rpc.Plugin",
+                            "(Lcom/microsoft/copilot/generated/rpc/ManagedPluginAssignment;"
                                     + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;"
-                                    + "Lcom/github/copilot/generated/rpc/McpOauthLoginGrantType;)V",
-                            "new"),
-                    "Protects the released nine-component descriptor and omission of owned-identity fields."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/GeneratedTypesJacksonRoundTripTest.java",
-                            "com.github.copilot.generated.GeneratedTypesJacksonRoundTripTest"
-                                    + "#sandboxConfigLegacyConstructorPreservesRoutingAndWireDefaults()V",
-                            "com.github.copilot.generated.rpc.SandboxConfig",
-                            "(Ljava/lang/Boolean;Lcom/github/copilot/generated/rpc/SandboxConfigUserPolicy;"
+                                    + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+                                    + "Lcom/microsoft/copilot/generated/rpc/InstalledPluginVerifiedSource;"
                                     + "Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/Boolean;Lcom/github/copilot/generated/rpc/SandboxConfigAuth;"
-                                    + "Lcom/github/copilot/generated/rpc/SandboxCredentialsConfig;Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released SandboxConfig descriptor and its routing defaults and wire omission."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/GeneratedTypesJacksonRoundTripTest.java",
-                            "com.github.copilot.generated.GeneratedTypesJacksonRoundTripTest"
-                                    + "#sandboxFilesystemLegacyConstructorOmitsEnumeratePaths()V",
-                            "com.github.copilot.generated.rpc.SandboxConfigUserPolicyFilesystem",
-                            "(Ljava/util/List;Ljava/util/List;Ljava/util/List;)V",
-                            "new"),
-                    "Protects the mainline filesystem constructor and omission of the later enumerate-only paths."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/SessionInfoConstructorCompatibilityTest.java",
-                            "com.github.copilot.SessionInfoConstructorCompatibilityTest"
-                                    + "#releasedConstructorPreservesUrlAndTip()V",
-                            "com.github.copilot.generated.SessionInfoEvent$SessionInfoEventData",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released session-info descriptor and omission of later reasoning metadata."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/PluginLegacyConstructorCompatibilityTest.java",
-                            "com.github.copilot.PluginLegacyConstructorCompatibilityTest"
-                                    + "#releasedConstructorsOmitTheAssignment()V",
-                            "com.github.copilot.generated.rpc.Plugin",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released Plugin descriptor and omission of the later managed assignment."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/PluginLegacyConstructorCompatibilityTest.java",
-                            "com.github.copilot.PluginLegacyConstructorCompatibilityTest"
-                                    + "#releasedConstructorsOmitTheAssignment()V",
-                            "com.github.copilot.generated.rpc.InstalledPluginInfo",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/generated/rpc/InstalledPluginVerifiedSource;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released InstalledPluginInfo descriptor and omission of the later managed assignment."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/PluginLegacyConstructorCompatibilityTest.java",
-                            "com.github.copilot.PluginLegacyConstructorCompatibilityTest"
-                                    + "#releasedConstructorsOmitTheAssignment()V",
-                            "com.github.copilot.generated.rpc.MarketplacePluginInfo",
-                            "(Ljava/lang/String;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released MarketplacePluginInfo descriptor and omission of the later managed assignment."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/SessionEventHandlingTest.java",
-                            "com.github.copilot.SessionEventHandlingTest"
-                                    + "#testLegacyLifecycleEventConstructorsRemainAvailable()V",
-                            "com.github.copilot.generated.SessionStartEvent$SessionStartEventData",
-                            "(Ljava/lang/String;Ljava/lang/Long;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Ljava/time/OffsetDateTime;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/generated/ReasoningSummary;"
-                                    + "Lcom/github/copilot/generated/Verbosity;Lcom/github/copilot/generated/ContextTier;"
-                                    + "Lcom/github/copilot/generated/AutoTier;"
-                                    + "Lcom/github/copilot/generated/SessionLimitsConfig;"
-                                    + "Lcom/github/copilot/generated/WorkingDirectoryContext;"
-                                    + "Lcom/github/copilot/generated/GitHubMcpToolConfig;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released lifecycle-start descriptor for callers using positional event payloads."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/SessionEventHandlingTest.java",
-                            "com.github.copilot.SessionEventHandlingTest"
-                                    + "#testLegacyLifecycleEventConstructorsRemainAvailable()V",
-                            "com.github.copilot.generated.SessionResumeEvent$SessionResumeEventData",
-                            "(Ljava/time/OffsetDateTime;Ljava/lang/Long;Ljava/lang/Long;Ljava/lang/String;"
-                                    + "Ljava/lang/String;Ljava/lang/String;Lcom/github/copilot/generated/ReasoningSummary;"
-                                    + "Lcom/github/copilot/generated/Verbosity;Lcom/github/copilot/generated/ContextTier;"
-                                    + "Lcom/github/copilot/generated/AutoTier;"
-                                    + "Lcom/github/copilot/generated/SessionLimitsConfig;"
-                                    + "Lcom/github/copilot/generated/WorkingDirectoryContext;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released lifecycle-resume descriptor for callers using positional event payloads."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#sessionFsSetProviderCapabilities_preserves_legacy_constructor_and_binary_wire_field()V",
-                            "com.github.copilot.generated.rpc.SessionFsSetProviderCapabilities",
-                            "(Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released one-component descriptor and omission of the later binary field."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#managedSettingsResolve_preserves_legacy_constructors()V",
-                            "com.github.copilot.generated.rpc.ManagedSettingsResolveParams",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released four-component managed-settings descriptor."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#managedSettingsResolve_preserves_legacy_constructors()V",
-                            "com.github.copilot.generated.rpc.ManagedSettingsResolveParams",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the released three-component managed-settings descriptor."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#sessionEventLogRead_preserves_legacy_constructor_and_wire_fields()V",
-                            "com.github.copilot.generated.rpc.SessionEventLogReadParams",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Long;Ljava/lang/Long;Ljava/lang/Object;"
-                                    + "Lcom/github/copilot/generated/rpc/EventsAgentScope;Ljava/util/List;"
-                                    + "Lcom/github/copilot/generated/rpc/EventsReadDirection;Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the released session-event-log read descriptor."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#customizationLegacyConstructors()Ljava/util/stream/Stream;",
-                            "com.github.copilot.generated.rpc.AgentInfo",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/generated/rpc/AgentInfoSource;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/Boolean;Ljava/util/List;Ljava/lang/String;Ljava/util/List;"
-                                    + "Lcom/github/copilot/generated/rpc/AgentModelPolicy;Ljava/lang/String;"
-                                    + "Ljava/util/Map;Ljava/util/List;Ljava/lang/String;Ljava/util/Map;)V",
-                            "new"),
-                    "Protects the pre-plugin-metadata AgentInfo descriptor and omission of pluginId."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#customizationLegacyConstructors()Ljava/util/stream/Stream;",
-                            "com.github.copilot.generated.rpc.DiscoveredExtensionPlugin",
-                            "(Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the pre-plugin-metadata DiscoveredExtensionPlugin descriptor and omission of id."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#customizationLegacyConstructors()Ljava/util/stream/Stream;",
-                            "com.github.copilot.generated.rpc.DiscoveredHook",
-                            "(Ljava/lang/String;Lcom/github/copilot/generated/rpc/HookType;"
-                                    + "Lcom/github/copilot/generated/rpc/HookOrigin;Ljava/lang/String;"
-                                    + "Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the pre-plugin-metadata DiscoveredHook descriptor and omission of ownership fields."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#customizationLegacyConstructors()Ljava/util/stream/Stream;",
-                            "com.github.copilot.generated.rpc.InstalledPluginInfo",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/generated/rpc/InstalledPluginVerifiedSource;"
                                     + "Ljava/lang/String;)V",
                             "new"),
-                    "Protects the pre-plugin-metadata InstalledPluginInfo descriptor and omission of id and rootPath."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#customizationLegacyConstructors()Ljava/util/stream/Stream;",
-                            "com.github.copilot.generated.rpc.InstructionSource",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/generated/rpc/InstructionSourceType;"
-                                    + "Lcom/github/copilot/generated/rpc/InstructionSourceLocation;"
-                                    + "Ljava/util/List;Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the pre-plugin-metadata InstructionSource descriptor and omission of pluginId."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#customizationLegacyConstructors()Ljava/util/stream/Stream;",
-                            "com.github.copilot.generated.rpc.Plugin",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)V",
-                            "new"),
-                    "Protects the pre-plugin-metadata Plugin descriptor and omission of id and rootPath."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#customizationLegacyConstructors()Ljava/util/stream/Stream;",
-                            "com.github.copilot.generated.rpc.ServerSkill",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/generated/rpc/SkillSource;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the pre-plugin-metadata ServerSkill descriptor and omission of pluginId."),
-            new CompatibilityConstruction(
-                    new Construction(
-                            "src/test/java/com/github/copilot/generated/rpc/GeneratedRpcRecordsCoverageTest.java",
-                            "com.github.copilot.generated.rpc.GeneratedRpcRecordsCoverageTest"
-                                    + "#customizationLegacyConstructors()Ljava/util/stream/Stream;",
-                            "com.github.copilot.generated.rpc.Skill",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                    + "Lcom/github/copilot/generated/rpc/SkillSource;"
-                                    + "Lcom/github/copilot/generated/rpc/McpSkillOrigin;Ljava/lang/Boolean;"
-                                    + "Ljava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-                            "new"),
-                    "Protects the pre-plugin-metadata Skill descriptor and omission of pluginId."));
+                    "Canonical plugin constructor preserves team and neighboring arguments when verifiedSource is absent."));
 
     private record Construction(String source, String enclosing, String target, String descriptor, String kind) {}
 
@@ -510,7 +189,7 @@ public final class GeneratedConstructorMigrationGuard {
             Trees trees = Trees.instance(task);
             Types types = task.getTypes();
             Elements elements = task.getElements();
-            TypeElement sessionEvent = elements.getTypeElement("com.github.copilot.generated.SessionEvent");
+            TypeElement sessionEvent = elements.getTypeElement("com.microsoft.copilot.generated.SessionEvent");
             Set<String> selectedTypes = new HashSet<>();
             for (CompilationUnitTree unit : units) {
                 Path source = Path.of(unit.getSourceFile().toUri()).toAbsolutePath().normalize();

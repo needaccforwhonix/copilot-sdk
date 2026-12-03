@@ -3,13 +3,14 @@
  *--------------------------------------------------------------------------------------------*/
 
 using Microsoft.Extensions.Logging;
+using System.Buffers;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Channels;
 
-namespace GitHub.Copilot;
+namespace Microsoft.Copilot;
 
 /// <summary>
 /// Hosts the Copilot runtime in-process by loading the Rust cdylib (<c>runtime.node</c>)
@@ -165,7 +166,6 @@ internal sealed partial class FfiRuntimeHost : IDisposable
             {
                 _serverId = serverId;
                 _connectionId = connectionId;
-                _sendStream = new CallbackSendStream(SendFrame);
                 if (_disposed)
                 {
                     if (TryFinalizeNativeCleanup() == NativeCleanupResult.Retry)
@@ -175,6 +175,13 @@ internal sealed partial class FfiRuntimeHost : IDisposable
                     throw new InvalidOperationException(
                         "FfiRuntimeHost was disposed during startup.");
                 }
+                if (!NativeConnectionAdmitOwnedHost(connectionId))
+                {
+                    Dispose();
+                    throw new InvalidOperationException(
+                        "Failed to admit the SDK-owned runtime controller.");
+                }
+                _sendStream = new CallbackSendStream(SendFrame);
             }
         }, cancellationToken).ConfigureAwait(false);
 
@@ -276,9 +283,10 @@ internal sealed partial class FfiRuntimeHost : IDisposable
     private void FeedInbound(IntPtr bytesPtr, UIntPtr bytesLen)
     {
         var length = checked((int)bytesLen.ToUInt64());
-        var buffer = new byte[length];
+        var buffer = ArrayPool<byte>.Shared.Rent(length);
         Marshal.Copy(bytesPtr, buffer, 0, length);
-        _receiveStream.Feed(buffer);
+        // Writes after shutdown are rejected; their rental is left to the GC.
+        _ = _receiveStream.TryFeed(new ArraySegment<byte>(buffer, 0, length));
     }
 
     private void DisposeNativeCallback()
@@ -454,6 +462,19 @@ internal sealed partial class FfiRuntimeHost : IDisposable
     private static bool NativeConnectionWrite(uint connectionId, ReadOnlySpan<byte> frame) => ConnectionWrite(connectionId, frame, Len(frame.Length));
 
     private static bool NativeConnectionClose(uint connectionId) => ConnectionClose(connectionId);
+    private static bool NativeConnectionAdmitOwnedHost(uint connectionId)
+    {
+        try
+        {
+            return OwnedHostConnectionAdmit(connectionId);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Older compatible runtimes support ordinary sessions without controller admission.
+            return true;
+        }
+    }
+
     private static bool NativeConnectionSetUiThreadHandler(uint connectionId, bool enabled) => ConnectionSetUiThreadHandler(connectionId, enabled);
     private static bool NativeConnectionRunUiAction(uint connectionId, uint actionId) => ConnectionRunUiAction(connectionId, actionId);
 
@@ -500,6 +521,11 @@ internal sealed partial class FfiRuntimeHost : IDisposable
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     [return: MarshalAs(UnmanagedType.U1)]
     private static partial bool ConnectionClose(uint connectionId);
+
+    [LibraryImport(LibraryName, EntryPoint = "copilot_runtime_owned_host_connection_admit")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static partial bool OwnedHostConnectionAdmit(uint connectionId);
 
     [LibraryImport(LibraryName, EntryPoint = "copilot_runtime_connection_set_ui_thread_handler")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -548,6 +574,10 @@ internal sealed partial class FfiRuntimeHost : IDisposable
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.U1)]
+    private delegate bool OwnedHostConnectionAdmitDelegate(uint connectionId);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool ConnectionSetUiThreadHandlerDelegate(uint connectionId, [MarshalAs(UnmanagedType.U1)] bool enabled);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -565,6 +595,7 @@ internal sealed partial class FfiRuntimeHost : IDisposable
     private static ConnectionOpenDelegate? s_connectionOpen;
     private static ConnectionWriteDelegate? s_connectionWrite;
     private static ConnectionCloseDelegate? s_connectionClose;
+    private static OwnedHostConnectionAdmitDelegate? s_ownedHostConnectionAdmit;
     private static ConnectionSetUiThreadHandlerDelegate? s_connectionSetUiThreadHandler;
     private static ConnectionRunUiActionDelegate? s_connectionRunUiAction;
 
@@ -597,6 +628,10 @@ internal sealed partial class FfiRuntimeHost : IDisposable
             s_connectionOpen = Bind<ConnectionOpenDelegate>(handle, "copilot_runtime_connection_open");
             s_connectionWrite = Bind<ConnectionWriteDelegate>(handle, "copilot_runtime_connection_write");
             s_connectionClose = Bind<ConnectionCloseDelegate>(handle, "copilot_runtime_connection_close");
+            var admissionSymbol = NativeLoader.GetSymbol(handle, "copilot_runtime_owned_host_connection_admit");
+            s_ownedHostConnectionAdmit = admissionSymbol == IntPtr.Zero
+                ? null
+                : Marshal.GetDelegateForFunctionPointer<OwnedHostConnectionAdmitDelegate>(admissionSymbol);
             s_connectionSetUiThreadHandler = Bind<ConnectionSetUiThreadHandlerDelegate>(handle, "copilot_runtime_connection_set_ui_thread_handler");
             s_connectionRunUiAction = Bind<ConnectionRunUiActionDelegate>(handle, "copilot_runtime_connection_run_ui_action");
             s_loaded = true;
@@ -640,6 +675,8 @@ internal sealed partial class FfiRuntimeHost : IDisposable
     }
 
     private static bool NativeConnectionClose(uint connectionId) => s_connectionClose!(connectionId);
+    private static bool NativeConnectionAdmitOwnedHost(uint connectionId) =>
+        s_ownedHostConnectionAdmit?.Invoke(connectionId) ?? true;
     private static bool NativeConnectionSetUiThreadHandler(uint connectionId, bool enabled) => s_connectionSetUiThreadHandler!(connectionId, enabled);
     private static bool NativeConnectionRunUiAction(uint connectionId, uint actionId) => s_connectionRunUiAction!(connectionId, actionId);
 
@@ -721,44 +758,56 @@ internal sealed partial class FfiRuntimeHost : IDisposable
     /// </summary>
     private sealed class CallbackReceiveStream : Stream
     {
-        private readonly Channel<byte[]> _channel = Channel.CreateUnbounded<byte[]>(
-            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
-        private ReadOnlyMemory<byte> _leftover;
-
-        public void Feed(byte[] data) => _channel.Writer.TryWrite(data);
-
-        public void Complete() => _channel.Writer.TryComplete();
-
-#if !NETSTANDARD2_0
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        private sealed class ReceiveBuffers
         {
-            return await ReadCoreAsync(buffer, cancellationToken).ConfigureAwait(false);
+            public readonly Channel<ArraySegment<byte>> Chunks = Channel.CreateUnbounded<ArraySegment<byte>>(
+                new UnboundedChannelOptions { SingleReader = true });
+            public ArraySegment<byte> Leftover;
         }
+
+        private ReceiveBuffers? _buffers = new();
+
+        public bool TryFeed(ArraySegment<byte> data) => Volatile.Read(ref _buffers)?.Chunks.Writer.TryWrite(data) == true;
+
+        // A retired host may stay alive. Detach the backlog and wake any read still using it.
+        public void Complete() => Interlocked.Exchange(ref _buffers, null)?.Chunks.Writer.TryComplete();
+
+#if NET
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ReadCoreAsync(buffer, cancellationToken);
 #endif
 
         private async ValueTask<int> ReadCoreAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         {
-            if (_leftover.IsEmpty)
+            var buffers = Volatile.Read(ref _buffers);
+            if (buffers is null || buffers.Leftover.Count == 0)
             {
-                while (true)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (buffers is null)
                 {
-                    if (!await _channel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+                    return 0;
+                }
+                while (!buffers.Chunks.Reader.TryRead(out buffers.Leftover))
+                {
+                    if (!await buffers.Chunks.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        return 0; // EOF: channel completed.
+                        return 0;
                     }
-                    if (_channel.Reader.TryRead(out var chunk))
-                    {
-                        _leftover = chunk;
-                        break;
-                    }
-                    // Data was signalled but lost a race for it; wait again rather
-                    // than reporting a spurious EOF.
                 }
             }
 
-            var n = Math.Min(buffer.Length, _leftover.Length);
-            _leftover.Span.Slice(0, n).CopyTo(buffer.Span);
-            _leftover = _leftover.Slice(n);
+            var chunk = buffers.Leftover;
+            int n = Math.Min(buffer.Length, chunk.Count);
+            chunk.AsSpan(0, n).CopyTo(buffer.Span);
+            if (n == chunk.Count)
+            {
+                buffers.Leftover = default;
+                ArrayPool<byte>.Shared.Return(chunk.Array!, clearArray: true);
+            }
+            else
+            {
+                buffers.Leftover = new ArraySegment<byte>(chunk.Array!, chunk.Offset + n, chunk.Count - n);
+            }
             return n;
         }
 
@@ -795,7 +844,7 @@ internal sealed partial class FfiRuntimeHost : IDisposable
 
         public override void Write(byte[] buffer, int offset, int count) => WriteFrame(buffer.AsSpan(offset, count));
 
-#if !NETSTANDARD2_0
+#if NET
         public override void Write(ReadOnlySpan<byte> buffer) => WriteFrame(buffer);
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)

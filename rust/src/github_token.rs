@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
@@ -16,7 +16,7 @@ use crate::generated::api_types::{
     GitHubTokenAcquireReason, GitHubTokenAcquireRequest, GitHubTokenAcquireResult,
     GitHubTokenAcquireResultCancelled, GitHubTokenAcquireResultToken,
 };
-use crate::{Client, ClientInner, JsonRpcError, JsonRpcRequest, JsonRpcResponse, error_codes};
+use crate::{Client, JsonRpcError, JsonRpcRequest, JsonRpcResponse, WeakClientInner, error_codes};
 
 /// Why the runtime is requesting a GitHub token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +40,9 @@ pub struct GitHubTokenProviderArgs {
 
 /// A GitHub access token returned by a session token provider.
 ///
-/// `expires_in_seconds` is the positive remaining lifetime when the callback
-/// completes. Production GitHub tokens typically last eight hours.
+/// `expires_in_seconds` is the remaining lifetime when the callback completes.
+/// More than one hour must still remain after the runtime validates the token.
+/// Production GitHub tokens typically last eight hours.
 pub struct GitHubToken {
     access_token: String,
     expires_in_seconds: i64,
@@ -152,7 +153,7 @@ struct RegistryState {
 
 pub(crate) struct GitHubTokenRegistry {
     state: Mutex<RegistryState>,
-    client: OnceLock<Weak<ClientInner>>,
+    client: OnceLock<WeakClientInner>,
 }
 
 impl GitHubTokenRegistry {
@@ -163,7 +164,7 @@ impl GitHubTokenRegistry {
         }
     }
 
-    pub(crate) fn set_client(&self, client: Weak<ClientInner>) {
+    pub(crate) fn set_client(&self, client: WeakClientInner) {
         let _ = self.client.set(client);
     }
 
@@ -212,7 +213,7 @@ impl GitHubTokenRegistry {
     }
 
     pub(crate) fn dispatch(&self, request: JsonRpcRequest) {
-        let Some(client) = self.client.get().cloned() else {
+        let Some(client) = self.client.get() else {
             return;
         };
         let registration_id = request
@@ -223,6 +224,7 @@ impl GitHubTokenRegistry {
         let mut state = self.state.lock();
         if let Some(registration) = registration_id.and_then(|id| state.providers.get_mut(id)) {
             let worker = registration.worker.get_or_insert_with(|| {
+                let client = client.clone();
                 let provider = registration.provider.clone();
                 let (requests, mut rx) = mpsc::unbounded_channel();
                 let task = tokio::spawn(async move {
@@ -237,6 +239,7 @@ impl GitHubTokenRegistry {
             let _ = worker.requests.send(request);
         } else {
             // Invalid/retired registrations still receive the normal RPC error.
+            let client = client.clone();
             tokio::spawn(async move {
                 Self::handle_request(&client, None, request).await;
             });
@@ -244,13 +247,12 @@ impl GitHubTokenRegistry {
     }
 
     async fn handle_request(
-        client: &Weak<ClientInner>,
+        client: &WeakClientInner,
         provider: Option<&dyn GitHubTokenProvider>,
         request: JsonRpcRequest,
     ) {
         let params = request
             .params
-            .clone()
             .unwrap_or(Value::Object(serde_json::Map::new()));
         let params: GitHubTokenAcquireRequest = match serde_json::from_value(params) {
             Ok(params) => params,
@@ -372,7 +374,7 @@ impl Drop for GitHubTokenRegistration {
     }
 }
 
-async fn respond(client: &Weak<ClientInner>, request_id: u64, result: GitHubTokenAcquireResult) {
+async fn respond(client: &WeakClientInner, request_id: u64, result: GitHubTokenAcquireResult) {
     match serde_json::to_value(result) {
         Ok(result) => {
             let Some(inner) = client.upgrade() else {
@@ -399,7 +401,7 @@ async fn respond(client: &Weak<ClientInner>, request_id: u64, result: GitHubToke
     }
 }
 
-async fn send_error(client: &Weak<ClientInner>, request_id: u64, code: i32, message: &str) {
+async fn send_error(client: &WeakClientInner, request_id: u64, code: i32, message: &str) {
     let Some(inner) = client.upgrade() else {
         return;
     };

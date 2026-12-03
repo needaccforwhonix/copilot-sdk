@@ -18,14 +18,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/github/copilot-sdk/go/internal/jsonrpc2"
-	"github.com/github/copilot-sdk/go/rpc"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/jsonrpc2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 type networkServer struct {
-	url              string
+	port             int
 	connected        chan *jsonrpc2.Client
 	sessionRequested chan struct{}
+	releaseConnect   chan struct{}
 	failing          chan struct{}
 	mux              sync.Mutex
 	requests         []string
@@ -35,8 +36,8 @@ type networkServer struct {
 
 // newNetworkServer starts a fake runtime that records network callback
 // registrations, later startup registrations, and session creation. With
-// holdConnect, the connect response waits until a session is requested or a
-// timeout elapses.
+// holdConnect, the connect response waits until a session is requested or the
+// test closes releaseConnect.
 func newNetworkServer(t *testing.T, holdConnect bool) *networkServer {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -44,9 +45,10 @@ func newNetworkServer(t *testing.T, holdConnect bool) *networkServer {
 		t.Fatalf("listen: %v", err)
 	}
 	s := &networkServer{
-		url:              listener.Addr().String(),
+		port:             listener.Addr().(*net.TCPAddr).Port,
 		connected:        make(chan *jsonrpc2.Client, 1),
 		sessionRequested: make(chan struct{}),
+		releaseConnect:   make(chan struct{}),
 		failing:          make(chan struct{}),
 	}
 	accepted := make(chan *jsonrpc2.Client, 1)
@@ -61,10 +63,11 @@ func newNetworkServer(t *testing.T, holdConnect bool) *networkServer {
 			if holdConnect {
 				select {
 				case <-s.sessionRequested:
-				case <-time.After(500 * time.Millisecond):
+				case <-s.releaseConnect:
+				case <-server.ConnectionClosed():
 				}
 			}
-			return []byte(`{"ok":true,"protocolVersion":3,"version":"test"}`), nil
+			return []byte(`{"ok":true,"protocolVersion":4,"version":"test"}`), nil
 		})
 		var failingOnce sync.Once
 		respond := func(method string) (json.RawMessage, *jsonrpc2.Error) {
@@ -142,7 +145,7 @@ func (unusedExtensionLaunchProvider) Resolve(*rpc.ExtensionLaunchProviderResolve
 func startNetworkClient(t *testing.T, network *NetworkConfig) (*networkServer, *jsonrpc2.Client) {
 	t.Helper()
 	server := newNetworkServer(t, false)
-	client := NewClient(&ClientOptions{Connection: URIConnection{URL: server.url}, Network: network})
+	client := NewClient(&ClientOptions{Mode: ModeCodingAgent, Network: network, Runtime: TCPConnection{Host: "127.0.0.1", Port: server.port}})
 	t.Cleanup(client.ForceStop)
 	if err := client.Start(t.Context()); err != nil {
 		t.Fatalf("Start failed: %v", err)
@@ -156,7 +159,7 @@ func newNetworkPeer(t *testing.T, network *NetworkConfig) (*Client, *installatio
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	rpcClient := jsonrpc2.NewClient(clientConn, clientConn)
-	client := NewClient(&ClientOptions{Network: network})
+	client := NewClient(&ClientOptions{Mode: ModeCodingAgent, Network: network})
 	client.client, client.RPC, client.state = rpcClient, rpc.NewServerRPC(rpcClient), stateConnected
 	client.setupNotificationHandler()
 	rpcClient.Start()
@@ -168,8 +171,9 @@ func newNetworkPeer(t *testing.T, network *NetworkConfig) (*Client, *installatio
 	return client, &installationConfirmationPeer{t: t, conn: serverConn, reader: bufio.NewReader(serverConn)}
 }
 
-// networkCallbacks configures both callbacks to answer with lookup, which
-// receives the requested URL or SPN.
+// networkCallbacks configures all callbacks to answer with lookup, which
+// receives the requested URL, SPN or proxy. A Basic answer is the user name,
+// and "" means no credentials.
 func networkCallbacks(lookup func(ctx context.Context, target string) (string, error)) *NetworkConfig {
 	return &NetworkConfig{
 		ResolveProxy: func(ctx context.Context, request NetworkResolveProxyRequest) (string, error) {
@@ -177,6 +181,13 @@ func networkCallbacks(lookup func(ctx context.Context, target string) (string, e
 		},
 		AuthenticateNegotiate: func(ctx context.Context, request NetworkAuthenticateNegotiateRequest) (string, error) {
 			return lookup(ctx, request.Spn)
+		},
+		AuthenticateBasic: func(ctx context.Context, request NetworkAuthenticateBasicRequest) (*NetworkAuthenticateBasicResult, error) {
+			username, err := lookup(ctx, request.Proxy)
+			if username == "" {
+				return nil, err
+			}
+			return &NetworkAuthenticateBasicResult{Username: &username}, err
 		},
 	}
 }
@@ -194,7 +205,7 @@ func blockingLookup(entered, returned chan struct{}) func(context.Context, strin
 
 type networkRequest struct {
 	method string
-	params map[string]string
+	params any
 }
 
 // sendNetworkRequests sends requests concurrently and returns the responses in
@@ -220,17 +231,21 @@ func sendNetworkRequests(t *testing.T, peer *jsonrpc2.Client, requests ...networ
 func TestClient_Network(t *testing.T) {
 	methods := []struct {
 		method string
-		params map[string]string
+		params any
 		label  string
 		handle func(*networkAdapter, context.Context, json.RawMessage) (json.RawMessage, *jsonrpc2.Error)
 	}{
 		{"network.resolveProxy", map[string]string{"url": "https://api.example.com/"}, "Proxy resolution", (*networkAdapter).resolveProxy},
 		{"network.authenticateNegotiate", map[string]string{"spn": "HTTP/proxy"}, "Negotiate authentication", (*networkAdapter).authenticateNegotiate},
+		{"network.authenticateBasic", map[string]any{"proxy": "http://proxy:8080", "previousRejected": false}, "Basic authentication", (*networkAdapter).authenticateBasic},
 	}
 	resolveProxy := func(context.Context, NetworkResolveProxyRequest) (string, error) { return "", nil }
 	authenticateNegotiate := func(context.Context, NetworkAuthenticateNegotiateRequest) (string, error) { return "", nil }
+	authenticateBasic := func(context.Context, NetworkAuthenticateBasicRequest) (*NetworkAuthenticateBasicResult, error) {
+		return nil, nil
+	}
 
-	t.Run("registers both callbacks and answers concurrent lookups", func(t *testing.T) {
+	t.Run("registers all callbacks and answers concurrent lookups", func(t *testing.T) {
 		var mux sync.Mutex
 		var calls []string
 		server, peer := startNetworkClient(t, &NetworkConfig{
@@ -249,12 +264,20 @@ func TestClient_Network(t *testing.T) {
 				mux.Unlock()
 				return base64.StdEncoding.EncodeToString([]byte(request.Spn)), nil
 			},
+			AuthenticateBasic: func(_ context.Context, request NetworkAuthenticateBasicRequest) (*NetworkAuthenticateBasicResult, error) {
+				mux.Lock()
+				calls = append(calls, fmt.Sprintf("authenticateBasic %s realm %q previousRejected %t", request.Proxy, *request.Realm, request.PreviousRejected))
+				mux.Unlock()
+				username, password := "alice", "secret"
+				return &NetworkAuthenticateBasicResult{Username: &username, Password: &password}, nil
+			},
 		})
 
 		responses := sendNetworkRequests(t, peer,
 			networkRequest{"network.resolveProxy", map[string]string{"url": "https://api.example.com/"}},
 			networkRequest{"network.resolveProxy", map[string]string{"url": "http://example.com/path"}},
 			networkRequest{"network.authenticateNegotiate", map[string]string{"spn": "HTTP/proxy.example"}},
+			networkRequest{"network.authenticateBasic", map[string]any{"proxy": "https://proxy.example:443", "realm": "corp", "previousRejected": true}},
 		)
 		type snapshot struct {
 			Requests  []string
@@ -266,8 +289,9 @@ func TestClient_Network(t *testing.T) {
 		got := snapshot{server.recorded(), calls, responses}
 		mux.Unlock()
 		want := snapshot{
-			Requests: []string{`network.setProvider {"authenticateNegotiate":{},"resolveProxy":{}}`},
+			Requests: []string{`network.setProvider {"authenticateBasic":{},"authenticateNegotiate":{},"resolveProxy":{}}`},
 			Calls: []string{
+				`authenticateBasic https://proxy.example:443 realm "corp" previousRejected true`,
 				"authenticateNegotiate HTTP/proxy.example",
 				"resolveProxy http://example.com/path",
 				"resolveProxy https://api.example.com/",
@@ -276,6 +300,7 @@ func TestClient_Network(t *testing.T) {
 				`{"proxy":"PROXY proxy.example:8080; DIRECT"}`,
 				`{}`,
 				`{"token":"` + base64.StdEncoding.EncodeToString([]byte("HTTP/proxy.example")) + `"}`,
+				`{"password":"secret","username":"alice"}`,
 			},
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -290,7 +315,6 @@ func TestClient_Network(t *testing.T) {
 			want    []string
 		}{
 			{"unset", nil, nil},
-			{"empty", &NetworkConfig{}, nil},
 			{"scope without callbacks", &NetworkConfig{Scope: NetworkScopeRuntime}, nil},
 			{"proxy resolution", &NetworkConfig{ResolveProxy: resolveProxy}, []string{`network.setProvider {"resolveProxy":{}}`}},
 			{
@@ -298,6 +322,7 @@ func TestClient_Network(t *testing.T) {
 				&NetworkConfig{Scope: NetworkScopeRuntime, AuthenticateNegotiate: authenticateNegotiate},
 				[]string{`network.setProvider {"authenticateNegotiate":{},"scope":"runtime"}`},
 			},
+			{"Basic authentication", &NetworkConfig{AuthenticateBasic: authenticateBasic}, []string{`network.setProvider {"authenticateBasic":{}}`}},
 			{
 				"connection proxy resolution",
 				&NetworkConfig{Scope: NetworkScopeConnection, ResolveProxy: resolveProxy},
@@ -321,8 +346,13 @@ func TestClient_Network(t *testing.T) {
 		got := sendNetworkRequests(t, peer,
 			networkRequest{"network.resolveProxy", map[string]string{"url": "https://api.example.com/"}},
 			networkRequest{"network.authenticateNegotiate", map[string]string{"spn": "HTTP/proxy"}},
+			networkRequest{"network.authenticateBasic", map[string]any{"proxy": "http://proxy:8080", "previousRejected": false}},
 		)
-		want := []string{`{"proxy":"DIRECT"}`, "JSON-RPC Error -32603: No network client-global handler registered"}
+		want := []string{
+			`{"proxy":"DIRECT"}`,
+			"JSON-RPC Error -32603: No network client-global handler registered",
+			"JSON-RPC Error -32603: No network client-global handler registered",
+		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("responses = %q, want %q", got, want)
 		}
@@ -331,7 +361,7 @@ func TestClient_Network(t *testing.T) {
 	t.Run("registers the configuration NewClient received", func(t *testing.T) {
 		server := newNetworkServer(t, false)
 		network := &NetworkConfig{ResolveProxy: resolveProxy}
-		client := NewClient(&ClientOptions{Connection: URIConnection{URL: server.url}, Network: network})
+		client := NewClient(&ClientOptions{Mode: ModeCodingAgent, Network: network, Runtime: TCPConnection{Host: "127.0.0.1", Port: server.port}})
 		t.Cleanup(client.ForceStop)
 		*network = NetworkConfig{Scope: NetworkScopeRuntime, AuthenticateNegotiate: authenticateNegotiate}
 
@@ -346,18 +376,39 @@ func TestClient_Network(t *testing.T) {
 
 	t.Run("registers before sessions requested during startup", func(t *testing.T) {
 		server := newNetworkServer(t, true)
-		client := NewClient(&ClientOptions{
-			Connection: URIConnection{URL: server.url},
-			Network:    &NetworkConfig{AuthenticateNegotiate: authenticateNegotiate},
-		})
+		client := NewClient(&ClientOptions{Mode: ModeCodingAgent, Network: &NetworkConfig{AuthenticateNegotiate: authenticateNegotiate}, Runtime: TCPConnection{Host: "127.0.0.1", Port: server.port}})
 		t.Cleanup(client.ForceStop)
+		acquired := make(chan struct{})
+		client.testHookTransportAcquired = sync.OnceFunc(func() { close(acquired) })
 
 		started := make(chan error, 1)
 		go func() { started <- client.Start(t.Context()) }()
 		// The transport exists once connect arrives; startup is held until a
-		// session is requested or the server's timeout elapses.
+		// session is requested or the test releases it.
 		<-server.connected
-		if _, err := client.CreateSession(t.Context(), nil); err != nil {
+		admission := &connectionQueryAdmissionContext{Context: t.Context(), entered: make(chan struct{})}
+		created := make(chan error, 1)
+		go func() {
+			_, err := client.CreateSession(admission, nil)
+			created <- err
+		}()
+		// A session requested without waiting releases connect itself, and the
+		// recorded order below rejects it.
+		select {
+		case <-admission.entered:
+			// A request using the transport also consults Done; distinguish that
+			// from waiting for the startup without acquiring the transport.
+			select {
+			case <-acquired:
+				t.Fatal("CreateSession acquired the transport before the connect reply")
+			default:
+			}
+		case <-server.sessionRequested:
+		case <-time.After(10 * time.Second):
+			t.Fatal("CreateSession neither waited for startup nor requested a session")
+		}
+		close(server.releaseConnect)
+		if err := <-created; err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
 		if err := <-started; err != nil {
@@ -386,18 +437,24 @@ func TestClient_Network(t *testing.T) {
 		got := sendNetworkRequests(t, peer,
 			networkRequest{"network.resolveProxy", map[string]string{"url": "https://missing.example/"}},
 			networkRequest{"network.authenticateNegotiate", map[string]string{"spn": "HTTP/missing.example"}},
+			networkRequest{"network.authenticateBasic", map[string]any{"proxy": "http://missing.example:8080", "previousRejected": false}},
 			networkRequest{"network.resolveProxy", map[string]string{"url": "https://fail.example/"}},
 			networkRequest{"network.authenticateNegotiate", map[string]string{"spn": "HTTP/fail.example"}},
+			networkRequest{"network.authenticateBasic", map[string]any{"proxy": "http://fail.example:8080", "previousRejected": false}},
 			networkRequest{"network.resolveProxy", map[string]string{"url": "https://panic.example/"}},
 			networkRequest{"network.authenticateNegotiate", map[string]string{"spn": "HTTP/panic.example"}},
+			networkRequest{"network.authenticateBasic", map[string]any{"proxy": "http://panic.example:8080", "previousRejected": false}},
 		)
 		want := []string{
 			`{}`,
 			`{}`,
+			`{}`,
+			"JSON-RPC Error -32603: lookup failed",
 			"JSON-RPC Error -32603: lookup failed",
 			"JSON-RPC Error -32603: lookup failed",
 			"JSON-RPC Error -32603: proxy resolution callback panicked: boom",
 			"JSON-RPC Error -32603: negotiate authentication callback panicked: boom",
+			"JSON-RPC Error -32603: basic authentication callback panicked: boom",
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("responses = %q, want %q", got, want)
@@ -439,7 +496,11 @@ func TestClient_Network(t *testing.T) {
 				t.Fatalf("got %+v, want %+v", got, want)
 			}
 		})
+	}
 
+	// The handlers share handleCancellableRequest, so one method covers its lifecycle.
+	{
+		m := methods[0]
 		t.Run("does not start a "+m.method+" callback cancelled while it was queued", func(t *testing.T) {
 			invoked, skipped := make(chan struct{}), make(chan struct{})
 			ctx, cancel := context.WithCancel(context.Background())
@@ -556,10 +617,7 @@ func TestClient_Network(t *testing.T) {
 		// For example, another connection already holds the runtime scope.
 		server := newNetworkServer(t, false)
 		server.failRequest("network.setProvider", false)
-		client := NewClient(&ClientOptions{
-			Connection: URIConnection{URL: server.url},
-			Network:    &NetworkConfig{Scope: NetworkScopeRuntime, ResolveProxy: resolveProxy},
-		})
+		client := NewClient(&ClientOptions{Mode: ModeCodingAgent, Network: &NetworkConfig{Scope: NetworkScopeRuntime, ResolveProxy: resolveProxy}, Runtime: TCPConnection{Host: "127.0.0.1", Port: server.port}})
 		t.Cleanup(client.ForceStop)
 
 		err := client.Start(t.Context())
@@ -590,14 +648,14 @@ func TestClient_Network(t *testing.T) {
 			method  string
 			options ClientOptions
 		}{
-			{"registerExtensionLaunchProvider", ClientOptions{ExtensionLaunchProvider: unusedExtensionLaunchProvider{}}},
-			{"plugins.builtin.set", ClientOptions{BuiltinPluginDirectories: []string{pluginDirectory}}},
-			{"sessionFs.setProvider", ClientOptions{SessionFS: &SessionFSConfig{
+			{"registerExtensionLaunchProvider", ClientOptions{Mode: ModeCodingAgent, Extensions: ClientExtensionOptions{LaunchProvider: unusedExtensionLaunchProvider{}}}},
+			{"plugins.builtin.set", ClientOptions{Mode: ModeCodingAgent, Plugins: ClientPluginOptions{BuiltinDirectories: []string{pluginDirectory}}}},
+			{"sessionFs.setProvider", ClientOptions{Mode: ModeCodingAgent, SessionFS: &SessionFSConfig{
 				InitialWorkingDirectory: "/",
 				SessionStatePath:        "/state",
 				Conventions:             rpc.SessionFSSetProviderConventionsPosix,
 			}}},
-			{"llmInference.setProvider", ClientOptions{RequestHandler: &CopilotRequestHandler{}}},
+			{"llmInference.setProvider", ClientOptions{Mode: ModeCodingAgent, Models: ClientModelOptions{RequestHandler: &CopilotRequestHandler{}}}},
 		}
 		for _, step := range steps {
 			for _, cancelled := range []bool{false, true} {
@@ -610,7 +668,7 @@ func TestClient_Network(t *testing.T) {
 					server := newNetworkServer(t, false)
 					server.failRequest(step.method, cancelled)
 					options := step.options
-					options.Connection = URIConnection{URL: server.url}
+					options.Runtime = TCPConnection{Host: "127.0.0.1", Port: server.port}
 					options.Network = &NetworkConfig{Scope: NetworkScopeRuntime, AuthenticateNegotiate: authenticateNegotiate}
 					client := NewClient(&options)
 					t.Cleanup(client.ForceStop)

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/internal/e2e/testharness"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/e2e/testharness"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 type outputInventory struct {
@@ -23,19 +23,16 @@ type outputAnswer struct {
 	Answer int `json:"answer"`
 }
 
-func structuredSessionConfig(proxy string) *copilot.SessionConfig {
-	return &copilot.SessionConfig{
-		Model: "gpt-4.1", AvailableTools: []string{"custom:*"},
-		OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-		Provider: &copilot.ProviderConfig{
-			Type: "openai", WireAPI: "completions", BaseURL: proxy,
-			ModelID: "gpt-4.1", WireModel: "gpt-4.1", APIKey: "fake-token-for-e2e-tests",
-			Headers: map[string]string{
-				"Copilot-Integration-Id": "copilot-developer-cli",
-				"Copilot-Harness-Id":     "copilot-sdk",
-				"X-GitHub-Api-Version":   "2026-08-01",
-			},
+func structuredSessionConfig(proxy string) *copilot.CreateSessionOptions {
+	return &copilot.CreateSessionOptions{GitHub: copilot.SessionGitHubOptions{Capi: &copilot.CapiSessionOptions{Enabled: copilot.Bool(false)}}, Model: "gpt-4.1", Tools: copilot.SessionToolOptions{AvailableTools: []string{"custom:*"}}, Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, Inference: byokInference(&copilot.ProviderConfig{
+		Type: "openai", WireAPI: "completions", BaseURL: proxy,
+		ModelID: "gpt-4.1", WireModel: "gpt-4.1", APIKey: "fake-token-for-e2e-tests",
+		Headers: map[string]string{
+			"Copilot-Integration-Id": "copilot-developer-cli",
+			"Copilot-Harness-Id":     "copilot-sdk",
+			"X-GitHub-Api-Version":   "2026-08-01",
 		},
+	}, copilot.SessionInferenceOptions{}),
 	}
 }
 
@@ -52,8 +49,8 @@ func TestStructuredOutputE2E(t *testing.T) {
 		var calls atomic.Int32
 		config := structuredSessionConfig(harness.ProxyURL)
 		streaming := true
-		config.Streaming = &streaming
-		config.Tools = []copilot.Tool{copilot.DefineTool("get_inventory", "Get the current widget inventory.",
+		config.Events.Streaming = &streaming
+		config.Tools.Definitions = []copilot.Tool{copilot.DefineTool("get_inventory", "Get the current widget inventory.",
 			func(_ struct{}, _ copilot.ToolInvocation) (string, error) {
 				calls.Add(1)
 				return "The inventory contains 42 red widgets.", nil
@@ -108,50 +105,6 @@ func TestStructuredOutputE2E(t *testing.T) {
 		}
 	})
 
-	t.Run("typed_wait_returns_stop_hook_correction", func(t *testing.T) {
-		harness.ConfigureForTest(t)
-		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-		defer cancel()
-		var stops atomic.Int32
-		config := structuredSessionConfig(harness.ProxyURL)
-		config.Hooks = &copilot.SessionHooks{OnAgentStop: func(_ copilot.AgentStopHookInput, _ copilot.HookInvocation) (*copilot.AgentStopHookOutput, error) {
-			if stops.Add(1) == 1 {
-				return &copilot.AgentStopHookOutput{Decision: "block", Reason: "Correct the answer to 99, not 42. Do not use tools."}, nil
-			}
-			return nil, nil
-		}}
-		session, err := client.CreateSession(ctx, config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var mu sync.Mutex
-		var replies []*copilot.AssistantMessageData
-		unsubscribe := session.On(func(event copilot.SessionEvent) {
-			if reply, ok := event.Data.(*copilot.AssistantMessageData); ok && (event.AgentID == nil || *event.AgentID == "") {
-				mu.Lock()
-				replies = append(replies, reply)
-				mu.Unlock()
-			}
-		})
-		defer unsubscribe()
-		result, err := copilot.SendAndWait[outputAnswer](ctx, session, copilot.MessageOptions{Prompt: "What is 19 + 23? Do not use tools."})
-		if err != nil || result.Answer != 99 || stops.Load() != 2 {
-			t.Fatalf("result %+v, stops %d, error %v", result, stops.Load(), err)
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if len(replies) != 2 || replies[0].OriginatingMessageID == nil || *replies[0].OriginatingMessageID == "" ||
-			replies[1].OriginatingMessageID == nil || *replies[0].OriginatingMessageID != *replies[1].OriginatingMessageID {
-			t.Fatalf("expected two replies with the same nonempty origin: %+v", replies)
-		}
-		for i, expected := range []int{42, 99} {
-			var answer outputAnswer
-			if err := json.Unmarshal([]byte(replies[i].Content), &answer); err != nil || answer.Answer != expected {
-				t.Fatalf("reply %d: %+v, error %v", i, answer, err)
-			}
-		}
-	})
-
 	t.Run("send_selects_correlated_response_after_idle", func(t *testing.T) {
 		harness.ConfigureForTest(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -160,11 +113,11 @@ func TestStructuredOutputE2E(t *testing.T) {
 		var releaseOnce sync.Once
 		defer releaseOnce.Do(func() { close(release) })
 		config := structuredSessionConfig(harness.ProxyURL)
-		config.Tools = []copilot.Tool{copilot.DefineTool("read_inventory", "Read the current widget count and color.",
+		config.Tools.Definitions = []copilot.Tool{copilot.DefineTool("read_inventory", "Read the current widget count and color.",
 			func(_ struct{}, _ copilot.ToolInvocation) (string, error) {
 				return "The inventory contains 42 red widgets.", nil
 			})}
-		config.Hooks = &copilot.SessionHooks{OnAgentStop: func(_ copilot.AgentStopHookInput, _ copilot.HookInvocation) (*copilot.AgentStopHookOutput, error) {
+		config.Hooks.Handlers = &copilot.SessionHooks{OnAgentStop: func(_ copilot.AgentStopHookInput, _ copilot.HookInvocation) (*copilot.AgentStopHookOutput, error) {
 			close(entered)
 			select {
 			case <-release:
@@ -253,7 +206,13 @@ func TestStructuredOutputE2E(t *testing.T) {
 
 	t.Run("rejects_invalid_formats_before_admission", func(t *testing.T) {
 		harness.ConfigureForTest(t)
-		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		deadline, ok := t.Deadline()
+		if !ok {
+			t.Fatal("schema rejection test requires go test -timeout as a hang backstop")
+		}
+		// Use the test runner's hang backstop, not a budget for serializing two 32 MiB requests.
+		// An explicit deadline also prevents SendAndWait from adding its default timeout.
+		ctx, cancel := context.WithDeadline(t.Context(), deadline)
 		defer cancel()
 		session, err := client.CreateSession(ctx, structuredSessionConfig(harness.ProxyURL))
 		if err != nil {
@@ -377,8 +336,8 @@ func TestStructuredOutputE2E(t *testing.T) {
 			func(_ struct{}, _ copilot.ToolInvocation) (int, error) { calls.Add(1); return 58, nil })
 		tool.IsTerminal, tool.SkipPermission = true, true
 		config := structuredSessionConfig(harness.ProxyURL)
-		config.Tools = []copilot.Tool{tool}
-		config.Hooks = &copilot.SessionHooks{OnAgentStop: func(_ copilot.AgentStopHookInput, _ copilot.HookInvocation) (*copilot.AgentStopHookOutput, error) {
+		config.Tools.Definitions = []copilot.Tool{tool}
+		config.Hooks.Handlers = &copilot.SessionHooks{OnAgentStop: func(_ copilot.AgentStopHookInput, _ copilot.HookInvocation) (*copilot.AgentStopHookOutput, error) {
 			if stops.Add(1) == 1 {
 				return &copilot.AgentStopHookOutput{Decision: "block", Reason: "Correct the answer to 99, not 63. Do not use tools."}, nil
 			}
@@ -388,11 +347,33 @@ func TestStructuredOutputE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var mu sync.Mutex
+		var answers []*copilot.AssistantMessageData
+		unsubscribe := session.On(func(event copilot.SessionEvent) {
+			if reply, ok := event.Data.(*copilot.AssistantMessageData); ok && (event.AgentID == nil || *event.AgentID == "") && len(reply.ToolRequests) == 0 {
+				mu.Lock()
+				answers = append(answers, reply)
+				mu.Unlock()
+			}
+		})
+		defer unsubscribe()
 		result, err := copilot.SendAndWait[outputAnswer](ctx, session, copilot.MessageOptions{
 			Prompt: "Call lookup_number exactly once, then add 5 to the returned number. Do not guess its result.",
 		})
 		if err != nil || result.Answer != 99 || calls.Load() != 1 || stops.Load() != 2 {
 			t.Fatalf("result %+v, calls %d, stops %d, error %v", result, calls.Load(), stops.Load(), err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(answers) != 2 || answers[0].OriginatingMessageID == nil || *answers[0].OriginatingMessageID == "" ||
+			answers[1].OriginatingMessageID == nil || *answers[0].OriginatingMessageID != *answers[1].OriginatingMessageID {
+			t.Fatalf("expected two answers with the same nonempty origin: %+v", answers)
+		}
+		for i, expected := range []int{63, 99} {
+			var answer outputAnswer
+			if err := json.Unmarshal([]byte(answers[i].Content), &answer); err != nil || answer.Answer != expected {
+				t.Fatalf("answer %d: %+v, error %v", i, answer, err)
+			}
 		}
 	})
 
@@ -403,7 +384,7 @@ func TestStructuredOutputE2E(t *testing.T) {
 		var session *copilot.Session
 		var stops atomic.Int32
 		config := structuredSessionConfig(harness.ProxyURL)
-		config.Hooks = &copilot.SessionHooks{OnAgentStop: func(_ copilot.AgentStopHookInput, _ copilot.HookInvocation) (*copilot.AgentStopHookOutput, error) {
+		config.Hooks.Handlers = &copilot.SessionHooks{OnAgentStop: func(_ copilot.AgentStopHookInput, _ copilot.HookInvocation) (*copilot.AgentStopHookOutput, error) {
 			if stops.Add(1) == 1 {
 				_, err := session.Send(ctx, copilot.MessageOptions{Prompt: "Change the answer to 99. Do not use tools.", Mode: "immediate"})
 				return nil, err
@@ -437,7 +418,7 @@ func TestStructuredOutputE2E(t *testing.T) {
 			})
 		tool.IsTerminal, tool.SkipPermission = true, true
 		config := structuredSessionConfig(harness.ProxyURL)
-		config.Tools = []copilot.Tool{tool}
+		config.Tools.Definitions = []copilot.Tool{tool}
 		var err error
 		session, err = client.CreateSession(ctx, config)
 		if err != nil {
@@ -477,7 +458,7 @@ func TestStructuredOutputE2E(t *testing.T) {
 		var releaseOnce sync.Once
 		defer releaseOnce.Do(func() { close(release) })
 		config := structuredSessionConfig(harness.ProxyURL)
-		config.Tools = []copilot.Tool{copilot.DefineTool("first_number", "Get the number for the first question.",
+		config.Tools.Definitions = []copilot.Tool{copilot.DefineTool("first_number", "Get the number for the first question.",
 			func(_ struct{}, _ copilot.ToolInvocation) (int, error) {
 				close(entered)
 				select {

@@ -12,8 +12,9 @@ pub(super) async fn handle_session_creation_request(
         return;
     };
     let handler = handler.read().clone();
-    let params = request.params.clone().unwrap_or_default();
-    let params = serde_json::from_value::<crate::rpc::SessionManagementCreateHostRequest>(params);
+    let params = crate::rpc::SessionManagementCreateHostRequest::deserialize(
+        request.params.as_ref().unwrap_or(&Value::Null),
+    );
     let result = match (handler, params) {
         (Some(handler), Ok(params))
             if params.parent_session_id == session_id.as_str()

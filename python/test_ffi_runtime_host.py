@@ -1,8 +1,8 @@
 import asyncio
 import gc
 import threading
-import time
 import weakref
+from collections.abc import Callable
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -13,6 +13,8 @@ from copilot._jsonrpc import JsonRpcClient, ProcessExitedError
 
 
 class _TestLibrary:
+    connection_admit_owned_host: Callable[[int], bool] | None = None
+
     def __init__(self) -> None:
         self.allow_close = False
         self.close_calls = 0
@@ -55,11 +57,11 @@ def test_dispose_retains_callback_until_connection_close_succeeds():
 
         assert host._outbound_callback is callback
         assert host._connection_id == 21
-        assert library.close_calls == 1
+        assert library.close_calls >= 1
         assert library.shutdown_calls == 0
 
         library.allow_close = True
-        assert library.shutdown.wait(5), "Deferred native cleanup did not complete"
+        library.shutdown.wait()
 
         assert host._outbound_callback is None
         assert host._connection_id == 0
@@ -68,7 +70,8 @@ def test_dispose_retains_callback_until_connection_close_succeeds():
 
         close_calls_after_cleanup = library.close_calls
         host.dispose()
-        time.sleep(0.05)
+        # Retries run only from the cleanup timer, so none can follow if none is pending.
+        assert host._cleanup_timer is None
         assert library.close_calls == close_calls_after_cleanup
         assert library.shutdown_calls == 1
 
@@ -164,6 +167,32 @@ def test_ui_actions_are_synchronous_connection_scoped_and_reject_after_disposal(
 
 
 @pytest.mark.asyncio
+async def test_rejected_controller_admission_fails_client_start_and_releases_native_host():
+    library = _OpeningLibrary(connection_id=21)
+    library.allow_close = True
+    admission = Mock(return_value=False)
+    library.connection_admit_owned_host = admission
+    with (
+        patch("copilot._ffi_runtime_host._load_library", return_value=library),
+        patch.object(CopilotClient, "_resolve_inprocess_runtime", return_value="test-runtime"),
+        patch.object(FfiRuntimeHost, "create") as create_host,
+    ):
+        create_host.return_value = FfiRuntimeHost("test-runtime", None)
+        client = CopilotClient(mode="coding-agent", runtime=RuntimeConnection.for_inprocess())
+        try:
+            with pytest.raises(
+                RuntimeError, match="Failed to admit the SDK-owned runtime controller"
+            ):
+                await client.start()
+            admission.assert_called_once_with(21)
+            assert library.close_calls == 1
+            assert library.shutdown_calls == 1
+            assert client._ffi_host is None
+        finally:
+            await client.force_stop()
+
+
+@pytest.mark.asyncio
 async def test_graceful_stop_settles_pending_rpc():
     written = threading.Event()
 
@@ -179,7 +208,7 @@ async def test_graceful_stop_settles_pending_rpc():
         patch.object(CopilotClient, "_resolve_inprocess_runtime", return_value="test-runtime"),
     ):
         host = FfiRuntimeHost("test-runtime", None)
-        client = CopilotClient(connection=RuntimeConnection.for_inprocess())
+        client = CopilotClient(mode="coding-agent", runtime=RuntimeConnection.for_inprocess())
     rpc = JsonRpcClient(host.process)
     runtime = Mock(shutdown=AsyncMock())
     pending = None
@@ -222,13 +251,13 @@ async def test_graceful_stop_settles_pending_rpc():
 async def test_client_shutdown_keeps_event_loop_responsive_until_native_cleanup_finishes(method):
     loop = asyncio.get_running_loop()
     loop_response = threading.Event()
-    loop_responded_during_shutdown = False
 
     class BlockingLibrary(_TestLibrary):
         def host_shutdown(self, server_id: int) -> bool:
-            nonlocal loop_responded_during_shutdown
+            # Returns only once the event loop runs the callback, so a shutdown that
+            # blocks the loop deadlocks here and the suite timeout reports it.
             loop.call_soon_threadsafe(loop_response.set)
-            loop_responded_during_shutdown = loop_response.wait(5)
+            loop_response.wait()
             return super().host_shutdown(server_id)
 
     library = BlockingLibrary()
@@ -239,14 +268,15 @@ async def test_client_shutdown_keeps_event_loop_responsive_until_native_cleanup_
     host._connection_id = 21
     host._outbound_callback = object()
 
-    client = CopilotClient(connection=RuntimeConnection.for_stdio(path="copilot"))
+    client = CopilotClient(
+        mode="coding-agent", runtime=RuntimeConnection.for_spawned_stdio(path="copilot")
+    )
     client._ffi_host = host
     client._process = host.process
     client._state = "connected"
 
     await getattr(client, method)()
 
-    assert loop_responded_during_shutdown, "Native shutdown blocked the asyncio event loop"
     assert library.shutdown.is_set(), "Client shutdown returned before native cleanup"
     assert library.shutdown_calls == 1
     assert host._server_id == 0

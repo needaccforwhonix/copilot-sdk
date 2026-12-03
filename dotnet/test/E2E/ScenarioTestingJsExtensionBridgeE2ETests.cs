@@ -2,20 +2,87 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-using GitHub.Copilot.Rpc;
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Rpc;
+using Microsoft.Copilot.Test.Harness;
 using System.Diagnostics;
 using System.Text.Json;
 using Xunit;
 using Xunit.Abstractions;
-using RpcExtension = GitHub.Copilot.Rpc.Extension;
+using RpcExtension = Microsoft.Copilot.Rpc.Extension;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
 public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
     : ScenarioTestingE2ETestBase(fixture, "scenario_testing_js_extension_bridge", output)
 {
     private static readonly TimeSpan ExtensionTimeout = TimeSpan.FromSeconds(60);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Should_Keep_Session_Exclusions_Independent_When_Clone_Is_Changed(bool resume)
+    {
+        var fixture = await CreateExtensionFixtureAsync();
+        var boots = Path.Join(Ctx.WorkDir, $"clone-source-boots-{Guid.NewGuid():N}");
+        await File.WriteAllTextAsync(fixture.EntryPath,
+            "import { appendFileSync as recordBoot } from \"node:fs\";\n" +
+            $"recordBoot(\"{JsonEncodedText.Encode(boots)}\", process.env.SESSION_ID + \"\\n\");\n" +
+            ExtensionScript);
+        await using var client = CreateExtensionClient(fixture, CopilotClientMode.Empty);
+        var seedConfig = CreateSessionConfig(fixture.ProjectDirectory);
+        seedConfig.Name = "Extension source clone seed";
+        seedConfig.Tools.AvailableTools = new ToolSet();
+        seedConfig.ExtensionSources = new() { User = false, Project = false, Plugins = false };
+        await using var seed = await Ctx.CreateSessionAsync(client, seedConfig);
+        await seed.Rpc.Extensions.ReconcileAsync();
+        Assert.Empty((await seed.Rpc.Extensions.ListAsync()).Extensions);
+        Assert.False(File.Exists(boots));
+
+        CopilotSession selected;
+        if (resume)
+        {
+            var original = new ResumeSessionOptions
+            {
+                WorkingDirectory = fixture.ProjectDirectory,
+                EnableConfigDiscovery = true,
+                Extensions = new() { Enabled = true },
+                Tools = new() { AvailableTools = new ToolSet() },
+                ExtensionSources = new() { User = false, Project = true, Plugins = false },
+                Permissions = new() { OnRequest = PermissionHandler.ApproveAll }
+            };
+            var other = original.Clone();
+            other.ExtensionSources!.Project = false;
+            await seed.DisposeAsync();
+            selected = await Ctx.ResumeSessionAsync(client, seed.SessionId, original);
+        }
+        else
+        {
+            var original = CreateSessionConfig(fixture.ProjectDirectory);
+            original.Tools.AvailableTools = new ToolSet();
+            original.ExtensionSources = new() { User = false, Project = true, Plugins = false };
+            var other = original.Clone();
+            other.ExtensionSources!.Project = false;
+            selected = await Ctx.CreateSessionAsync(client, original);
+        }
+
+        await using var session = selected;
+        await session.Rpc.Extensions.ReconcileAsync();
+        var extension = Assert.Single((await session.Rpc.Extensions.ListAsync()).Extensions);
+        Assert.Equal(fixture.ExtensionId, extension.Id);
+        Assert.Equal(ExtensionStatus.Running, extension.Status);
+        var canvas = await WaitForCanvasAsync(session, fixture.ExtensionId);
+        await OpenCanvasWhenRegisteredAsync(session, canvas.CanvasId, "clone-isolation",
+            fixture.ExtensionId, new Dictionary<string, object> { ["value"] = "before" });
+        var action = await session.Rpc.Canvas.Action.InvokeAsync(
+            instanceId: "clone-isolation", actionName: "set-value",
+            input: new Dictionary<string, object> { ["value"] = "clone-isolated" });
+        Assert.Equal("clone-isolated", action.Result!.Value.GetProperty("value").GetString());
+        await session.Rpc.Canvas.CloseAsync("clone-isolation");
+        var executions = (await File.ReadAllTextAsync(boots))
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        Assert.NotEmpty(executions);
+        Assert.All(executions, id => Assert.Equal(session.SessionId, id));
+    }
 
     [Fact]
     public async Task Should_Run_Standalone_Empty_Mode_Extension_Canvas_Without_Conversation()
@@ -23,9 +90,9 @@ public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, IT
         var fixture = await CreateExtensionFixtureAsync();
         await using var client = CreateExtensionClient(fixture, CopilotClientMode.Empty);
         var config = CreateSessionConfig(fixture.ProjectDirectory);
-        config.AvailableTools = new ToolSet();
-        config.EnableSessionStore = false;
-        config.SkipCustomInstructions = true;
+        config.Tools.AvailableTools = new ToolSet();
+        config.State.EnableCrossSessionStore = false;
+        config.Instructions.SkipCustomInstructions = true;
 
         await using var session = await Ctx.CreateSessionAsync(client, config);
 
@@ -150,6 +217,13 @@ public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, IT
             input: new Dictionary<string, object> { ["value"] = "after" });
         Assert.Equal("after", action.Result!.Value.GetProperty("value").GetString());
 
+        var exception = await Assert.ThrowsAsync<RemoteRpcException>(() =>
+            session.Rpc.Canvas.Action.InvokeAsync(
+                instanceId: "js-scenario-canvas-1",
+                actionName: "fail",
+                input: new Dictionary<string, object>()));
+        Assert.Contains("The JavaScript canvas action failed.", exception.Message, StringComparison.Ordinal);
+
         await session.Rpc.Canvas.CloseAsync("js-scenario-canvas-1");
         var trace = await WaitForTraceAsync(fixture.TraceFile, "close");
         var open = Assert.Single(trace, entry => GetKind(entry) == "open");
@@ -158,50 +232,24 @@ public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, IT
         Assert.False(open.TryGetProperty("host", out _));
 
         var actions = trace.Where(entry => GetKind(entry) == "action").ToList();
-        Assert.Equal(["continue", "set-value"], actions.Select(entry => entry.GetProperty("actionName").GetString()));
+        Assert.Equal(["continue", "set-value", "fail"], actions.Select(entry => entry.GetProperty("actionName").GetString()));
         Assert.All(actions, entry =>
             AssertBridgeContext(entry, session.SessionId, fixture.ExtensionId, "js-scenario-canvas-1"));
         Assert.Equal("after", actions[1].GetProperty("input").GetProperty("value").GetString());
 
         var close = Assert.Single(trace, entry => GetKind(entry) == "close");
         AssertBridgeContext(close, session.SessionId, fixture.ExtensionId, "js-scenario-canvas-1");
-        Assert.Equal(
-            ["open", "action", "sent", "action", "close"],
-            trace.Where(entry => GetKind(entry) != "joined").Select(GetKind));
-    }
-
-    [Fact]
-    public async Task Should_Surface_Structured_CanvasError_From_Js_Extension()
-    {
-        var fixture = await CreateExtensionFixtureAsync();
-        await using var client = CreateExtensionClient(fixture);
-        await using var session = await Ctx.CreateSessionAsync(client, CreateSessionConfig(fixture.ProjectDirectory));
-
-        await WaitForExtensionAsync(session, fixture.ExtensionId);
-        await WaitForCanvasAsync(session, fixture.ExtensionId);
-        await OpenCanvasWhenRegisteredAsync(
-            session,
-            canvasId: "js-scenario-canvas",
-            instanceId: "js-scenario-canvas-error",
-            extensionId: fixture.ExtensionId,
-            input: new Dictionary<string, object> { ["value"] = "before" });
-
-        var exception = await Assert.ThrowsAsync<IOException>(() =>
-            session.Rpc.Canvas.Action.InvokeAsync(
-                instanceId: "js-scenario-canvas-error",
-                actionName: "fail",
-                input: new Dictionary<string, object>()));
-
-        Assert.Contains("The JavaScript canvas action failed.", exception.Message, StringComparison.Ordinal);
-        var trace = await WaitForTraceAsync(fixture.TraceFile, "error");
         var error = Assert.Single(trace, entry => GetKind(entry) == "error");
         Assert.Equal("js_canvas_failed", error.GetProperty("code").GetString());
         Assert.Equal("The JavaScript canvas action failed.", error.GetProperty("message").GetString());
+        Assert.Equal(
+            ["open", "action", "sent", "action", "action", "error", "close"],
+            trace.Where(entry => GetKind(entry) != "joined").Select(GetKind));
     }
 
     private CopilotClient CreateExtensionClient(
         ExtensionFixture fixture,
-        CopilotClientMode mode = CopilotClientMode.CopilotCli)
+        CopilotClientMode mode = CopilotClientMode.CodingAgent)
     {
         var environment = Ctx.GetEnvironment();
         environment["COPILOT_CLI_ENABLED_FEATURE_FLAGS"] = "EXTENSIONS";
@@ -212,19 +260,24 @@ public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, IT
             options: new CopilotClientOptions
             {
                 Mode = mode,
-                BaseDirectory = mode == CopilotClientMode.Empty ? Ctx.HomeDir : null,
-                Connection = RuntimeConnection.ForStdio(
-                    args: ["--yolo"]),
+                Runtime = RuntimeConnection.ForSpawnedStdio(
+                    args: ["--yolo"], baseDirectory: mode == CopilotClientMode.Empty ? Ctx.HomeDir : null)
             },
             environment: environment);
     }
 
-    private static SessionConfig CreateSessionConfig(string workingDirectory) => new()
+    private static CreateSessionOptions CreateSessionConfig(string workingDirectory) => new()
     {
-        EnableConfigDiscovery = true,
-        RequestExtensions = true,
         WorkingDirectory = workingDirectory,
-        OnPermissionRequest = PermissionHandler.ApproveAll,
+        EnableConfigDiscovery = true,
+        Extensions = new SessionExtensionOptions
+        {
+            Enabled = true
+        },
+        Permissions = new SessionPermissionOptions
+        {
+            OnRequest = PermissionHandler.ApproveAll
+        }
     };
 
     private async Task<ExtensionFixture> CreateExtensionFixtureAsync(
@@ -240,11 +293,13 @@ public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, IT
         Directory.CreateDirectory(projectDirectory);
         Directory.CreateDirectory(extensionDirectory);
         await InitializeGitRepositoryAsync(projectDirectory);
-        File.WriteAllText(Path.Join(extensionDirectory, "extension.mjs"), ExtensionScript);
+        var entryPath = Path.Join(extensionDirectory, "extension.mjs");
+        File.WriteAllText(entryPath, ExtensionScript);
         return new ExtensionFixture(
             projectDirectory,
             traceFile,
-            $"{source.Value}:{extensionName}");
+            $"{source.Value}:{extensionName}",
+            entryPath);
     }
 
     private async Task<RpcExtension> WaitForExtensionAsync(
@@ -316,7 +371,7 @@ public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, IT
                         input);
                     return true;
                 }
-                catch (IOException exception)
+                catch (RemoteRpcException exception)
                     when (exception.Message.Contains("is not registered", StringComparison.OrdinalIgnoreCase))
                 {
                     return false;
@@ -426,11 +481,12 @@ public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, IT
     private sealed record ExtensionFixture(
         string ProjectDirectory,
         string TraceFile,
-        string ExtensionId);
+        string ExtensionId,
+        string EntryPath);
 
     private const string ExtensionScript = """
         import { appendFileSync } from "node:fs";
-        import { CanvasError, createCanvas, joinSession } from "@github/copilot-sdk/extension";
+        import { CanvasError, createCanvas, joinSession } from "@microsoft/copilot-sdk/extension";
 
         const traceFile = process.env.SCENARIO_EXTENSION_TRACE_FILE;
         const workingDirectory = process.env.SCENARIO_EXTENSION_WORKING_DIRECTORY;
@@ -505,9 +561,8 @@ public class ScenarioTestingJsExtensionBridgeE2ETests(E2ETestFixture fixture, IT
         let initializationStage = "join";
         try {
           session = await joinSession({
-            workingDirectory,
-            tools: [],
-            canvases: [canvas]
+            tools: { definitions: [] },
+            canvases: { definitions: [canvas] }
           });
           console.error("[sdk-extension-test] joined");
 

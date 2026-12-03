@@ -10,28 +10,25 @@
 
 use std::path::PathBuf;
 
-#[cfg(any(
-    all(feature = "bundled-cli", has_bundled_cli),
-    all(not(feature = "bundled-cli"), has_extracted_cli)
-))]
-use github_copilot_sdk::ErrorKind;
-#[cfg(all(feature = "bundled-cli", has_bundled_cli))]
-use github_copilot_sdk::SessionConfig;
-use github_copilot_sdk::{
-    CliProgram, Client, ClientOptions, HAS_BUNDLED_CLI, Transport, install_bundled_cli,
+#[cfg(feature = "runtime")]
+use copilot_sdk::{CliProgram, ErrorKind, SpawnedProcessOptions};
+use copilot_sdk::{
+    Client, ClientOptions, HAS_BUNDLED_CLI, RuntimeConnection, install_bundled_cli,
     install_bundled_runtime,
 };
+#[cfg(all(feature = "bundled-cli", has_bundled_cli))]
+use copilot_sdk::{CreateSessionOptions, OwnedRuntimeOptions};
+#[cfg(any(
+    all(not(feature = "bundled-cli"), has_extracted_cli),
+    all(feature = "bundled-cli", has_bundled_cli)
+))]
 use serial_test::serial;
 
-#[cfg(all(not(feature = "bundled-cli"), has_extracted_cli))]
+#[cfg(feature = "runtime")]
 #[allow(dead_code)]
-#[path = "../src/platform_dirs/mod.rs"]
-mod platform_dirs;
+mod fake_runtime;
 
 #[cfg(all(not(feature = "bundled-cli"), has_extracted_cli))]
-#[path = "../src/cache_paths.rs"]
-mod cache_paths;
-
 fn unset_env(key: &str) {
     // SAFETY: these tests are serialized with #[serial(copilot_cli_path)]
     // so no other test in this binary mutates COPILOT_CLI_PATH while
@@ -44,80 +41,180 @@ fn unset_env(key: &str) {
     unsafe { std::env::remove_var(key) };
 }
 
+#[cfg(all(not(feature = "bundled-cli"), has_extracted_cli))]
 fn set_env(key: &str, value: &str) {
     // SAFETY: see `unset_env`.
     unsafe { std::env::set_var(key, value) };
 }
 
-/// COPILOT_CLI_PATH wins when it points at a real file, regardless of
-/// build mode.
+/// Owned runtimes honor the effective CLI selection; external servers ignore it.
+#[cfg(feature = "runtime")]
 #[tokio::test(flavor = "current_thread")]
-#[serial(copilot_cli_path)]
-async fn env_override_resolves_to_pointed_file() {
-    let tmp = tempfile::NamedTempFile::new().expect("create tempfile");
-    // resolve.rs only checks `is_file()` for COPILOT_CLI_PATH, so a plain
-    // tempfile is sufficient — we don't need it to be executable. The
-    // downstream `Client::start` call will fail to exec an empty file,
-    // which we tolerate below; we just need to observe that the resolver
-    // returned the env-override path rather than `BinaryNotFound`.
-    let path = tmp.path().to_path_buf();
-
-    set_env(
-        "COPILOT_CLI_PATH",
-        path.to_str().expect("utf-8 tempfile path"),
-    );
-    let opts = ClientOptions::default()
-        .with_program(CliProgram::Resolve)
-        .with_transport(Transport::Stdio);
-
-    // `Client::start` reads the env var via resolve.rs. We don't want to
-    // actually launch a subprocess against our empty temp file, so go
-    // through the public API just far enough to observe the resolution.
-    // The easiest observable behavior is that `Client::start` doesn't
-    // return `Error::BinaryNotFound` — it'll fail later trying to exec
-    // the empty file, which we tolerate.
-    let result = Client::start(opts).await;
-    unset_env("COPILOT_CLI_PATH");
-
-    match result {
-        Ok(_) => {}
-        Err(e) => {
-            let msg = format!("{e}");
+async fn cli_selection_respects_transport_and_environment() {
+    const CHILD_TRANSPORT: &str = "COPILOT_RESOLUTION_TEST_TRANSPORT";
+    if let Ok(transport) = std::env::var(CHILD_TRANSPORT) {
+        let cli_path = std::env::var("COPILOT_CLI_PATH").expect("explicit path");
+        let fallback =
+            std::env::var("COPILOT_CLI_EXTRACT_DIR").expect("owned extraction directory");
+        let mut options = ClientOptions::new(copilot_sdk::ClientMode::CodingAgent);
+        if transport != "external" {
+            options = options.with_github(|group| group.with_use_logged_in_user(false));
+        }
+        let mut process = SpawnedProcessOptions::new()
+            .with_program(CliProgram::Resolve)
+            .with_owned(|owned| {
+                owned
+                    .with_bundled_cli_extract_directory(&fallback)
+                    .with_base_directory(PathBuf::from(&fallback).join("home"))
+            });
+        if transport == "external" {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("owned external server");
+            let port = listener.local_addr().expect("server address").port();
+            let server = async {
+                let (mut stream, _) = listener.accept().await.expect("external connection");
+                let connect = fake_runtime::read_frame(&mut stream).await;
+                assert_eq!(connect["method"], "connect");
+                fake_runtime::write_frame(
+                    &mut stream,
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": connect["id"],
+                        "result": { "ok": true, "protocolVersion": 4, "version": "test" }
+                    }),
+                )
+                .await;
+                stream
+            };
+            let start = async {
+                Client::start(options.with_runtime(RuntimeConnection::Tcp(
+                    copilot_sdk::TcpRuntimeOptions {
+                        host: "127.0.0.1".to_string(),
+                        port,
+                        connection_token: None,
+                    },
+                )))
+                .await
+                .expect("external transport ignores local CLI selection")
+            };
+            let (client, _server) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(Box::pin(start), server)
+                })
+                .await
+                .expect("external handshake must complete");
+            client.stop().await.expect("stop external client");
+            return;
+        }
+        let mut selected_path = cli_path.clone();
+        let relative_child = transport == "child-relative";
+        let valid_child = transport == "child-valid" || relative_child;
+        if transport == "child-override" || valid_child {
+            selected_path = PathBuf::from(&fallback)
+                .join("child-copilot")
+                .to_string_lossy()
+                .into_owned();
+            if valid_child {
+                std::fs::create_dir_all(&fallback).expect("owned CLI directory");
+                std::fs::write(&selected_path, b"not an executable")
+                    .expect("selected but unlaunchable CLI");
+            }
+            if relative_child {
+                process = process
+                    .with_working_directory(transport.as_str())
+                    .with_env([("COPILOT_CLI_PATH", "./child-copilot")]);
+            } else {
+                process = process.with_env([("COPILOT_CLI_PATH", &selected_path)]);
+            }
+        } else if transport == "child-remove" {
+            process = process.with_env_remove(["COPILOT_CLI_PATH"]);
+        }
+        let removed = !process.env_remove.is_empty();
+        let runtime = match transport.as_str() {
+            "stdio" | "child-override" | "child-valid" | "child-relative" | "child-remove" => {
+                RuntimeConnection::SpawnedStdio(process)
+            }
+            "tcp" => RuntimeConnection::SpawnedTcp(copilot_sdk::SpawnedTcpRuntimeOptions {
+                process,
+                port: 0,
+                connection_token: None,
+            }),
+            #[cfg(feature = "in-process")]
+            "inprocess" => RuntimeConnection::for_in_process(
+                copilot_sdk::InProcessRuntimeOptions::new().with_owned(|_| process.owned),
+            ),
+            other => panic!("unexpected transport: {other}"),
+        };
+        let result = Client::start(options.with_runtime(runtime)).await;
+        if removed {
+            result
+                .expect("removed host override permits bundled discovery")
+                .stop()
+                .await
+                .expect("stop bundled runtime");
+            return;
+        }
+        let error = match result {
+            Ok(client) => {
+                client.stop().await.expect("stop substituted runtime");
+                panic!("an invalid explicit path started a different runtime");
+            }
+            Err(error) => error,
+        };
+        if valid_child {
+            assert!(matches!(error.kind(), ErrorKind::Io), "{error}");
+        } else {
             assert!(
-                !msg.contains("not found"),
-                "expected COPILOT_CLI_PATH to win; got {msg}"
+                matches!(error.kind(), ErrorKind::BinaryNotFound { .. }),
+                "{error}"
             );
         }
+        let message = error.to_string();
+        if !valid_child {
+            assert!(message.contains("COPILOT_CLI_PATH"), "{message}");
+        }
+        assert!(message.contains(&selected_path), "{message}");
+        return;
     }
 
-    // Drop tmp explicitly so the file outlives the assertions above.
-    drop(tmp);
-    let _ = path;
-}
-
-/// A stale (non-existent) COPILOT_CLI_PATH falls through to the next
-/// resolution source (embed or dev) rather than failing outright.
-#[cfg(any(
-    all(feature = "bundled-cli", has_bundled_cli),
-    all(not(feature = "bundled-cli"), has_extracted_cli)
-))]
-#[tokio::test(flavor = "current_thread")]
-#[serial(copilot_cli_path)]
-async fn stale_env_override_falls_through() {
-    set_env("COPILOT_CLI_PATH", "/definitely/does/not/exist/copilot");
-    let opts = ClientOptions::default()
-        .with_program(CliProgram::Resolve)
-        .with_transport(Transport::Stdio);
-    let result = Client::start(opts).await;
-    unset_env("COPILOT_CLI_PATH");
-
-    // In a normally-configured build (either `bundled-cli` on or off)
-    // the resolver should find a binary via the next source. Failing
-    // here would mean fallthrough is broken.
-    if let Err(e) = &result {
+    let temp = tempfile::tempdir().expect("owned process environment");
+    let transports = [
+        "stdio",
+        "tcp",
+        "external",
+        "child-override",
+        "child-valid",
+        "child-relative",
+        #[cfg(all(feature = "bundled-cli", has_bundled_cli))]
+        "child-remove",
+        #[cfg(feature = "in-process")]
+        "inprocess",
+    ];
+    for transport in transports {
+        let mut command =
+            tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "cli_selection_respects_transport_and_environment",
+                "--nocapture",
+            ])
+            .env(CHILD_TRANSPORT, transport)
+            .env("COPILOT_CLI_PATH", temp.path().join("missing-copilot"))
+            .env("COPILOT_CLI_EXTRACT_DIR", temp.path().join(transport))
+            .kill_on_drop(true);
+        if transport == "child-relative" {
+            command.current_dir(temp.path());
+        }
+        let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
+            .await
+            .expect("resolver child must exit")
+            .expect("run resolver child");
         assert!(
-            !matches!(e.kind(), ErrorKind::BinaryNotFound { .. }),
-            "stale COPILOT_CLI_PATH should fall through; got BinaryNotFound: {e}"
+            output.status.success(),
+            "{transport}: stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
@@ -137,7 +234,7 @@ fn extracted_binary_present_at_conventional_path() {
     } else {
         "copilot-runtime"
     };
-    let path = cache_paths::extracted_runtime_install_dir(cache_identity)
+    let path = copilot_sdk::extracted_runtime_install_dir(cache_identity)
         .expect("protected extraction directory")
         .join(binary);
     assert!(
@@ -158,9 +255,11 @@ async fn unbundled_resolver_finds_extracted_binary() {
     unset_env("COPILOT_CLI_PATH");
     unset_env("COPILOT_CLI_EXTRACT_DIR");
 
-    let opts = ClientOptions::default()
-        .with_program(CliProgram::Resolve)
-        .with_transport(Transport::Stdio);
+    let opts = ClientOptions::new(copilot_sdk::ClientMode::CodingAgent).with_runtime(
+        RuntimeConnection::for_spawned_stdio(
+            SpawnedProcessOptions::new().with_program(CliProgram::Resolve),
+        ),
+    );
     let result = Client::start(opts).await;
     if let Err(e) = result {
         assert!(
@@ -193,9 +292,11 @@ async fn extract_dir_runtime_override_is_honored() {
         tmp.path().to_str().expect("utf-8 tempdir path"),
     );
 
-    let opts = ClientOptions::default()
-        .with_program(CliProgram::Resolve)
-        .with_transport(Transport::Stdio);
+    let opts = ClientOptions::new(copilot_sdk::ClientMode::CodingAgent).with_runtime(
+        RuntimeConnection::for_spawned_stdio(
+            SpawnedProcessOptions::new().with_program(CliProgram::Resolve),
+        ),
+    );
     let result = Client::start(opts).await;
 
     unset_env("COPILOT_CLI_EXTRACT_DIR");
@@ -252,7 +353,7 @@ fn pin_file_when_present_is_well_formed() {
                         )
                         || value.trim()
                             == format!(
-                                "https://github.com/github/copilot-sdk/releases/download/runtime-{version}"
+                                "https://github.com/microsoft/copilot-sdk/releases/download/runtime-{version}"
                             ),
                     "unexpected release URL in {filename}"
                 );
@@ -405,17 +506,21 @@ async fn bundled_runtime_clean_extract_starts_without_cli_host() {
     std::fs::create_dir(&working_dir).expect("create working directory");
     assert!(!extract_dir.exists());
 
-    let options = ClientOptions::new()
-        .with_bundled_cli_extract_dir(&extract_dir)
-        .with_cwd(&working_dir)
-        .with_env([("PATH", empty_path.as_os_str())])
-        .with_env_remove([
-            "COPILOT_RUNTIME_HOST_COMMAND",
-            "COPILOT_CLI_PATH",
-            "COPILOT_RUNTIME_PROVIDER_LIB",
-        ])
-        .with_transport(Transport::Stdio)
-        .with_use_logged_in_user(false);
+    let options = ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+        .with_runtime(RuntimeConnection::for_spawned_stdio(
+            SpawnedProcessOptions::new()
+                .with_working_directory(&working_dir)
+                .with_env(std::env::vars_os().chain([("PATH".into(), empty_path.into_os_string())]))
+                .with_env_remove([
+                    "COPILOT_RUNTIME_HOST_COMMAND",
+                    "COPILOT_CLI_PATH",
+                    "COPILOT_RUNTIME_PROVIDER_LIB",
+                ])
+                .with_owned(|_| {
+                    OwnedRuntimeOptions::new().with_bundled_cli_extract_directory(&extract_dir)
+                }),
+        ))
+        .with_github(|group| group.with_use_logged_in_user(false));
     let client = Client::start(options)
         .await
         .expect("start bundled runtime from clean extraction");
@@ -426,7 +531,7 @@ async fn bundled_runtime_clean_extract_starts_without_cli_host() {
     assert_eq!(response.message, "pong: hostless runtime");
 
     let session = client
-        .create_session(SessionConfig::default())
+        .create_session(CreateSessionOptions::default())
         .await
         .expect("create session");
     session.disconnect().await.expect("disconnect session");

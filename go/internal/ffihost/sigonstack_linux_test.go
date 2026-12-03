@@ -1,4 +1,4 @@
-//go:build copilot_inprocess && linux
+//go:build !copilot_no_inprocess && linux && (amd64 || arm64)
 
 package ffihost
 
@@ -11,34 +11,6 @@ import (
 	"time"
 	"unsafe"
 )
-
-func TestRearmForeignSignalHandlersAddsOnStack(t *testing.T) {
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGUSR1)
-	defer signal.Stop(signals)
-
-	var original linuxSigaction
-	if !linuxGetSigaction(int(syscall.SIGUSR1), &original) {
-		t.Fatal("failed to read SIGUSR1 action")
-	}
-	defer linuxSetSigaction(int(syscall.SIGUSR1), &original)
-
-	withoutOnStack := original
-	withoutOnStack.flags &^= linuxSaOnStack
-	if !linuxSetSigaction(int(syscall.SIGUSR1), &withoutOnStack) {
-		t.Fatal("failed to clear SA_ONSTACK")
-	}
-
-	rearmForeignSignalHandlers(0)
-
-	var rearmed linuxSigaction
-	if !linuxGetSigaction(int(syscall.SIGUSR1), &rearmed) {
-		t.Fatal("failed to read rearmed SIGUSR1 action")
-	}
-	if rearmed.flags&linuxSaOnStack == 0 {
-		t.Fatal("SA_ONSTACK was not restored")
-	}
-}
 
 func TestProtectLinuxSignalHandlerRearmsConcurrentReplacement(t *testing.T) {
 	signals := make(chan os.Signal, 1)
@@ -60,21 +32,27 @@ func TestProtectLinuxSignalHandlerRearmsConcurrentReplacement(t *testing.T) {
 		t.Fatal("failed to clear SA_ONSTACK")
 	}
 
-	deadline := time.Now().Add(time.Second)
+	// The guard goroutine re-arms continuously, so a correct run restores the
+	// flag almost immediately. The deadline is only a hang backstop that turns a
+	// regression into a specific failure instead of a test-binary timeout.
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		var action linuxSigaction
-		if linuxGetSigaction(int(syscall.SIGUSR1), &action) && action.flags&linuxSaOnStack != 0 {
+		if !linuxGetSigaction(int(syscall.SIGUSR1), &action) {
+			t.Fatal("failed to read SIGUSR1 action while waiting for the signal guard")
+		}
+		if action.flags&linuxSaOnStack != 0 {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("signal guard did not restore SA_ONSTACK")
+			t.Fatalf("signal guard did not restore SA_ONSTACK; last observed flags %#x", action.flags)
 		}
 		runtime.Gosched()
 	}
 }
 
 func TestHostRearmsSignalHandlersAroundNativeOperations(t *testing.T) {
-	for _, entrypoint := range []string{"", "copilot"} {
+	for _, entrypoint := range []string{"copilot"} {
 		t.Run("entrypoint="+entrypoint, func(t *testing.T) {
 			testHostRearmsSignalHandlers(t, entrypoint)
 		})

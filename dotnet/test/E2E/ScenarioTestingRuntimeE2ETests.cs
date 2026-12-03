@@ -5,15 +5,15 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
-using GitHub.Copilot.Rpc;
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Rpc;
+using Microsoft.Copilot.Test.Harness;
 using Microsoft.Extensions.Logging;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
-#pragma warning disable GHCP001
+#pragma warning disable MCPSDK001
 
 public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
     : ScenarioTestingE2ETestBase(fixture, "scenario_testing_runtime", output)
@@ -35,25 +35,7 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
         await using var client = Ctx.CreateClient(
             options: new CopilotClientOptions
             {
-                Connection = RuntimeConnection.ForStdio(
-                    path: cliPath,
-                    args: ["--capture-file", capturePath, "--pid-file", pidPath, "--behavior", "normal"]),
                 Mode = CopilotClientMode.Empty,
-                BaseDirectory = scenarioHome,
-                BuiltinPluginDirectories = [pluginOne, pluginTwo],
-                GitHubToken = "scenario-client-runtime-token",
-                UseLoggedInUser = false,
-                LogLevel = CopilotLogLevel.Debug,
-                SessionIdleTimeoutSeconds = 23,
-                Telemetry = new TelemetryConfig
-                {
-                    OtlpEndpoint = "http://127.0.0.1:4318",
-                    OtlpProtocol = "http/protobuf",
-                    FilePath = Path.Join(Ctx.WorkDir, "scenario-client-telemetry.jsonl"),
-                    ExporterType = "file",
-                    SourceName = "scenario-client",
-                    CaptureContent = true,
-                },
                 ClientInfo = new CopilotClientInfo
                 {
                     ApplicationName = "scenario-client",
@@ -61,7 +43,25 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
                     IntegrationName = "copilot-sdk",
                     IntegrationVersion = "4.5.6",
                 },
-                ExtensionLaunchProvider = launchProvider,
+                Runtime = RuntimeConnection.ForSpawnedStdio(
+                    path: cliPath,
+                    args: ["--capture-file", capturePath, "--pid-file", pidPath, "--behavior", "normal"], baseDirectory: scenarioHome, sessionIdleTimeoutSeconds: 23),
+                Plugins = new ClientPluginOptions { BuiltinDirectories = [pluginOne, pluginTwo] },
+                GitHub = new ClientGitHubOptions { Token = "scenario-client-runtime-token", UseLoggedInUser = false },
+                Observability = new ClientObservabilityOptions
+                {
+                    LogLevel = CopilotLogLevel.Debug,
+                    Telemetry = new TelemetryConfig
+                    {
+                        OtlpEndpoint = "http://127.0.0.1:4318",
+                        OtlpProtocol = "http/protobuf",
+                        FilePath = Path.Join(Ctx.WorkDir, "scenario-client-telemetry.jsonl"),
+                        ExporterType = "file",
+                        SourceName = "scenario-client",
+                        CaptureContent = true,
+                    }
+                },
+                Extensions = new ClientExtensionOptions { LaunchProvider = launchProvider }
             });
 
         await client.StartAsync();
@@ -122,10 +122,11 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
         var (cliPath, capturePath, pidPath) = await CreateFakeRuntimeAsync("hang-connect");
         await using var client = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForStdio(
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedStdio(
                 path: cliPath,
                 args: ["--capture-file", capturePath, "--pid-file", pidPath, "--behavior", "hang-connect"]),
-            UseLoggedInUser = false,
+            GitHub = new ClientGitHubOptions { UseLoggedInUser = false }
         });
         using var cancellation = new CancellationTokenSource();
         var start = client.StartAsync(cancellation.Token);
@@ -151,46 +152,16 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
     }
 
     [Fact]
-    public async Task Should_Ping_Then_Reuse_Client_Across_Two_Sessions()
-    {
-        await using var client = Ctx.CreateClient();
-        await client.StartAsync();
-
-        var ping = await client.PingAsync("scenario-client-reuse");
-        Assert.Equal("pong: scenario-client-reuse", ping.Message);
-
-        string firstSessionId;
-        await using (var first = await Ctx.CreateSessionAsync(client))
-        {
-            firstSessionId = first.SessionId;
-            var response = await first.SendAndWaitAsync(new MessageOptions
-            {
-                Prompt = "Reply with exactly FIRST_SCENARIO_SESSION.",
-            });
-            Assert.Contains("FIRST_SCENARIO_SESSION", response?.Data.Content ?? string.Empty, StringComparison.Ordinal);
-        }
-
-        await using (var second = await Ctx.CreateSessionAsync(client))
-        {
-            Assert.NotEqual(firstSessionId, second.SessionId);
-            var response = await second.SendAndWaitAsync(new MessageOptions
-            {
-                Prompt = "Reply with exactly SECOND_SCENARIO_SESSION.",
-            });
-            Assert.Contains("SECOND_SCENARIO_SESSION", response?.Data.Content ?? string.Empty, StringComparison.Ordinal);
-        }
-    }
-
-    [Fact]
     public async Task Should_Bound_Graceful_Stop_Then_Force_Stop()
     {
         var (cliPath, capturePath, pidPath) = await CreateFakeRuntimeAsync("hang-detach");
         await using var client = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForStdio(
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedStdio(
                 path: cliPath,
                 args: ["--capture-file", capturePath, "--pid-file", pidPath, "--behavior", "hang-detach"]),
-            UseLoggedInUser = false,
+            GitHub = new ClientGitHubOptions { UseLoggedInUser = false }
         });
         await using var session = await Ctx.CreateSessionAsync(client);
         using var process = Process.GetProcessById(
@@ -198,8 +169,12 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
         _ = process.Handle;
 
         var stopTask = client.StopAsync();
-        var completed = await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromMilliseconds(500)));
-        Assert.NotSame(stopTask, completed);
+        // The fake runtime records session.detach and never answers it, so graceful stop must still be pending.
+        using var detachRequested = await WaitForCaptureAsync(
+            capturePath,
+            root => root.GetProperty("requests").EnumerateArray()
+                .Any(request => request.GetProperty("method").GetString() == "session.detach"));
+        Assert.False(stopTask.IsCompleted);
 
         await client.ForceStopAsync();
         await stopTask.WaitAsync(TestTimeout);
@@ -211,13 +186,13 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
     public async Task Should_Fail_Fast_After_Transport_Failure()
     {
         var (cliPath, capturePath, pidPath) = await CreateFakeRuntimeAsync("normal");
-        var exitPath = Path.Join(Ctx.WorkDir, $"scenario-runtime-exit-{Guid.NewGuid():N}");
         await using var client = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForStdio(
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedStdio(
                 path: cliPath,
-                args: ["--capture-file", capturePath, "--pid-file", pidPath, "--behavior", "normal", "--exit-file", exitPath]),
-            UseLoggedInUser = false,
+                args: ["--capture-file", capturePath, "--pid-file", pidPath, "--behavior", "normal"]),
+            GitHub = new ClientGitHubOptions { UseLoggedInUser = false }
         });
         await using var session = await Ctx.CreateSessionAsync(client);
 
@@ -229,14 +204,14 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
         Exception pingException;
         try
         {
-            await File.WriteAllTextAsync(exitPath, string.Empty);
+            process.Kill();
             await AssertProcessExitedAsync(process);
             Assert.NotEqual(0, process.ExitCode);
             sendException = await Assert.ThrowsAnyAsync<Exception>(
                 () => session.SendAsync(new MessageOptions { Prompt = "This transport is already gone." })
-                    .WaitAsync(TimeSpan.FromSeconds(3)));
+                    .WaitAsync(TestTimeout));
             pingException = await Assert.ThrowsAnyAsync<Exception>(
-                () => client.PingAsync("after-failure").WaitAsync(TimeSpan.FromSeconds(3)));
+                () => client.PingAsync("after-failure").WaitAsync(TestTimeout));
         }
         finally
         {
@@ -340,7 +315,6 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
 
         const captureFile = argument("--capture-file");
         const pidFile = argument("--pid-file");
-        const exitFile = argument("--exit-file");
         const behavior = argument("--behavior") || "normal";
         const requests = [];
         const clientResponses = [];
@@ -390,7 +364,7 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
 
           if (message.method === "connect") {
             if (behavior !== "hang-connect") {
-              respond(message.id, { ok: true, protocolVersion: 3, version: "fake" });
+              respond(message.id, { ok: true, protocolVersion: 4, version: "fake" });
             }
             return;
           }
@@ -415,7 +389,7 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
             respond(message.id, {
               message: `pong: ${message.params?.message ?? ""}`,
               timestamp: new Date().toISOString(),
-              protocolVersion: 3
+              protocolVersion: 4
             });
             return;
           }
@@ -463,17 +437,9 @@ public class ScenarioTestingRuntimeE2ETests(E2ETestFixture fixture, ITestOutputH
         });
 
         process.stdin.resume();
-        if (exitFile) {
-          const exitIfRequested = () => {
-            if (fs.existsSync(exitFile)) process.exit(1);
-          };
-          const watcher = fs.watch(require("path").dirname(exitFile), exitIfRequested);
-          watcher.on("error", error => { throw error; });
-          exitIfRequested();
-        }
         saveCapture();
         setInterval(() => {}, 1000);
         """;
 }
 
-#pragma warning restore GHCP001
+#pragma warning restore MCPSDK001

@@ -2,20 +2,24 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, warn};
 
 use crate::{Error, ErrorKind, ProtocolErrorKind};
+
+mod typed_response;
+use typed_response::{Response, ResponseResult, validate_typed_frame};
 
 /// Callback invoked synchronously by the JSON-RPC read loop the instant a
 /// successful response is parsed, before the response is delivered to the
@@ -35,9 +39,10 @@ pub(crate) type RequestHandler = Arc<
 type RequestHandlers = Arc<RwLock<HashMap<String, RequestHandler>>>;
 
 fn remote_error_log_message<'a>(method: &str, message: &'a str) -> &'a str {
-    // Listener negotiation carries a token that a remote error may echo.
+    // Remote errors can echo listener tokens or imported content.
     match method {
         "host.getConfiguration" | "host.ready" => "listener negotiation request rejected",
+        "sessions.import" | "memories.import" => "import request rejected",
         _ => message,
     }
 }
@@ -50,8 +55,32 @@ fn remote_error_log_message<'a>(method: &str, message: &'a str) -> &'a str {
 /// rejection takes the channel but leaves a request with an inline callback
 /// registered, so a later successful response still runs the callback.
 struct PendingRequest {
-    sender: Option<oneshot::Sender<Result<JsonRpcResponse, Error>>>,
-    inline_callback: Option<InlineResponseCallback>,
+    sender: Option<oneshot::Sender<Result<Response, Error>>>,
+    mode: ResponseMode,
+}
+
+enum ResponseMode {
+    Parsed(Option<InlineResponseCallback>),
+    Raw { _request: RawRequest },
+}
+
+struct RawRequest(Arc<AtomicUsize>);
+
+// Tiny replies do not repay the additional validation and scanning.
+const TYPED_RESPONSE_MIN_BYTES: usize = 256;
+
+impl RawRequest {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        // A stale count only selects the legacy decoder, never request delivery.
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for RawRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A JSON-RPC 2.0 request message.
@@ -103,6 +132,8 @@ pub struct JsonRpcError {
 
 /// Standard JSON-RPC 2.0 error codes.
 pub mod error_codes {
+    /// The message could not be parsed (-32700).
+    pub const PARSE_ERROR: i32 = -32700;
     /// Method not found (-32601).
     pub const METHOD_NOT_FOUND: i32 = -32601;
     /// Invalid method parameters (-32602).
@@ -113,6 +144,10 @@ pub mod error_codes {
     /// Request cancelled by the peer's `$/cancelRequest` (-32800).
     pub const REQUEST_CANCELLED: i32 = -32800;
 }
+
+/// Receives each notification the read loop reads, in wire order. Must not
+/// block: the read loop calls it inline.
+pub(crate) type NotificationSink = Box<dyn Fn(JsonRpcNotification) + Send + Sync>;
 
 /// A JSON-RPC 2.0 notification (no `id`, no response expected).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,19 +180,61 @@ pub enum JsonRpcMessage {
 
 enum IncomingMessage {
     Message(JsonRpcMessage),
+    RawResponse(Response),
     InvalidResponse { id: u64, error: serde_json::Error },
+    InvalidRequest { id: u64, error: serde_json::Error },
+}
+
+impl IncomingMessage {
+    /// Names the request or response in a frame that did not decode, so the read loop
+    /// fails only that operation instead of the connection. The envelope is read
+    /// without its payloads, which serde_json skips without a depth limit, so a
+    /// payload nested past [`PEER_MAX_NESTING`] does not hide the message it
+    /// belongs to. Returns `error` otherwise: skipping an unreadable notification
+    /// could silently lose a session event without notifying its subscribers.
+    fn invalid(body: &[u8], error: serde_json::Error) -> Result<Self, serde_json::Error> {
+        // A struct also deserializes from an array, which is no envelope.
+        if body
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+        {
+            return Err(error);
+        }
+        let Ok(UnreadableEnvelope { id, method, .. }) = serde_json::from_slice(body) else {
+            return Err(error);
+        };
+        // Classified as `MessageEnvelope::into_message` classifies.
+        match (id.as_ref().map(Value::as_u64), method) {
+            (Some(Some(id)), Some(Value::String(_))) => Ok(Self::InvalidRequest { id, error }),
+            (Some(Some(id)), None) => Ok(Self::InvalidResponse { id, error }),
+            _ => Err(error),
+        }
+    }
+}
+
+/// The fields of a [`MessageEnvelope`] that name its message.
+#[derive(Deserialize)]
+struct UnreadableEnvelope {
+    #[serde(rename = "jsonrpc")]
+    _jsonrpc: String,
+    #[serde(default, deserialize_with = "present_json_field")]
+    id: Option<Value>,
+    #[serde(default, deserialize_with = "present_json_field")]
+    method: Option<Value>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessageEnvelope {
+struct MessageEnvelope<R = Value> {
     jsonrpc: String,
     #[serde(default, deserialize_with = "present_json_field")]
     id: Option<Value>,
     #[serde(default, deserialize_with = "present_json_field")]
     method: Option<Value>,
     params: Option<Value>,
-    result: Option<Value>,
+    result: Option<R>,
     #[serde(default, deserialize_with = "present_json_field")]
     error: Option<Value>,
 }
@@ -243,8 +320,10 @@ impl<'de> Deserialize<'de> for JsonRpcMessage {
             .as_object_mut()
             .ok_or_else(|| serde::de::Error::custom("expected a JSON object"))?;
 
-        let has_id = obj.contains_key("id");
+        let id = obj.get("id");
+        let has_id = id.is_some();
         let has_method = obj.contains_key("method");
+        let uncorrelated = !has_method && matches!(id, Some(Value::Null));
 
         // Preserve the owned payload instead of rebuilding its JSON containers
         // while serde validates the envelope. Optional null payloads remain None.
@@ -262,7 +341,7 @@ impl<'de> Deserialize<'de> for JsonRpcMessage {
                     JsonRpcMessage::Request(request)
                 })
                 .map_err(serde::de::Error::custom)
-        } else if obj.get("id").is_some_and(Value::is_null) {
+        } else if uncorrelated {
             if !obj.get("jsonrpc").is_some_and(Value::is_string) {
                 return Err(serde::de::Error::custom(
                     "a response with a null id must name its jsonrpc version",
@@ -305,8 +384,9 @@ impl JsonRpcRequest {
 
     /// Whether this request nests arrays and objects deeper than the CLI
     /// reads: a frame deeper than [`PEER_MAX_NESTING`], counting the request
-    /// object itself. The CLI could not identify such a frame, so it would
-    /// answer with an error whose `id` is `null`.
+    /// object itself. The CLI answers such a request with a parse error, and
+    /// an older CLI, which could not identify the frame, with an error whose
+    /// `id` is `null`.
     pub(crate) fn nests_too_deep_for_peer(&self) -> bool {
         self.params
             .as_ref()
@@ -323,8 +403,9 @@ impl JsonRpcResponse {
 
     /// Whether this response nests arrays and objects deeper than the CLI
     /// reads: a frame deeper than [`PEER_MAX_NESTING`], counting the response
-    /// object itself, which the CLI would refuse with an error whose `id` is
-    /// `null`, leaving its own request unanswered.
+    /// object itself. The CLI would fail its request with a parse error that
+    /// does not say why, and an older CLI would refuse the frame with an error
+    /// whose `id` is `null`, leaving its own request unanswered.
     pub(crate) fn nests_too_deep_for_peer(&self) -> bool {
         self.result
             .as_ref()
@@ -435,16 +516,15 @@ fn sanitized_peer_message(message: &str) -> String {
 
 /// Rewrites unpaired UTF-16 surrogate escapes to `\uFFFD`.
 ///
-/// Returns `None` when the body contains no unpaired surrogate, so valid
-/// frames do not incur a repair allocation.
-fn repair_lone_surrogates(body: &[u8]) -> Option<Vec<u8>> {
+/// Returns whether a replacement was made and the frame should be parsed again.
+fn repair_lone_surrogates(body: &mut [u8]) -> bool {
     fn hex_escape_at(body: &[u8], index: usize) -> Option<u16> {
         let digits = body.get(index + 2..index + 6)?;
         let text = std::str::from_utf8(digits).ok()?;
         u16::from_str_radix(text, 16).ok()
     }
 
-    let mut repaired = None;
+    let mut repaired = false;
     let mut in_string = false;
     let mut index = 0;
 
@@ -483,8 +563,8 @@ fn repair_lone_surrogates(body: &[u8]) -> Option<Vec<u8>> {
                 }
 
                 if (0xD800..0xE000).contains(&unit) {
-                    let output = repaired.get_or_insert_with(|| body.to_vec());
-                    output[index..index + 6].copy_from_slice(br"\ufffd");
+                    body[index..index + 6].copy_from_slice(br"\ufffd");
+                    repaired = true;
                 }
                 index += 6;
             }
@@ -507,6 +587,20 @@ fn repair_lone_surrogates(body: &[u8]) -> Option<Vec<u8>> {
 struct WriteCommand {
     frame: EncodedFrame,
     ack: Option<oneshot::Sender<Result<(), std::io::Error>>>,
+    unwritten_request: Option<UnwrittenRequest>,
+}
+
+struct UnwrittenRequest {
+    pending: Arc<RwLock<HashMap<u64, PendingRequest>>>,
+    id: u64,
+}
+
+impl Drop for WriteCommand {
+    fn drop(&mut self) {
+        if let Some(request) = self.unwritten_request.take() {
+            request.pending.write().remove(&request.id);
+        }
+    }
 }
 
 #[cfg(any(test, feature = "in-process"))]
@@ -532,6 +626,24 @@ enum FrameSender {
         writer: SynchronousWriter,
         closed: CancellationToken,
     },
+}
+
+/// A response endpoint that does not retain `ClientInner`.
+pub(crate) struct ResponseWriter {
+    sender: FrameSender,
+}
+
+impl ResponseWriter {
+    pub(crate) async fn send_response(&self, response: &JsonRpcResponse) -> Result<(), Error> {
+        if response.nests_too_deep_for_peer() {
+            return JsonRpcClient::write_message(&self.sender, &response.nesting_error()).await;
+        }
+        JsonRpcClient::write_message(&self.sender, response).await
+    }
+
+    pub(crate) async fn send_frame(&self, frame: EncodedFrame) -> Result<(), Error> {
+        JsonRpcClient::send_frame(&self.sender, frame).await
+    }
 }
 
 /// Room reserved in front of a frame's body for its header: the header's name,
@@ -567,13 +679,19 @@ pub(crate) fn encode_frame<T: serde::Serialize>(message: &T) -> Result<EncodedFr
     let mut buf = Vec::with_capacity(FRAME_PREFIX + 128);
     buf.extend_from_slice(&[0; FRAME_PREFIX]);
     serde_json::to_writer(&mut buf, message)?;
-    let digits = (buf.len() - FRAME_PREFIX).to_string();
-    let start = FRAME_PREFIX - CONTENT_LENGTH_HEADER.len() - digits.len() - 4;
-    let (name, rest) = buf[start..FRAME_PREFIX].split_at_mut(CONTENT_LENGTH_HEADER.len());
-    let (length, blank_line) = rest.split_at_mut(digits.len());
-    name.copy_from_slice(CONTENT_LENGTH_HEADER.as_bytes());
-    length.copy_from_slice(digits.as_bytes());
-    blank_line.copy_from_slice(b"\r\n\r\n");
+    let mut length = buf.len() - FRAME_PREFIX;
+    let mut pos = FRAME_PREFIX - 4;
+    buf[pos..FRAME_PREFIX].copy_from_slice(b"\r\n\r\n");
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (length % 10) as u8;
+        length /= 10;
+        if length == 0 {
+            break;
+        }
+    }
+    let start = pos - CONTENT_LENGTH_HEADER.len();
+    buf[start..pos].copy_from_slice(CONTENT_LENGTH_HEADER.as_bytes());
     // Doubling can leave the buffer up to twice the frame's size: a long string
     // is written in one piece, and its closing quote then doubles the buffer.
     if buf.capacity() - buf.len() > (buf.len() / 4).max(4096) {
@@ -603,10 +721,15 @@ impl CancellableRequests {
                 | crate::entra::ACQUIRE_METHOD
                 | crate::network::RESOLVE_PROXY_METHOD
                 | crate::network::AUTHENTICATE_NEGOTIATE_METHOD
+                | crate::network::AUTHENTICATE_BASIC_METHOD
                 | rpc_methods::SKILLPROVIDER_LIST
                 | rpc_methods::SKILLPROVIDER_READ
                 | rpc_methods::MEMORYSTORE_STORE
                 | rpc_methods::SESSIONMANAGEMENT_CREATE
+                | "runtimeHost.foregroundSessionChange"
+                | "runtimeHost.agentRegistryPrepareSpawn"
+                | "runtimeHost.agentRegistrySpawn"
+                | "sessionHandoff.confirm"
         )
     }
 
@@ -680,9 +803,11 @@ pub struct JsonRpcClient {
     request_id: AtomicU64,
     write_tx: FrameSender,
     pending_requests: Arc<RwLock<HashMap<u64, PendingRequest>>>,
-    notification_tx: broadcast::Sender<Arc<JsonRpcNotification>>,
+    raw_requests: Arc<AtomicUsize>,
     request_tx: mpsc::UnboundedSender<JsonRpcRequest>,
     request_handlers: RequestHandlers,
+    #[cfg(all(copilot_cli_host, feature = "in-process"))]
+    notification_subscriptions: Arc<crate::native_cli::NotificationSubscriptions>,
     connection_closed: CancellationToken,
     pub(crate) cancellable_requests: Arc<CancellableRequests>,
     read_task: Mutex<Option<JoinHandle<()>>>,
@@ -693,20 +818,22 @@ impl JsonRpcClient {
     /// Create a new client from async read/write streams.
     ///
     /// Spawns two background tasks: a reader that dispatches incoming
-    /// messages to pending request channels, the notification broadcast,
+    /// messages to pending request channels, the notification channel,
     /// or the request-forwarding channel; and a writer actor that owns the
     /// underlying `AsyncWrite` and serializes frames atomically.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(
         writer: impl AsyncWrite + Unpin + Send + 'static,
         reader: impl AsyncRead + Unpin + Send + 'static,
-        notification_tx: broadcast::Sender<Arc<JsonRpcNotification>>,
+        notification_tx: mpsc::UnboundedSender<JsonRpcNotification>,
         request_tx: mpsc::UnboundedSender<JsonRpcRequest>,
     ) -> Self {
         Self::new_with_host_notifications(
             MessageWriter::stream(writer),
             reader,
-            notification_tx,
+            Box::new(move |notification| {
+                let _ = notification_tx.send(notification);
+            }),
             request_tx,
             None,
         )
@@ -715,11 +842,22 @@ impl JsonRpcClient {
     pub(crate) fn new_with_host_notifications(
         writer: MessageWriter,
         reader: impl AsyncRead + Unpin + Send + 'static,
-        notification_tx: broadcast::Sender<Arc<JsonRpcNotification>>,
+        notification_tx: NotificationSink,
         request_tx: mpsc::UnboundedSender<JsonRpcRequest>,
         host_notifications: Option<mpsc::UnboundedSender<JsonRpcNotification>>,
     ) -> Self {
         let connection_closed = CancellationToken::new();
+        #[cfg(all(copilot_cli_host, feature = "in-process"))]
+        let notification_subscriptions =
+            Arc::new(crate::native_cli::NotificationSubscriptions::default());
+        #[cfg(all(copilot_cli_host, feature = "in-process"))]
+        let notification_tx: NotificationSink = {
+            let subscriptions = notification_subscriptions.clone();
+            Box::new(move |notification| {
+                subscriptions.dispatch(&notification);
+                notification_tx(notification);
+            })
+        };
         let (write_tx, write_task) = match writer {
             MessageWriter::Stream(writer) => {
                 let (write_tx, write_rx) = mpsc::unbounded_channel::<WriteCommand>();
@@ -744,9 +882,11 @@ impl JsonRpcClient {
             request_id: AtomicU64::new(1),
             write_tx,
             pending_requests: Arc::new(RwLock::new(HashMap::new())),
-            notification_tx,
+            raw_requests: Arc::new(AtomicUsize::new(0)),
             request_tx,
             request_handlers: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(all(copilot_cli_host, feature = "in-process"))]
+            notification_subscriptions: notification_subscriptions.clone(),
             connection_closed,
             cancellable_requests: Arc::new(CancellableRequests::default()),
             read_task: Mutex::new(None),
@@ -754,7 +894,7 @@ impl JsonRpcClient {
         };
 
         let pending_requests = client.pending_requests.clone();
-        let notification_tx_clone = client.notification_tx.clone();
+        let raw_requests = client.raw_requests.clone();
         let request_tx_clone = client.request_tx.clone();
         let connection_closed = client.connection_closed.clone();
         let cancellable_requests = client.cancellable_requests.clone();
@@ -767,13 +907,15 @@ impl JsonRpcClient {
                 Self::read_loop(
                     reader,
                     pending_requests,
-                    (notification_tx_clone, host_notifications),
+                    (notification_tx, host_notifications),
                     request_tx_clone,
                     request_handlers,
                     write_tx,
-                    (connection_closed, cancellable_requests),
+                    (connection_closed, cancellable_requests, raw_requests),
                 )
                 .await;
+                #[cfg(all(copilot_cli_host, feature = "in-process"))]
+                notification_subscriptions.close();
             }
             .instrument(reader_span),
         );
@@ -784,6 +926,8 @@ impl JsonRpcClient {
 
     pub(crate) fn force_close(&self) {
         self.connection_closed.cancel();
+        #[cfg(all(copilot_cli_host, feature = "in-process"))]
+        self.notification_subscriptions.close();
         self.cancellable_requests.clear();
         let handlers = std::mem::take(&mut *self.request_handlers.write());
         drop(handlers);
@@ -807,6 +951,39 @@ impl JsonRpcClient {
 
     pub(crate) fn connection_closed_token(&self) -> CancellationToken {
         self.connection_closed.child_token()
+    }
+
+    #[cfg(all(copilot_cli_host, feature = "in-process"))]
+    pub(crate) fn subscribe_notifications(
+        &self,
+        methods: &[&str],
+    ) -> Result<crate::native_cli::NotificationSubscription, Error> {
+        self.notification_subscriptions.subscribe(methods)
+    }
+
+    /// Ends the connection as the end of the CLI's output does, after the
+    /// CLI process exited while another process still holds that output open.
+    ///
+    /// Every pending request fails with [`ProtocolErrorKind::RequestCancelled`]
+    /// carrying `message`, where the end of output would drop it without one.
+    /// The read loop then stops and cleans up as it does at the end of output,
+    /// and later requests fail at once because the connection is closed.
+    pub(crate) fn close_after_exit(&self, message: &str) {
+        let senders: Vec<oneshot::Sender<Result<Response, Error>>> = self
+            .pending_requests
+            .write()
+            .drain()
+            .filter_map(|(_, request)| request.sender)
+            .collect();
+        self.connection_closed.cancel();
+        for sender in senders {
+            let error = Error::with_message(
+                ErrorKind::Protocol(ProtocolErrorKind::RequestCancelled),
+                message.to_owned(),
+            );
+            let _ = sender.send(Err(error));
+        }
+        self.close_writer();
     }
 
     pub(crate) fn register_request_handler(
@@ -852,9 +1029,11 @@ impl JsonRpcClient {
         mut rx: mpsc::UnboundedReceiver<WriteCommand>,
         connection_closed: CancellationToken,
     ) {
-        while let Some(WriteCommand { frame, ack }) = rx.recv().await {
+        while let Some(mut command) = rx.recv().await {
+            // Once writing starts, even an I/O error cannot rule out peer receipt.
+            command.unwritten_request = None;
             let result = async {
-                writer.write_all(frame.as_bytes()).await?;
+                writer.write_all(command.frame.as_bytes()).await?;
                 writer.flush().await?;
                 Ok::<_, std::io::Error>(())
             }
@@ -862,9 +1041,14 @@ impl JsonRpcClient {
             // Caller may have dropped the ack receiver (e.g. their
             // `await` was cancelled); that's fine — we still completed
             // the write, which was the whole point.
-            match ack {
+            match command.ack.take() {
                 Some(ack) => {
+                    let failed = result.is_err();
                     let _ = ack.send(result);
+                    if failed {
+                        // Keep draining replies, but never write past a possibly partial frame.
+                        break;
+                    }
                 }
                 None => {
                     if let Err(error) = result {
@@ -881,39 +1065,39 @@ impl JsonRpcClient {
         reader: impl AsyncRead + Unpin + Send,
         pending_requests: Arc<RwLock<HashMap<u64, PendingRequest>>>,
         notifications: (
-            broadcast::Sender<Arc<JsonRpcNotification>>,
+            NotificationSink,
             Option<mpsc::UnboundedSender<JsonRpcNotification>>,
         ),
         request_tx: mpsc::UnboundedSender<JsonRpcRequest>,
         request_handlers: RequestHandlers,
         write_tx: FrameSender,
-        connection: (CancellationToken, Arc<CancellableRequests>),
+        connection: (
+            CancellationToken,
+            Arc<CancellableRequests>,
+            Arc<AtomicUsize>,
+        ),
     ) {
         let mut reader = BufReader::new(reader);
-        let (connection_closed, cancellable_requests) = connection;
+        let (connection_closed, cancellable_requests, raw_requests) = connection;
 
         loop {
             let message = tokio::select! {
                 biased;
                 _ = connection_closed.cancelled() => break,
-                message = Self::read_message(&mut reader) => message,
+                message = Self::read_message(&mut reader, &pending_requests, &raw_requests) => message,
             };
             match message {
                 Ok(Some(IncomingMessage::Message(message))) => match message {
                     JsonRpcMessage::Response(mut response) => {
                         let id = response.id;
                         let pending = pending_requests.write().remove(&id);
-                        if let Some(PendingRequest {
-                            sender,
-                            inline_callback,
-                        }) = pending
-                        {
+                        if let Some(PendingRequest { sender, mode }) = pending {
                             // Run the inline callback synchronously on the
                             // read loop so any state it mutates (e.g.
                             // registering a server-assigned session id with
                             // the router) is visible before the loop reads
                             // and dispatches the next message.
-                            if let Some(cb) = inline_callback
+                            if let ResponseMode::Parsed(Some(cb)) = mode
                                 && response.error.is_none()
                             {
                                 let cb_outcome =
@@ -949,15 +1133,14 @@ impl JsonRpcClient {
                             }
                             match sender {
                                 Some(sender) => {
-                                    if sender.send(Ok(response)).is_err() {
+                                    if sender.send(Ok(response.into())).is_err() {
                                         warn!(request_id = %id, "failed to send response for request");
                                     }
                                 }
-                                // An uncorrelated rejection already failed the
-                                // caller; the callback above still applied an
-                                // accepted request.
+                                // The caller already stopped waiting; the
+                                // callback still applied an accepted request.
                                 None => {
-                                    debug!(request_id = %id, "late response to a request already failed by an uncorrelated rejection");
+                                    debug!(request_id = %id, "late response to a request no longer awaited");
                                 }
                             }
                         } else {
@@ -968,6 +1151,25 @@ impl JsonRpcClient {
                         Self::fail_pending_requests(&pending_requests, &error);
                     }
                     JsonRpcMessage::Notification(notification) => {
+                        let handler = request_handlers.read().get(&notification.method).cloned();
+                        if let Some(handler) = handler {
+                            let response =
+                                handler(notification.params.clone().unwrap_or(Value::Null));
+                            let closed = connection_closed.clone();
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    biased;
+                                    _ = closed.cancelled() => {},
+                                    result = AssertUnwindSafe(response).catch_unwind() => {
+                                        match result {
+                                            Ok(Ok(_)) => {},
+                                            Ok(Err(error)) => warn!(%error, "notification callback failed"),
+                                            Err(_) => warn!("notification callback panicked"),
+                                        }
+                                    }
+                                }
+                            });
+                        }
                         if notification.method == "$/cancelRequest" {
                             if let Some(id) = notification
                                 .params
@@ -987,8 +1189,10 @@ impl JsonRpcClient {
                         {
                             let _ = hosts.send(notification.clone());
                         }
-                        // Every receiver gets the same parsed notification, not its own copy.
-                        let _ = notifications.0.send(Arc::new(notification));
+                        // The sink never waits on, or drops for, a slow consumer:
+                        // responses behind this frame keep flowing, and every
+                        // notification reaches the client's dispatcher.
+                        (notifications.0)(notification);
                     }
                     JsonRpcMessage::Request(request) => {
                         let cancellable = CancellableRequests::honors_cancellation(&request.method);
@@ -1031,9 +1235,9 @@ impl JsonRpcClient {
                                         Ok(Err(error)) => (
                                             None,
                                             Some(JsonRpcError {
-                                                code: error_codes::INTERNAL_ERROR.into(),
-                                                message: error.to_string(),
-                                                data: None,
+                                                code: error.rpc_code().unwrap_or(error_codes::INTERNAL_ERROR).into(),
+                                                message: error.message().map(str::to_owned).unwrap_or_else(|| error.to_string()),
+                                                data: error.rpc_code().and_then(|_| error.rpc_data().cloned()),
                                             }),
                                         ),
                                         Err(_) => {
@@ -1071,12 +1275,44 @@ impl JsonRpcClient {
                         }
                     }
                 },
+                Ok(Some(IncomingMessage::RawResponse(response))) => {
+                    let id = response.id;
+                    let pending = pending_requests.write().remove(&id);
+                    if let Some(pending) = pending {
+                        if let Some(sender) = pending.sender
+                            && sender.send(Ok(response)).is_err()
+                        {
+                            warn!(request_id = %id, "failed to send response for request");
+                        }
+                    } else {
+                        warn!(request_id = %id, "received response for unknown request id");
+                    }
+                }
                 Ok(Some(IncomingMessage::InvalidResponse { id, error })) => {
                     if let Some(pending) = pending_requests.write().remove(&id)
                         && let Some(sender) = pending.sender
                     {
                         let _ = sender.send(Err(error.into()));
                     }
+                }
+                Ok(Some(IncomingMessage::InvalidRequest { id, error })) => {
+                    warn!(request_id = id, %error, "answering an unreadable request with a parse error");
+                    let response = JsonRpcResponse {
+                        jsonrpc: "2.0".into(),
+                        id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: error_codes::PARSE_ERROR.into(),
+                            message: error.to_string(),
+                            data: None,
+                        }),
+                    };
+                    let write_tx = write_tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = Self::write_message(&write_tx, &response).await {
+                            warn!(%error, "failed to answer an unreadable request");
+                        }
+                    });
                 }
                 Ok(None) => {
                     break;
@@ -1129,13 +1365,13 @@ impl JsonRpcClient {
         error: &JsonRpcError,
     ) {
         let message = sanitized_peer_message(&error.message);
-        let senders: Vec<oneshot::Sender<Result<JsonRpcResponse, Error>>> = {
+        let senders: Vec<oneshot::Sender<Result<Response, Error>>> = {
             let mut pending = pending_requests.write();
             let senders = pending
                 .values_mut()
                 .filter_map(|request| request.sender.take())
                 .collect();
-            pending.retain(|_, request| request.inline_callback.is_some());
+            pending.retain(|_, request| matches!(request.mode, ResponseMode::Parsed(Some(_))));
             senders
         };
         warn!(
@@ -1155,6 +1391,8 @@ impl JsonRpcClient {
 
     async fn read_message(
         reader: &mut BufReader<impl AsyncRead + Unpin>,
+        pending_requests: &RwLock<HashMap<u64, PendingRequest>>,
+        raw_requests: &AtomicUsize,
     ) -> Result<Option<IncomingMessage>, Error> {
         let mut line = String::new();
         let mut content_length = None;
@@ -1183,6 +1421,16 @@ impl JsonRpcClient {
             return Err(ErrorKind::Protocol(ProtocolErrorKind::MissingContentLength).into());
         };
 
+        // Header reads often buffer the entire notification. Decode in place
+        // unless a typed response may need to take ownership of the frame.
+        if reader.buffer().len() >= length
+            && (length < TYPED_RESPONSE_MIN_BYTES || raw_requests.load(Ordering::Relaxed) == 0)
+            && let Ok(message) = JsonRpcMessage::from_slice(&reader.buffer()[..length])
+        {
+            reader.consume(length);
+            return Ok(Some(IncomingMessage::Message(message)));
+        }
+
         let mut body = Vec::new();
         while body.len() < length {
             let received = body.len();
@@ -1192,42 +1440,103 @@ impl JsonRpcClient {
             reader.read_exact(&mut body[received..]).await?;
         }
 
+        if body.len() >= TYPED_RESPONSE_MIN_BYTES
+            && raw_requests.load(Ordering::Relaxed) != 0
+            && let Some(message) = Self::try_raw_message(&mut body, pending_requests)
+        {
+            return Ok(Some(message));
+        }
+
         match JsonRpcMessage::from_slice(&body) {
             Ok(message) => Ok(Some(IncomingMessage::Message(message))),
             Err(error) => {
                 // Dropping an undecodable frame could leave its pending
                 // request waiting forever because this layer has no timeout.
-                let repaired = repair_lone_surrogates(&body);
-                match repaired
-                    .as_deref()
-                    .and_then(|body| JsonRpcMessage::from_slice(body).ok())
+                if repair_lone_surrogates(&mut body)
+                    && let Ok(message) = JsonRpcMessage::from_slice(&body)
                 {
-                    Some(message) => {
-                        warn!(
-                            error = %error,
-                            length,
-                            "recovered JSON-RPC frame containing unpaired UTF-16 surrogates"
-                        );
-                        Ok(Some(IncomingMessage::Message(message)))
-                    }
-                    None => {
-                        // A readable response envelope still identifies the
-                        // caller even when its typed error payload is invalid.
-                        if let Ok(Value::Object(mut envelope)) =
-                            serde_json::from_slice::<Value>(repaired.as_deref().unwrap_or(&body))
-                            && !envelope.contains_key("method")
-                            && envelope.get("jsonrpc").is_some_and(Value::is_string)
-                            && let Some(id) = envelope.get("id").and_then(Value::as_u64)
-                            && let Some(raw_error) = envelope.remove("error")
-                            && serde_json::from_value::<JsonRpcError>(raw_error).is_err()
-                        {
-                            return Ok(Some(IncomingMessage::InvalidResponse { id, error }));
-                        }
-                        Err(error.into())
-                    }
+                    warn!(
+                        error = %error,
+                        length,
+                        "recovered JSON-RPC frame containing unpaired UTF-16 surrogates"
+                    );
+                    return Ok(Some(IncomingMessage::Message(message)));
                 }
+                // A readable envelope still identifies the message, for
+                // example when a payload nests too deep or a response's typed
+                // error is invalid.
+                IncomingMessage::invalid(&body, error)
+                    .map(Some)
+                    .map_err(Error::from)
             }
         }
+    }
+
+    fn try_raw_message(
+        body: &mut Vec<u8>,
+        pending_requests: &RwLock<HashMap<u64, PendingRequest>>,
+    ) -> Option<IncomingMessage> {
+        if body
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+        {
+            return None;
+        }
+        let MessageEnvelope {
+            jsonrpc,
+            id,
+            method,
+            params,
+            result,
+            error,
+        } = serde_json::from_slice::<MessageEnvelope<&serde_json::value::RawValue>>(body).ok()?;
+        if method.is_none() && id.is_some() {
+            let id = id.as_ref()?.as_u64()?;
+            if !pending_requests
+                .read()
+                .get(&id)
+                .is_some_and(|request| matches!(request.mode, ResponseMode::Raw { .. }))
+            {
+                return None;
+            }
+            if result.is_some() {
+                validate_typed_frame(body).ok()?;
+            }
+            let error = error.map(serde_json::from_value).transpose().ok()?;
+            let range = result.map(|raw| {
+                let start = raw.get().as_ptr().addr() - body.as_ptr().addr();
+                start..start + raw.get().len()
+            });
+            let result = range.map(|range| ResponseResult::Raw {
+                body: std::mem::take(body),
+                range,
+            });
+            return Some(IncomingMessage::RawResponse(Response {
+                jsonrpc,
+                id,
+                result,
+                error,
+            }));
+        }
+
+        // Streaming notifications still parse their params once. Unusual
+        // envelopes with an ignored result retain the complete legacy decoder.
+        if result.is_some() {
+            return None;
+        }
+        MessageEnvelope {
+            jsonrpc,
+            id,
+            method,
+            params,
+            result: None,
+            error,
+        }
+        .into_message()
+        .ok()
+        .map(IncomingMessage::Message)
     }
 
     /// Send a JSON-RPC request and wait for the matching response.
@@ -1245,6 +1554,42 @@ impl JsonRpcClient {
     ) -> Result<JsonRpcResponse, Error> {
         self.send_request_with_inline_callback(method, params, None)
             .await
+    }
+
+    pub(crate) fn send_request_with_cancellation<F>(
+        &self,
+        method: &str,
+        params: Value,
+        cancellation: F,
+    ) -> impl std::future::Future<Output = Result<JsonRpcResponse, Error>> + Send + 'static + use<F>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let pending = Self::begin_owned_request(
+            self.pending_requests.clone(),
+            &self.write_tx,
+            self.connection_closed.clone(),
+            JsonRpcRequest::new(id, method, Some(params)),
+            ResponseMode::Parsed(None),
+        );
+        let write_tx = self.write_tx.clone();
+        async move {
+            let pending = pending?;
+            tokio::pin!(pending, cancellation);
+            tokio::select! {
+                biased;
+                response = &mut pending => response?.into_response(),
+                () = &mut cancellation => {
+                    Self::write_message(&write_tx, &JsonRpcNotification {
+                        jsonrpc: "2.0".to_owned(),
+                        method: "$/cancelRequest".to_owned(),
+                        params: Some(serde_json::json!({ "id": id })),
+                    }).await?;
+                    pending.await?.into_response()
+                }
+            }
+        }
     }
 
     /// Send a JSON-RPC request whose response is observed synchronously
@@ -1281,10 +1626,10 @@ impl JsonRpcClient {
                 &write_tx,
                 connection_closed,
                 request,
-                inline_callback,
+                ResponseMode::Parsed(inline_callback),
             );
             drop(write_tx);
-            pending?.await
+            pending?.await?.into_response()
         }
     }
 
@@ -1298,13 +1643,35 @@ impl JsonRpcClient {
         Error,
     > {
         let id = self.request_id.fetch_add(1, Ordering::SeqCst);
-        Self::begin_owned_request(
+        let pending = Self::begin_owned_request(
             self.pending_requests.clone(),
             &self.write_tx,
             self.connection_closed.clone(),
             JsonRpcRequest::new(id, method, params),
-            inline_callback,
-        )
+            ResponseMode::Parsed(inline_callback),
+        )?;
+        Ok(async move { pending.await?.into_response() })
+    }
+
+    pub(crate) fn send_raw_request<'a>(
+        &'a self,
+        method: &'a str,
+        params: Option<Value>,
+    ) -> BoxFuture<'a, Result<Response, Error>> {
+        // Share the transport poll/drop machinery across generated typed RPC futures.
+        Box::pin(async move {
+            let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+            let pending = Self::begin_owned_request(
+                self.pending_requests.clone(),
+                &self.write_tx,
+                self.connection_closed.clone(),
+                JsonRpcRequest::new(id, method, params),
+                ResponseMode::Raw {
+                    _request: RawRequest::new(self.raw_requests.clone()),
+                },
+            )?;
+            pending.await
+        })
     }
 
     // Own the request bookkeeping, not the connection. A pending response may
@@ -1314,16 +1681,17 @@ impl JsonRpcClient {
         write_tx: &FrameSender,
         connection_closed: CancellationToken,
         request: JsonRpcRequest,
-        inline_callback: Option<InlineResponseCallback>,
+        mode: ResponseMode,
     ) -> Result<
-        impl std::future::Future<Output = Result<JsonRpcResponse, Error>> + Send + 'static + use<>,
+        impl std::future::Future<Output = Result<Response, Error>> + Send + 'static + use<>,
         Error,
     > {
         let request_start = Instant::now();
         let id = request.id;
         let method = request.method.as_str();
-        // A frame the CLI cannot read draws a null-id rejection, which fails
-        // every pending request on the connection, so fail only this one.
+        // An older CLI refuses a frame it cannot read with a null-id error,
+        // which fails every pending request on the connection, so fail only
+        // this one, without writing it.
         if request.nests_too_deep_for_peer() {
             let error = ErrorKind::Protocol(ProtocolErrorKind::RequestTooDeep {
                 method: method.to_string(),
@@ -1340,6 +1708,24 @@ impl JsonRpcClient {
             );
             return Err(error);
         }
+        let cancel_on_drop = matches!(
+            method,
+            "ahp.connections.attachSession"
+                | "host.transports.start"
+                | "host.transports.wait"
+                | "session.sendAndWait"
+                | "session.featureFlags.read"
+                | "session.remote.reattach"
+                | "session.remote.readProjection"
+                | "session.remote.sendWithAdmission"
+                | "localModels.watch"
+                | "feedback.upload.read"
+                | "taskAnalytics.classifyTrajectory"
+                | "session.resume"
+                | "host.telemetry.prepare"
+        );
+        let retain_callback_on_drop = matches!(method, "session.delete" | "host.telemetry.prepare")
+            && matches!(mode, ResponseMode::Parsed(Some(_)));
         let frame = encode_frame(&request)?;
         let method = request.method;
         let (tx, rx) = oneshot::channel();
@@ -1347,7 +1733,7 @@ impl JsonRpcClient {
             id,
             PendingRequest {
                 sender: Some(tx),
-                inline_callback,
+                mode,
             },
         );
 
@@ -1359,7 +1745,8 @@ impl JsonRpcClient {
             map: pending_requests,
             id,
             armed: true,
-            cancel_wait: (method == "session.sendAndWait").then(|| write_tx.clone()),
+            cancel_wait: cancel_on_drop.then(|| write_tx.clone()),
+            retain_callback: false,
         };
 
         // Once the connection is closed, no read loop delivers a response,
@@ -1386,7 +1773,11 @@ impl JsonRpcClient {
         }
 
         let (ack_tx, ack_rx) = oneshot::channel();
-        if let Err(error) = Self::enqueue_frame(write_tx, frame, Some(ack_tx)) {
+        let unwritten_request = retain_callback_on_drop.then(|| UnwrittenRequest {
+            pending: guard.map.clone(),
+            id,
+        });
+        if let Err(error) = Self::enqueue_frame(write_tx, frame, Some(ack_tx), unwritten_request) {
             warn!(
                 elapsed_ms = request_start.elapsed().as_millis(),
                 method = %method,
@@ -1397,10 +1788,37 @@ impl JsonRpcClient {
             );
             return Err(error);
         }
+        // These replies still own cleanup after the caller abandons its wait.
+        guard.retain_callback = retain_callback_on_drop;
 
         Ok(async move {
             let mut guard = guard;
-            if let Err(error) = Self::await_write(ack_rx).await {
+            let mut rx = rx;
+            let mut ack_rx = ack_rx;
+            // A descendant can retain stdin without reading it after the CLI
+            // exits, so the write may never finish. Closure must release even a
+            // request awaiting its write ack; the closure then fails it.
+            let mut delivered = None;
+            let written = tokio::select! {
+                biased;
+                result = &mut ack_rx => match Self::write_outcome(result) {
+                    Ok(()) => Ok(()),
+                    // A writer abandoned at a closure that names its cause (the
+                    // runtime exited) leaves that cause here, so report it
+                    // instead of the abandoned write. A response the reader
+                    // already delivered still completes the request.
+                    Err(error) => match rx.try_recv() {
+                        Ok(Err(cause)) => Err(cause),
+                        Ok(Ok(response)) => {
+                            delivered = Some(response);
+                            Ok(())
+                        }
+                        _ => Err(error),
+                    },
+                },
+                _ = connection_closed.cancelled() => Ok(()),
+            };
+            if let Err(error) = written {
                 warn!(
                     elapsed_ms = request_start.elapsed().as_millis(),
                     method = %method,
@@ -1411,7 +1829,11 @@ impl JsonRpcClient {
                 );
                 return Err(error);
             }
-            let response = match rx.await {
+            let outcome = match delivered {
+                Some(response) => Ok(Ok(response)),
+                None => rx.await,
+            };
+            let response = match outcome {
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => {
                     warn!(
@@ -1478,6 +1900,12 @@ impl JsonRpcClient {
         Self::enqueue_message(&self.write_tx, response, None)
     }
 
+    pub(crate) fn response_writer(&self) -> ResponseWriter {
+        ResponseWriter {
+            sender: self.write_tx.clone(),
+        }
+    }
+
     async fn write_message<T: serde::Serialize>(
         write_tx: &FrameSender,
         message: &T,
@@ -1486,22 +1914,22 @@ impl JsonRpcClient {
         Self::send_frame(write_tx, frame).await
     }
 
-    /// Submit a frame already encoded with [`encode_frame`] and await transport
-    /// acknowledgement. The caller can release the original data before I/O.
-    pub(crate) async fn write_frame(&self, frame: EncodedFrame) -> Result<(), Error> {
-        Self::send_frame(&self.write_tx, frame).await
-    }
-
     async fn send_frame(write_tx: &FrameSender, frame: EncodedFrame) -> Result<(), Error> {
         let (ack_tx, ack_rx) = oneshot::channel();
-        Self::enqueue_frame(write_tx, frame, Some(ack_tx))?;
+        Self::enqueue_frame(write_tx, frame, Some(ack_tx), None)?;
         Self::await_write(ack_rx).await
     }
 
     async fn await_write(
         ack_rx: oneshot::Receiver<Result<(), std::io::Error>>,
     ) -> Result<(), Error> {
-        match ack_rx.await {
+        Self::write_outcome(ack_rx.await)
+    }
+
+    fn write_outcome(
+        ack: Result<Result<(), std::io::Error>, oneshot::error::RecvError>,
+    ) -> Result<(), Error> {
+        match ack {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(Error::from(e)),
             Err(_) => Err(Error::from(std::io::Error::new(
@@ -1517,7 +1945,7 @@ impl JsonRpcClient {
         ack: Option<oneshot::Sender<Result<(), std::io::Error>>>,
     ) -> Result<(), Error> {
         let frame = encode_frame(message)?;
-        Self::enqueue_frame(write_tx, frame, ack)
+        Self::enqueue_frame(write_tx, frame, ack, None)
     }
 
     /// Submit an encoded frame. When present, `ack` resolves after submission
@@ -1526,15 +1954,22 @@ impl JsonRpcClient {
         write_tx: &FrameSender,
         frame: EncodedFrame,
         ack: Option<oneshot::Sender<Result<(), std::io::Error>>>,
+        unwritten_request: Option<UnwrittenRequest>,
     ) -> Result<(), Error> {
         match write_tx {
             FrameSender::Stream(write_tx) => {
-                write_tx.send(WriteCommand { frame, ack }).map_err(|_| {
-                    Error::from(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "writer actor has shut down",
-                    ))
-                })?;
+                write_tx
+                    .send(WriteCommand {
+                        frame,
+                        ack,
+                        unwritten_request,
+                    })
+                    .map_err(|_| {
+                        Error::from(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "writer actor has shut down",
+                        ))
+                    })?;
                 Ok(())
             }
             #[cfg(any(test, feature = "in-process"))]
@@ -1567,14 +2002,15 @@ impl Drop for JsonRpcClient {
     }
 }
 
-/// RAII guard that removes a pending-request entry from the map if the
-/// owning future is dropped before the response arrives. Disarmed on the
-/// happy path so the read loop's response handling owns the cleanup.
+/// RAII guard that ends a pending request's wait if its owning future is
+/// dropped. Cleanup callbacks survive until the reply or connection teardown;
+/// other entries are removed. Disarmed when response handling owns cleanup.
 struct PendingGuard {
     map: Arc<RwLock<HashMap<u64, PendingRequest>>>,
     id: u64,
     armed: bool,
     cancel_wait: Option<FrameSender>,
+    retain_callback: bool,
 }
 
 impl PendingGuard {
@@ -1589,25 +2025,33 @@ impl Drop for PendingGuard {
             let mut map = self.map.write();
             // An entry an uncorrelated rejection kept for its inline callback
             // (no caller left) stays until its response or the connection's end.
-            if map
+            let removed = if self.retain_callback {
+                map.get_mut(&self.id)
+                    .and_then(|request| request.sender.take())
+                    .is_some()
+            } else if map
                 .get(&self.id)
                 .is_some_and(|request| request.sender.is_some())
             {
                 map.remove(&self.id);
-                drop(map);
-                if let Some(writer) = &self.cancel_wait
-                    && let Err(error) = JsonRpcClient::enqueue_message(
-                        writer,
-                        &JsonRpcNotification {
-                            jsonrpc: "2.0".to_owned(),
-                            method: "$/cancelRequest".to_owned(),
-                            params: Some(serde_json::json!({ "id": self.id })),
-                        },
-                        None,
-                    )
-                {
-                    warn!(%error, "Failed to cancel completion request");
-                }
+                true
+            } else {
+                false
+            };
+            drop(map);
+            if removed
+                && let Some(writer) = &self.cancel_wait
+                && let Err(error) = JsonRpcClient::enqueue_message(
+                    writer,
+                    &JsonRpcNotification {
+                        jsonrpc: "2.0".to_owned(),
+                        method: "$/cancelRequest".to_owned(),
+                        params: Some(serde_json::json!({ "id": self.id })),
+                    },
+                    None,
+                )
+            {
+                warn!(%error, "Failed to cancel request");
             }
         }
     }

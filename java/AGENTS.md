@@ -46,7 +46,7 @@ and defaults with the corresponding reference SDK implementation, not just its
 API fields. Distinguish shared SDK policy from mode-specific defaults; require
 an explicit reason for each intentional difference.
 
-For session-request changes, cover create and resume, `COPILOT_CLI` and `EMPTY`,
+For session-request changes, cover create and resume, `CODING_AGENT` and `EMPTY`,
 and applicable null/omitted-config paths. Set mode-independent defaults before
 early returns. Keep public Javadoc consistent with the resulting behavior.
 
@@ -65,7 +65,7 @@ their dependencies from the SDK tree. In the runtime repository, prefer
 `npm --prefix <SDK_ROOT> run test:java`; it refreshes the selected schemas and
 Java projection and requests a current host CLI before running the tests.
 Direct Maven commands bypass those prerequisites and are appropriate after
-preparing the checkout, or in the standalone SDK repository.
+preparing the checkout.
 
 ```bash
 ./mvnw clean verify
@@ -90,18 +90,26 @@ JDK 17 without recompiling it, following
 ## Generated sources
 
 Do not edit `sdk/src/generated/java/` by hand. Update the generator in
-`scripts/codegen/java.ts` when needed. From `<SDK_ROOT>`, regenerate with the
-SDK facade so the runtime layout selects checked-out schemas and the standalone
-layout selects its pinned release schemas:
+`scripts/codegen/java.ts` when needed. Builder-enabled generated records expose
+only their mandatory canonical constructor and `.builder()`; do not add
+positional compatibility constructor overloads when fields are added
+(enforced by `GeneratedBuilderEvolutionTest`, policy in `README.md`).
+Use generated `.builder()` APIs in handwritten production code and tests
+rather than calling canonical record constructors. If an in-scope object DTO
+lacks a builder, update the generator and regenerate it; do not add a
+positional factory or overload, or expand constructor-test exemptions to
+accommodate ordinary construction.
+From `<SDK_ROOT>`, regenerate with the SDK facade to select checked-out runtime
+schemas:
 
 ```bash
 npm run generate:java
 ```
 
-The protocol constant `sdk/src/main/java/com/github/copilot/SdkProtocolVersion.java`
+The protocol constant `sdk/src/main/java/com/microsoft/copilot/SdkProtocolVersion.java`
 is also generated, despite living outside `src/generated/`. Change the shared
 `<SDK_ROOT>/sdk-protocol-version.json` and run
-`npm --prefix <SDK_ROOT>/nodejs run update:protocol-version` to update all six SDKs.
+`pnpm --dir <SDK_ROOT>/nodejs run update:protocol-version` to update all six SDKs.
 
 Use the SDK's selected schema inputs; do not update release-derived CLI pins
 as an incidental part of implementation work.

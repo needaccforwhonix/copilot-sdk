@@ -19,16 +19,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use github_copilot_sdk::Client;
-use github_copilot_sdk::session::Session;
-use github_copilot_sdk::session_fs::{
-    DirEntry, DirEntryKind, FileInfo, FsError, FsErrorKind, SessionFsProvider,
-    SessionFsSqliteProvider, SessionFsSqliteQueryResult, SessionFsSqliteQueryType,
+use copilot_sdk::Client;
+use copilot_sdk::session::Session;
+use copilot_sdk::session_fs::{
+    DirEntry, DirEntryKind, FileInfo, FsError, FsErrorKind, SessionFsConfig, SessionFsConventions,
+    SessionFsProvider, SessionFsSqliteProvider, SessionFsSqliteQueryResult,
+    SessionFsSqliteQueryType,
 };
-use github_copilot_sdk::types::SessionConfig;
+use copilot_sdk::types::CreateSessionOptions;
 use serde_json::{Value, json};
 use serial_test::{parallel, serial};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 /// A backstop against a hang, never a measurement.
@@ -110,12 +112,14 @@ static ALLOCATOR: LargeAllocationRecorder = LargeAllocationRecorder;
 /// nothing; every other answer is fixed.
 struct FixedProvider {
     files: Mutex<HashMap<String, String>>,
+    sqlite_exists_error: bool,
 }
 
 impl FixedProvider {
     fn with_file(path: &str, content: String) -> Arc<Self> {
         Arc::new(Self {
             files: Mutex::new(HashMap::from([(path.to_string(), content)])),
+            sqlite_exists_error: false,
         })
     }
 }
@@ -200,6 +204,9 @@ impl SessionFsSqliteProvider for FixedProvider {
     }
 
     async fn sqlite_exists(&self) -> Result<bool, FsError> {
+        if self.sqlite_exists_error {
+            return Err(FsError::new(FsErrorKind::Other, "SQLITE_PROBE_UNAVAILABLE"));
+        }
         Ok(true)
     }
 }
@@ -263,8 +270,13 @@ impl Server {
 async fn start(provider: Arc<dyn SessionFsProvider>) -> (Session, Server) {
     let (client_write, server_read) = duplex(64 * 1024);
     let (server_write, client_read) = duplex(64 * 1024);
-    let client = Client::from_streams(client_read, client_write, std::env::temp_dir())
-        .expect("a client over the streams");
+    let client = Client::from_streams(
+        copilot_sdk::ClientMode::CodingAgent,
+        client_read,
+        client_write,
+        std::env::temp_dir(),
+    )
+    .expect("a client over the streams");
     let mut server = Server {
         read: server_read,
         write: server_write,
@@ -272,7 +284,10 @@ async fn start(provider: Arc<dyn SessionFsProvider>) -> (Session, Server) {
     };
     let create = tokio::spawn(async move {
         client
-            .create_session(SessionConfig::default().with_session_fs_provider(provider))
+            .create_session(
+                CreateSessionOptions::default()
+                    .with_state(|group| group.with_session_fs_provider(provider)),
+            )
             .await
             .expect("the session starts")
     });
@@ -331,6 +346,159 @@ async fn read_file(server: &mut Server, id: u64, path: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 #[parallel]
+async fn sqlite_existence_errors_do_not_report_an_absent_database() {
+    let (_session, mut server) = start(Arc::new(FixedProvider {
+        files: Mutex::new(HashMap::new()),
+        sqlite_exists_error: true,
+    }))
+    .await;
+    server.request(1, "sessionFs.sqliteExists", json!({})).await;
+    let body = timeout(DEADLINE, server.read_frame())
+        .await
+        .expect("SQLite probe error response");
+    let reply: Value = serde_json::from_slice(&body).expect("a JSON reply");
+    assert_eq!(
+        reply["error"]["message"], "SQLITE_PROBE_UNAVAILABLE",
+        "provider failure must not become database absence: {reply}"
+    );
+    assert!(reply.get("result").is_none(), "{reply}");
+}
+
+struct PendingStatProvider {
+    entered: Mutex<Option<oneshot::Sender<()>>>,
+    dropped: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+struct StatDropReceipt(Option<oneshot::Sender<()>>);
+
+impl Drop for StatDropReceipt {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
+#[async_trait]
+impl SessionFsProvider for PendingStatProvider {
+    async fn stat(&self, _path: &str) -> Result<FileInfo, FsError> {
+        let _receipt = StatDropReceipt(self.dropped.lock().expect("receipt lock").take());
+        if let Some(entered) = self.entered.lock().expect("entry lock").take() {
+            let _ = entered.send(());
+        }
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn unopened_provider_requests_report_resolver_errors_and_release_on_disconnect() {
+    let (client_write, server_read) = duplex(64 * 1024);
+    let (server_write, client_read) = duplex(64 * 1024);
+    let client = Client::from_streams_with_session_fs_config(
+        client_read,
+        client_write,
+        std::env::temp_dir(),
+        SessionFsConfig::new("/", "/state", SessionFsConventions::Posix),
+    )
+    .expect("client with filesystem configuration");
+    let (entered_tx, entered) = oneshot::channel();
+    let (dropped_tx, dropped) = oneshot::channel();
+    let provider = Arc::new(PendingStatProvider {
+        entered: Mutex::new(Some(entered_tx)),
+        dropped: Mutex::new(Some(dropped_tx)),
+    });
+    client
+        .register_session_fs_provider_resolver(Arc::new(
+            move |id: &str| -> copilot_sdk::Result<Arc<dyn SessionFsProvider>> {
+                if id == "denied" {
+                    return Err(copilot_sdk::Error::with_message(
+                        copilot_sdk::ErrorKind::InvalidConfig,
+                        "RESOLVER_DECLINED",
+                    ));
+                }
+                Ok(provider.clone())
+            },
+        ))
+        .expect("register resolver");
+    let mut server = Server {
+        read: server_read,
+        write: server_write,
+        session_id: "denied".to_owned(),
+    };
+    server
+        .request(1, "sessionFs.stat", json!({ "path": "/state" }))
+        .await;
+    let body = timeout(DEADLINE, server.read_frame())
+        .await
+        .expect("resolver error response");
+    let error: Value = serde_json::from_slice(&body).expect("error response");
+    assert_eq!(error["id"], 1);
+    assert_eq!(error["error"]["message"], "RESOLVER_DECLINED");
+
+    server.session_id = "unopened".to_owned();
+    server
+        .request(2, "sessionFs.stat", json!({ "path": "/state" }))
+        .await;
+    timeout(DEADLINE, entered)
+        .await
+        .expect("provider callback starts")
+        .expect("provider entry receipt");
+    drop(server);
+    timeout(DEADLINE, dropped)
+        .await
+        .expect("connection closure drops the pending provider callback")
+        .expect("provider cleanup receipt");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn dropping_the_client_releases_an_unopened_provider_callback() {
+    let (client_write, server_read) = duplex(64 * 1024);
+    let (server_write, client_read) = duplex(64 * 1024);
+    let client = Client::from_streams_with_session_fs_config(
+        client_read,
+        client_write,
+        std::env::temp_dir(),
+        SessionFsConfig::new("/", "/state", SessionFsConventions::Posix),
+    )
+    .expect("client with filesystem configuration");
+    let (entered_tx, entered) = oneshot::channel();
+    let (dropped_tx, dropped) = oneshot::channel();
+    let provider = Arc::new(PendingStatProvider {
+        entered: Mutex::new(Some(entered_tx)),
+        dropped: Mutex::new(Some(dropped_tx)),
+    });
+    client
+        .register_session_fs_provider_resolver(Arc::new(
+            move |_id: &str| -> copilot_sdk::Result<Arc<dyn SessionFsProvider>> {
+                Ok(provider.clone())
+            },
+        ))
+        .expect("register resolver");
+    let mut server = Server {
+        read: server_read,
+        write: server_write,
+        session_id: "unopened".to_owned(),
+    };
+    server
+        .request(1, "sessionFs.stat", json!({ "path": "/state" }))
+        .await;
+    timeout(DEADLINE, entered)
+        .await
+        .expect("provider callback starts")
+        .expect("provider entry receipt");
+    drop(client);
+    timeout(DEADLINE, dropped)
+        .await
+        .expect("the application client drop releases the pending provider callback")
+        .expect("provider cleanup receipt");
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
 async fn a_read_file_reply_is_written_as_published_for_every_escape_class() {
     let content = "quote \" backslash \\ newline \n return \r tab \t backspace \u{8} \
                    formfeed \u{c} controls \u{1}\u{1f} del \u{7f} utf-8 \u{e9}\u{4e2d}\u{1f600}"
@@ -339,14 +507,6 @@ async fn a_read_file_reply_is_written_as_published_for_every_escape_class() {
     let (_session, mut server) = start(provider).await;
     let result = read_file(&mut server, 7, "/file.txt").await;
     assert_eq!(result, json!({"content": content}));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[parallel]
-async fn a_missing_file_reply_is_written_as_published() {
-    let (_session, mut server) = start(FixedProvider::with_file("/file.txt", String::new())).await;
-    let result = read_file(&mut server, 8, "/missing.txt").await;
-    assert_eq!(result["error"]["code"], "ENOENT");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -361,6 +521,12 @@ async fn write_file_stat_and_readdir_replies_are_written_as_published() {
     )
     .await;
     assert_eq!(written, Value::Null);
+    let typed: copilot_sdk::rpc::SessionFsWriteFileResult = serde_json::from_value(written.clone())
+        .expect("the public result alias accepts null success");
+    assert_eq!(
+        serde_json::to_value(typed).expect("the public result alias preserves null success"),
+        written
+    );
     let path = json!({"path": "/file.txt"});
     let stat = reply_to(&mut server, 10, "sessionFs.stat", path).await;
     assert_eq!(stat["size"], 42);
@@ -397,7 +563,7 @@ async fn a_sqlite_reply_writes_its_row_keys_sorted() {
 /// nest deeper than the CLI reads: 127 levels of arrays and objects, counting
 /// the response object. The response, `result`, `rows` and the row take 4, so
 /// a cell of 123 levels goes out as published, and a cell of 124 is answered
-/// with an error for its request: the CLI would refuse that frame with a
+/// with an error for its request: an older CLI would refuse that frame with a
 /// null-id error, which fails every request pending on the connection.
 #[tokio::test(flavor = "multi_thread")]
 #[parallel]
@@ -427,16 +593,6 @@ async fn a_sqlite_reply_deeper_than_the_cli_reads_is_answered_with_an_error() {
         r#"{"jsonrpc":"2.0","id":15,"error":{"code":-32603,"message":"the response nests deeper than 127 levels of arrays and objects, which the CLI cannot read"}}"#,
         "a reply the CLI cannot read goes out as an error for its request"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[parallel]
-async fn a_six_mebibyte_reply_is_one_frame_written_as_published() {
-    let content = "0123456789abcdef".repeat(6 * 1024 * 1024 / 16);
-    let (_session, mut server) = start(FixedProvider::with_file("/big.txt", content.clone())).await;
-    let result = read_file(&mut server, 13, "/big.txt").await;
-    let length = result["content"].as_str().map(str::len);
-    assert_eq!(length, Some(content.len()));
 }
 
 /// The mechanism: between the request's write and the reply's last byte, the

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
-from .generated.rpc import (
+from ._generated.rpc import (
     SessionFSError,
     SessionFSErrorCode,
     SessionFSExistsResult,
@@ -41,13 +41,13 @@ from .generated.rpc import (
     SessionFSSqliteTransactionStatement,
     SessionFSStatResult,
 )
-from .generated.rpc import (
+from ._generated.rpc import (
     SessionFSSqliteQueryResult as _GeneratedSqliteQueryResult,
 )
-from .generated.rpc import (
+from ._generated.rpc import (
     SessionFSSqliteTransactionError as _GeneratedSqliteTransactionError,
 )
-from .generated.rpc import (
+from ._generated.rpc import (
     SessionFSSqliteTransactionResult as _GeneratedSqliteTransactionResult,
 )
 
@@ -506,11 +506,8 @@ class _SessionFsAdapter:
     async def sqlite_exists(self, params: Any) -> SessionFSSqliteExistsResult:
         if not isinstance(self._p, SessionFsSqliteProvider):
             return SessionFSSqliteExistsResult.from_dict({"exists": False})
-        try:
-            result = await self._p.sqlite_exists()
-            return SessionFSSqliteExistsResult.from_dict({"exists": result})
-        except Exception:
-            return SessionFSSqliteExistsResult.from_dict({"exists": False})
+        result = await self._p.sqlite_exists()
+        return SessionFSSqliteExistsResult.from_dict({"exists": result})
 
 
 def _to_session_fs_error(exc: Exception) -> SessionFSError:

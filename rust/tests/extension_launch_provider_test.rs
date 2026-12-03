@@ -1,17 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
+use copilot_sdk::{RuntimeConnection, TcpRuntimeOptions};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use github_copilot_sdk::extension_launch_provider::{
+use copilot_sdk::extension_launch_provider::{
     ExtensionLaunchProfile, ExtensionLaunchProvider, ExtensionLaunchProviderResolveRequest,
     ExtensionLaunchProviderResolveResult,
 };
-use github_copilot_sdk::rpc::ExtensionSource;
-use github_copilot_sdk::{CliProgram, Client, ClientOptions, Error, ErrorKind, Transport};
+use copilot_sdk::rpc::ExtensionSource;
+use copilot_sdk::{Client, ClientOptions, Error, ErrorKind};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
 use tokio::net::{TcpListener, TcpStream};
@@ -91,7 +92,7 @@ impl ExtensionLaunchProvider for AppProvider {
     async fn resolve(
         &self,
         request: ExtensionLaunchProviderResolveRequest,
-    ) -> github_copilot_sdk::Result<ExtensionLaunchProviderResolveResult> {
+    ) -> copilot_sdk::Result<ExtensionLaunchProviderResolveResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some(observed) = &self.observed {
             observed.send(request).unwrap();
@@ -110,7 +111,7 @@ impl ExtensionLaunchProvider for PanickingProvider {
     async fn resolve(
         &self,
         _request: ExtensionLaunchProviderResolveRequest,
-    ) -> github_copilot_sdk::Result<ExtensionLaunchProviderResolveResult> {
+    ) -> copilot_sdk::Result<ExtensionLaunchProviderResolveResult> {
         panic!("extension profile lookup failed");
     }
 }
@@ -122,7 +123,7 @@ impl ExtensionLaunchProvider for FailingProvider {
     async fn resolve(
         &self,
         _request: ExtensionLaunchProviderResolveRequest,
-    ) -> github_copilot_sdk::Result<ExtensionLaunchProviderResolveResult> {
+    ) -> copilot_sdk::Result<ExtensionLaunchProviderResolveResult> {
         Err(Error::with_message(
             ErrorKind::InvalidConfig,
             "extension profile lookup failed",
@@ -234,8 +235,13 @@ async fn missing_provider_returns_client_global_handler_error() {
     let (client_write, mut server_read) = duplex(8192);
     let (mut server_write, client_read) = duplex(8192);
     let temp = tempfile::tempdir().unwrap();
-    let client =
-        Client::from_streams(client_read, client_write, temp.path().to_path_buf()).unwrap();
+    let client = Client::from_streams(
+        copilot_sdk::ClientMode::CodingAgent,
+        client_read,
+        client_write,
+        temp.path().to_path_buf(),
+    )
+    .unwrap();
     client.start_router_for_test();
 
     write_framed(
@@ -249,10 +255,7 @@ async fn missing_provider_returns_client_global_handler_error() {
     )
     .await;
 
-    let response = timeout(TEST_TIMEOUT, read_framed(&mut server_read))
-        .await
-        .unwrap()
-        .unwrap();
+    let response = read_framed(&mut server_read).await.unwrap();
     assert_eq!(response["id"], 42);
     assert_eq!(response["error"]["code"], -32603);
     assert_eq!(
@@ -286,10 +289,7 @@ async fn provider_error_is_returned_as_json_rpc_error() {
     )
     .await;
 
-    let response = timeout(TEST_TIMEOUT, read_framed(&mut server_read))
-        .await
-        .unwrap()
-        .unwrap();
+    let response = read_framed(&mut server_read).await.unwrap();
     assert_eq!(response["id"], 43);
     assert_eq!(response["error"]["code"], -32603);
     assert!(
@@ -327,10 +327,7 @@ async fn provider_panic_is_returned_as_json_rpc_error() {
         )
         .await;
 
-        let response = timeout(TEST_TIMEOUT, read_framed(&mut server_read))
-            .await
-            .unwrap()
-            .unwrap();
+        let response = read_framed(&mut server_read).await.unwrap();
         assert_eq!(response["id"], id);
         assert_eq!(response["error"]["code"], -32603);
         assert_eq!(
@@ -353,7 +350,7 @@ async fn respond_to_connect(
             "id": request["id"],
             "result": {
                 "ok": true,
-                "protocolVersion": 3,
+                "protocolVersion": 4,
                 "version": "test"
             }
         }),
@@ -369,14 +366,13 @@ async fn read_registration(reader: &mut (impl AsyncRead + Unpin)) -> Value {
 }
 
 fn external_options(port: u16, provider: AppProvider) -> ClientOptions {
-    ClientOptions::new()
-        .with_program(CliProgram::Path("unused-for-external-transport".into()))
-        .with_transport(Transport::External {
+    ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+        .with_runtime(RuntimeConnection::Tcp(TcpRuntimeOptions {
             host: "127.0.0.1".to_string(),
             port,
             connection_token: None,
-        })
-        .with_extension_launch_provider(provider)
+        }))
+        .with_extensions(|group| group.with_launch_provider(provider))
 }
 
 #[tokio::test]
@@ -416,11 +412,8 @@ async fn registration_precedes_session_work_and_routes_during_start() {
             }),
         )
         .await;
-        assert!(
-            timeout(Duration::from_millis(50), read_framed(&mut reader))
-                .await
-                .is_err()
-        );
+        // Read until the client closes the connection on stop.
+        read_framed(&mut reader).await
     });
 
     let client = Client::start(external_options(
@@ -435,9 +428,13 @@ async fn registration_precedes_session_work_and_routes_during_start() {
     .await
     .unwrap();
 
-    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     client.stop().await.unwrap();
+    let after_registration = server.await.unwrap();
+    assert!(
+        after_registration.is_none(),
+        "client sent a frame after registration: {after_registration:?}"
+    );
 }
 
 async fn serve_registered_client(
@@ -509,15 +506,9 @@ async fn shutdown_and_restart_do_not_reuse_or_duplicate_providers() {
     ))
     .await
     .unwrap();
-    timeout(TEST_TIMEOUT, response_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    response_rx.recv().await.unwrap();
     first.stop().await.unwrap();
-    timeout(TEST_TIMEOUT, served_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    served_rx.recv().await.unwrap();
 
     let second = Client::start(external_options(
         port,
@@ -530,16 +521,10 @@ async fn shutdown_and_restart_do_not_reuse_or_duplicate_providers() {
     ))
     .await
     .unwrap();
-    timeout(TEST_TIMEOUT, response_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    response_rx.recv().await.unwrap();
     second.stop().await.unwrap();
-    timeout(TEST_TIMEOUT, served_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+    served_rx.recv().await.unwrap();
+    server.await.unwrap();
 
     assert_eq!(first_calls.load(Ordering::SeqCst), 1);
     assert_eq!(second_calls.load(Ordering::SeqCst), 1);

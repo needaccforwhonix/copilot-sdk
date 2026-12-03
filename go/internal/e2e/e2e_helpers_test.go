@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
 )
 
 func assistantContent(t *testing.T, event *copilot.SessionEvent) string {
@@ -26,15 +26,6 @@ func assistantContent(t *testing.T, event *copilot.SessionEvent) string {
 		t.Fatalf("Expected AssistantMessageData, got %T", event.Data)
 	}
 	return data.Content
-}
-
-func containsString(slice []string, value string) bool {
-	for _, entry := range slice {
-		if entry == value {
-			return true
-		}
-	}
-	return false
 }
 
 func waitForMatchingEvent(session *copilot.Session, eventType copilot.SessionEventType, predicate func(copilot.SessionEvent) bool, description string) func() (*copilot.SessionEvent, error) {
@@ -101,6 +92,20 @@ func randomHex(t *testing.T) string {
 
 func rpcPtr[T any](value T) *T {
 	return &value
+}
+
+func useTCP(options *copilot.ClientOptions, port int, token string) {
+	stdio := options.Runtime.(copilot.SpawnedStdioConnection)
+	options.Runtime = copilot.SpawnedTCPConnection{
+		Path:                      stdio.Path,
+		Args:                      stdio.Args,
+		Env:                       stdio.Env,
+		WorkingDirectory:          stdio.WorkingDirectory,
+		BaseDirectory:             stdio.BaseDirectory,
+		SessionIdleTimeoutSeconds: stdio.SessionIdleTimeoutSeconds,
+		Port:                      port,
+		ConnectionToken:           token,
+	}
 }
 
 func waitForListedSessions(t *testing.T, client interface {

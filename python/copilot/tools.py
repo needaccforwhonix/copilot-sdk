@@ -9,6 +9,7 @@ generation from Pydantic models.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 from collections.abc import Awaitable, Callable
@@ -22,9 +23,9 @@ from uuid import UUID
 from pydantic import BaseModel, ValidationError
 
 if TYPE_CHECKING:
-    from .generated.rpc import CurrentToolMetadata
+    from ._generated.rpc import CurrentToolMetadata
 
-from .generated.rpc import (
+from ._generated.rpc import (
     ExternalToolTextResultForLlm,
     ExternalToolTextResultForLlmBinaryResultsForLlm,
     ExternalToolTextResultForLlmBinaryResultsForLlmType,
@@ -32,6 +33,7 @@ from .generated.rpc import (
 )
 
 ToolResultType = Literal["success", "failure", "rejected", "denied", "timeout"]
+ToolExposure = Literal["automatic", "explicit"]
 
 
 @dataclass
@@ -55,6 +57,11 @@ class ToolResult:
     session_log: str | None = None
     tool_telemetry: dict[str, Any] | None = None
     tool_references: list[str] | None = None
+    skip_large_output_processing: bool | None = None
+    """When true, bypass spill-to-file processing for this result.
+
+    False or None uses the session's normal large-output policy.
+    """
     _from_exception: bool = field(default=False, repr=False)
 
 
@@ -87,6 +94,47 @@ class ToolInvocation:
     sub-agent is still running.
     """
 
+    async def report_progress(self, message: str) -> None:
+        """**Experimental.** Report progress for this call while it runs.
+
+        The runtime emits a ``tool.execution_progress`` session event with this
+        call's ``tool_call_id`` and ``message`` verbatim. Progress for a call that
+        has already completed is dropped, and delivery failures never fail the
+        tool call. Does nothing after the handler finishes or for an invocation
+        the SDK did not create.
+
+        Synchronous handlers run on the client's event loop, so a report cannot
+        be sent until they return. A handler that reports progress must be
+        ``async`` and offload blocking work, e.g. with :func:`asyncio.to_thread`.
+        """
+        # Kept out of the dataclass fields so asdict(), replace() and
+        # comparisons never see the SDK-bound reporter.
+        reporter = self.__dict__.get(_PROGRESS_REPORTER_ATTR)
+        if reporter is not None:
+            await reporter(message)
+
+    def __getstate__(self) -> dict[str, Any]:
+        # The bound reporter is a closure and cannot be pickled; a restored
+        # invocation (e.g. in a process pool) reports nothing.
+        state = self.__dict__.copy()
+        state.pop(_PROGRESS_REPORTER_ATTR, None)
+        return state
+
+
+_PROGRESS_REPORTER_ATTR = "_report_progress"
+
+
+def _bind_progress_reporter(
+    invocation: ToolInvocation, reporter: Callable[[str], Awaitable[None]]
+) -> None:
+    """Bind the SDK's progress sender to an invocation it created."""
+    invocation.__dict__[_PROGRESS_REPORTER_ATTR] = reporter
+
+
+def _release_progress_reporter(invocation: ToolInvocation) -> None:
+    """Unbind the progress sender once the handler finishes."""
+    invocation.__dict__.pop(_PROGRESS_REPORTER_ATTR, None)
+
 
 ToolHandler = Callable[[ToolInvocation], ToolResult | Awaitable[ToolResult]]
 
@@ -118,6 +166,19 @@ class Tool:
     #: **Experimental.** Optional namespace grouping this tool with related
     #: tools for model tool discovery. The tool keeps its unique ``name``.
     namespace: ToolNamespace | None = None
+    #: When true, declares that repeating a call with the same arguments has
+    #: no additional effect beyond the first call, as is true of any tool
+    #: without side effects. The runtime may use this to decide that a call
+    #: whose outcome was lost can be safely repeated. It does not affect
+    #: permission checks.
+    idempotent: bool = False
+    #: Controls which agents automatically receive this tool. ``None`` or
+    #: ``"automatic"`` preserves the default behavior. ``"explicit"`` makes
+    #: the tool available only to custom agents whose ``tools`` list explicitly
+    #: names it. This controls model visibility, not execution permission.
+    exposure: ToolExposure | None = None
+    #: Replace a same-named built-in for the executing model; otherwise ignore this tool.
+    only_overrides_built_in_tool: bool = False
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -130,11 +191,14 @@ def define_tool(
     *,
     description: str | None = None,
     overrides_built_in_tool: bool = False,
+    only_overrides_built_in_tool: bool = False,
     skip_permission: bool = False,
     defer: Literal["auto", "never"] | None = None,
+    exposure: ToolExposure | None = None,
     metadata: dict[str, Any] | None = None,
     is_terminal: bool = False,
     namespace: ToolNamespace | None = None,
+    idempotent: bool = False,
 ) -> Callable[[Callable[..., Any]], Tool]:
     pass
 
@@ -147,11 +211,14 @@ def define_tool(
     params_type: type[T],
     handler: None = None,
     overrides_built_in_tool: bool = False,
+    only_overrides_built_in_tool: bool = False,
     skip_permission: bool = False,
     defer: Literal["auto", "never"] | None = None,
+    exposure: ToolExposure | None = None,
     metadata: dict[str, Any] | None = None,
     is_terminal: bool = False,
     namespace: ToolNamespace | None = None,
+    idempotent: bool = False,
 ) -> Tool:
     pass
 
@@ -164,11 +231,14 @@ def define_tool(
     handler: Callable[[T, ToolInvocation], R],
     params_type: type[T],
     overrides_built_in_tool: bool = False,
+    only_overrides_built_in_tool: bool = False,
     skip_permission: bool = False,
     defer: Literal["auto", "never"] | None = None,
+    exposure: ToolExposure | None = None,
     metadata: dict[str, Any] | None = None,
     is_terminal: bool = False,
     namespace: ToolNamespace | None = None,
+    idempotent: bool = False,
 ) -> Tool:
     pass
 
@@ -180,11 +250,14 @@ def define_tool(
     handler: Callable[[Any, ToolInvocation], Any] | None = None,
     params_type: type[BaseModel] | None = None,
     overrides_built_in_tool: bool = False,
+    only_overrides_built_in_tool: bool = False,
     skip_permission: bool = False,
     defer: Literal["auto", "never"] | None = None,
+    exposure: ToolExposure | None = None,
     metadata: dict[str, Any] | None = None,
     is_terminal: bool = False,
     namespace: ToolNamespace | None = None,
+    idempotent: bool = False,
 ) -> Tool | Callable[[Callable[[Any, ToolInvocation], Any]], Tool]:
     """
     Define a tool with automatic JSON schema generation from Pydantic models.
@@ -226,8 +299,10 @@ def define_tool(
         params_type: Optional Pydantic model type for parameters (inferred from
                     type hints when using as decorator)
         overrides_built_in_tool: When True, explicitly indicates this tool is intended
-                    to override a built-in tool of the same name. If not set and the
-                    name clashes with a built-in tool, the runtime will return an error.
+                    to override a built-in tool of the same name or act as an ordinary tool.
+        only_overrides_built_in_tool: Replace a same-named built-in for the executing
+                    model; otherwise ignore this tool. Takes precedence over
+                    overrides_built_in_tool.
         skip_permission: When True, the tool can execute without a permission prompt.
         defer: Controls whether the tool may be deferred (loaded lazily via tool search)
                     rather than always pre-loaded. When "auto", the tool can be deferred
@@ -245,6 +320,11 @@ def define_tool(
                     tools. Where the model provider supports native tool namespaces,
                     deferred tools sharing a namespace are presented as one group;
                     elsewhere the tool stays flat. The tool keeps its unique name.
+        idempotent: When True, declares that repeating a call with the same
+                    arguments has no additional effect beyond the first call, as is
+                    true of any tool without side effects. The runtime may use this
+                    to decide that a call whose outcome was lost can be safely
+                    repeated. It does not affect permission checks.
 
     Returns:
         A Tool instance
@@ -281,7 +361,7 @@ def define_tool(
         # Generate schema from Pydantic model
         schema = None
         if ptype is not None and _is_pydantic_model(ptype):
-            schema = ptype.model_json_schema()
+            schema = _parameters_schema(ptype)
 
         async def wrapped_handler(invocation: ToolInvocation) -> ToolResult:
             try:
@@ -337,11 +417,14 @@ def define_tool(
             parameters=schema,
             handler=wrapped_handler,
             overrides_built_in_tool=overrides_built_in_tool,
+            only_overrides_built_in_tool=only_overrides_built_in_tool,
             skip_permission=skip_permission,
             defer=defer,
+            exposure=exposure,
             metadata=metadata,
             is_terminal=is_terminal,
             namespace=namespace,
+            idempotent=idempotent,
         )
 
     # If handler is provided, call decorator immediately
@@ -352,18 +435,21 @@ def define_tool(
 
     # If a parameter model is provided without a handler, expose a declaration-only tool.
     if name is not None and params_type is not None:
-        schema = params_type.model_json_schema() if _is_pydantic_model(params_type) else None
+        schema = _parameters_schema(params_type) if _is_pydantic_model(params_type) else None
         return Tool(
             name=name,
             description=description or "",
             parameters=schema,
             handler=None,
             overrides_built_in_tool=overrides_built_in_tool,
+            only_overrides_built_in_tool=only_overrides_built_in_tool,
             skip_permission=skip_permission,
             defer=defer,
+            exposure=exposure,
             metadata=metadata,
             is_terminal=is_terminal,
             namespace=namespace,
+            idempotent=idempotent,
         )
 
     # Otherwise return decorator for @define_tool(...) usage
@@ -376,6 +462,71 @@ def _is_pydantic_model(t: Any) -> bool:
         return isinstance(t, type) and issubclass(t, BaseModel)
     except TypeError:
         return False
+
+
+# The runtime reads a JSON integer exactly only within the signed and unsigned
+# 64-bit ranges, and any other number as a double.
+_EXACT_INT_MIN = -(2**63)
+_EXACT_INT_MAX = 2**64 - 1
+
+# JSON Schema keywords whose values are subschemas, grouped by how they hold them.
+_SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SUBSCHEMA_LISTS = ("allOf", "anyOf", "oneOf", "prefixItems")
+_SUBSCHEMA_VALUES = (
+    "items",
+    "additionalItems",
+    "additionalProperties",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contains",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+)
+
+
+def _parameters_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Build a tool's parameter schema from its Pydantic model.
+
+    A default the runtime would read back as a different number is left out, so
+    the model never sees a value other than the one the handler receives;
+    ``model_validate`` still applies it when the argument is omitted.
+    """
+    schema = copy.deepcopy(model.model_json_schema())
+    _drop_inexact_defaults(schema)
+    return schema
+
+
+def _drop_inexact_defaults(schema: Any) -> None:
+    if not isinstance(schema, dict):
+        return
+    if "default" in schema and _has_inexact_number(schema["default"]):
+        del schema["default"]
+    for keyword, value in schema.items():
+        if keyword in _SUBSCHEMA_MAPS and isinstance(value, dict):
+            subschemas = list(value.values())
+        elif keyword in _SUBSCHEMA_LISTS and isinstance(value, list):
+            subschemas = value
+        elif keyword in _SUBSCHEMA_VALUES:
+            subschemas = value if isinstance(value, list) else [value]
+        else:
+            continue
+        for subschema in subschemas:
+            _drop_inexact_defaults(subschema)
+
+
+def _has_inexact_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return not _EXACT_INT_MIN <= value <= _EXACT_INT_MAX
+    if isinstance(value, dict):
+        return any(_has_inexact_number(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_inexact_number(item) for item in value)
+    return False
 
 
 def _normalize_result(result: Any) -> ToolResult:
@@ -485,7 +636,7 @@ def tool_result_to_external_tool_text_result_for_llm(
 ) -> ExternalToolTextResultForLlm:
     """Convert a ToolResult into the RPC payload sent to HandlePendingToolCall."""
     binary_results_for_llm = None
-    if tool_result.binary_results_for_llm:
+    if tool_result.binary_results_for_llm is not None:
         binary_results_for_llm = [
             ExternalToolTextResultForLlmBinaryResultsForLlm(
                 data=binary_result.data,
@@ -504,4 +655,5 @@ def tool_result_to_external_tool_text_result_for_llm(
         session_log=tool_result.session_log,
         tool_references=tool_result.tool_references,
         tool_telemetry=tool_result.tool_telemetry,
+        skip_large_output_processing=tool_result.skip_large_output_processing,
     )

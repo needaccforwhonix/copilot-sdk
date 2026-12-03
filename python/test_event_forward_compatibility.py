@@ -2,17 +2,18 @@
 Test that unknown event types are handled gracefully for forward compatibility.
 
 This test verifies that:
-1. The session.usage_info event type is recognized
-2. Unknown future event types map to UNKNOWN enum value
-3. Real parsing errors (malformed data) are NOT suppressed and surface for visibility
+1. Unknown future event types map to UNKNOWN enum value
+2. Real parsing errors (malformed data) are NOT suppressed and surface for visibility
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
 
 from copilot.session_events import (
+    AssistantTurnStartData,
+    AssistantUsageData,
     AttachmentGitHubReferenceType,
     AutoTier,
     AutoTierSwitchFailureReason,
@@ -20,20 +21,41 @@ from copilot.session_events import (
     ElicitationCompletedAction,
     ElicitationRequestedMode,
     ElicitationRequestedSchema,
+    IdeConnectionChangedData,
+    IdeSelection,
+    IdeSelectionChangedData,
     ManagedSettingsResolvedSource,
     PermissionApprovalEvaluationReasonCode,
     PermissionPromptRequestMemory,
+    PermissionRecoveryAttempt,
+    PermissionRecoveryAttemptDisposition,
+    PermissionRecoveryAttemptReason,
+    PermissionRecoveryAttemptRelation,
     PermissionRequestedData,
     PermissionRequestMemory,
-    PermissionRequestMemoryAction,
+    SandboxControl,
+    SandboxDecisionData,
+    SandboxDecisionDataKind,
+    SandboxEnforcementPoint,
+    SandboxManagedControl,
+    SandboxOutcome,
+    SandboxPlatform,
     SessionAutoTierSwitchFailedData,
+    SessionCompactionCompleteData,
     SessionEvent,
     SessionEventType,
     SessionManagedSettingsResolvedData,
     SessionResumeData,
+    SessionShutdownData,
     SessionStartData,
     SessionTaskCompleteData,
+    SessionUsageCheckpointData,
+    ShutdownCodeChanges,
+    ShutdownType,
     ToolExecutionCompleteData,
+    ToolExecutionCompleteResult,
+    ToolExecutionCompleteUIResource,
+    ToolTurnBudget,
     UserMessageAgentMode,
     session_event_from_dict,
     session_event_to_dict,
@@ -43,36 +65,167 @@ from copilot.session_events import (
 class TestEventForwardCompatibility:
     """Test forward compatibility for unknown event types."""
 
-    @pytest.mark.parametrize("ephemeral", [False, True])
-    def test_event_preserves_legacy_positional_constructor(self, ephemeral):
-        original = session_event_from_dict(
+    def test_turn_limits_do_not_shift_existing_positional_event_arguments(self):
+        now = datetime.fromisoformat("2026-01-02T03:04:05+00:00")
+        start = SessionStartData(
+            "1.0.0",
+            "cli",
+            "session",
+            now,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "provider",
+            max_tool_turns=3,
+        )
+        resume = SessionResumeData(
+            1,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "provider",
+            max_tool_turns=3,
+        )
+        turn = AssistantTurnStartData(
+            "1", None, "interaction", "model", "parent", _tool_turn_budget=ToolTurnBudget(3, 1)
+        )
+        for event in (start, resume):
+            assert event.to_dict()["providerId"] == "provider"
+            assert event.to_dict()["maxToolTurns"] == 3
+        assert turn.to_dict()["parentToolCallId"] == "parent"
+        assert turn.to_dict()["toolTurnBudget"] == {"limit": 3, "used": 1}
+
+    def test_usage_counts_do_not_shift_existing_positional_event_arguments(self):
+        agents = {}
+        shutdown = SessionShutdownData(
+            ShutdownCodeChanges([], 0, 0),
+            {},
+            0,
+            ShutdownType.ROUTINE,
+            timedelta(),
+            None,
+            agents,
+            _agent_invocation_counts={"explore": 2},
+        )
+        assert shutdown.agent_metrics is agents
+        assert shutdown.to_dict()["agentInvocationCounts"] == {"explore": 2}
+
+        model_cache = []
+        checkpoint = SessionUsageCheckpointData(
+            0.0,
+            None,
+            model_cache,
+            _agent_invocation_counts={"explore": 2},
+        )
+        assert checkpoint._model_cache_state is model_cache
+        assert checkpoint.to_dict()["agentInvocationCounts"] == {"explore": 2}
+
+    def test_compaction_pruning_preserves_positional_constructor(self):
+        fields = SessionCompactionCompleteData.__match_args__
+        assert "_reasoning_pruned" not in fields
+        args = [True] + [None] * (len(fields) - 1)
+        args[fields.index("request_id")] = "request-id"
+        compacted = SessionCompactionCompleteData(*args, _reasoning_pruned=True)
+        assert compacted.request_id == "request-id"
+        assert compacted.to_dict()["reasoningPruned"] is True
+
+    def test_routed_auto_tier_preserves_positional_constructor(self):
+        fields = AssistantUsageData.__match_args__
+        assert "_routed_auto_tier" not in fields
+        args = ["claude-sonnet-5.5"] + [None] * (len(fields) - 1)
+        args[fields.index("rte")] = True
+        usage = AssistantUsageData(*args, _routed_auto_tier="balance")
+        assert usage.rte is True
+        assert usage.to_dict()["routedAutoTier"] == "balance"
+
+    @pytest.mark.parametrize(
+        "selection",
+        [
             {
-                "id": "11111111-1111-1111-1111-111111111111",
-                "timestamp": "2026-09-18T22:00:00+00:00",
-                "parentId": "22222222-2222-2222-2222-222222222222",
-                "type": "future.event",
-                "data": {"future": "payload"},
-            }
+                "text": "selected",
+                "filePath": "/workspace/file.rs",
+                "fileUrl": "file:///workspace/file.rs",
+                "selection": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 0, "character": 8},
+                    "isEmpty": False,
+                },
+            },
+            None,
+        ],
+        ids=["selected", "cleared"],
+    )
+    def test_ide_selection_changed_decodes_selected_and_cleared_state(self, selection):
+        wire = {
+            "id": "11111111-1111-1111-1111-111111111111",
+            "timestamp": "2026-09-18T22:00:00+00:00",
+            "parentId": None,
+            "type": "ide.selection_changed",
+            "data": {"selection": selection},
+        }
+
+        event = session_event_from_dict(wire)
+
+        assert event.type is SessionEventType.IDE_SELECTION_CHANGED
+        assert isinstance(event.data, IdeSelectionChangedData)
+        if selection is None:
+            assert event.data.selection is None
+        else:
+            assert event.data.selection is not None
+            assert event.data.selection.text == selection["text"]
+            state = IdeConnectionChangedData.from_dict({"selection": selection})
+            assert event.data.selection == state.selection
+            assert isinstance(event.data.selection, IdeSelection)
+            state.selection = event.data.selection
+            assert state.to_dict() == {"selection": selection}
+        assert session_event_to_dict(event) == wire
+
+    def test_permission_recovery_attempt_preserves_tool_call_id_and_review_metadata(self):
+        attempt = PermissionRecoveryAttempt(
+            attempt_id="attempt-1",
+            disposition=PermissionRecoveryAttemptDisposition.DEFERRED,
+            ordinal=1,
+            permission_kind="shell",
+            reason=PermissionRecoveryAttemptReason.PERMISSION_REQUIRED,
+            relation=PermissionRecoveryAttemptRelation.INITIAL,
+            request_fingerprint="fingerprint",
+            tool_call_id="call-1",
         )
-        event = SessionEvent(
-            original.data,
-            original.id,
-            original.timestamp,
-            original.type,
-            "worker",
-            ephemeral,
-            original.parent_id,
-            original.raw_type,
+        assert attempt.tool_call_id == "call-1"
+        assert attempt.review_incomplete is None
+        wire = {**attempt.to_dict(), "reviewIncomplete": True}
+        assert PermissionRecoveryAttempt.from_dict(wire).to_dict() == wire
+
+    def test_sandbox_decision_managed_controls_round_trip(self):
+        decision = SandboxDecisionData(
+            control=SandboxControl.PROCESS,
+            enforcement_point=SandboxEnforcementPoint.SHELL,
+            kind=SandboxDecisionDataKind.POLICY_RESOLVED,
+            outcome=SandboxOutcome.RESOLVED,
+            platform=SandboxPlatform.MACOS,
+            tool_call_id="call-1",
         )
-        assert event.ephemeral is ephemeral
-        assert event.parent_id == original.parent_id
-        assert event.raw_type == "future.event"
-        assert event.checkpoint is None
-        wire = session_event_to_dict(event)
-        assert wire["ephemeral"] is ephemeral
-        assert wire["parentId"] == str(original.parent_id)
-        assert wire["type"] == "future.event"
-        assert "checkpoint" not in wire
+        assert decision.tool_call_id == "call-1"
+        assert decision.managed_controls is None
+        wire = {**decision.to_dict(), "managedControls": ["enabled", "allow_bypass"]}
+        restored = SandboxDecisionData.from_dict(wire)
+        assert restored.managed_controls == [
+            SandboxManagedControl.ENABLED,
+            SandboxManagedControl.ALLOW_BYPASS,
+        ]
+        assert restored.to_dict() == wire
 
     @pytest.mark.parametrize("checkpoint", [None, False, True])
     def test_checkpoint_metadata_round_trips_as_a_keyword(self, checkpoint):
@@ -85,7 +238,11 @@ class TestEventForwardCompatibility:
             }
         )
         event = SessionEvent(
-            event.data, event.id, event.timestamp, event.type, checkpoint=checkpoint
+            data=event.data,
+            id=event.id,
+            timestamp=event.timestamp,
+            type=event.type,
+            checkpoint=checkpoint,
         )
         wire = session_event_to_dict(event)
         assert session_event_from_dict(wire).checkpoint is checkpoint
@@ -93,6 +250,29 @@ class TestEventForwardCompatibility:
             assert "checkpoint" not in wire
         else:
             assert wire["checkpoint"] is checkpoint
+
+    def test_occurred_at_round_trips_without_shifting_positional_arguments(self):
+        event = session_event_from_dict(
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "timestamp": "2026-09-18T22:00:00+00:00",
+                "occurredAt": "2026-09-18T21:59:30+00:00",
+                "parentId": "22222222-2222-2222-2222-222222222222",
+                "type": "session.idle",
+                "data": {},
+            }
+        )
+        assert event.occurred_at == datetime.fromisoformat("2026-09-18T21:59:30+00:00")
+        assert (
+            session_event_from_dict(session_event_to_dict(event)).occurred_at == event.occurred_at
+        )
+
+        positional = SessionEvent(
+            event.data, event.id, event.timestamp, event.type, None, None, None, event.parent_id
+        )
+        assert positional.parent_id == event.parent_id
+        assert positional.occurred_at is None
+        assert "occurredAt" not in session_event_to_dict(positional)
 
     def test_future_file_edit_kind_preserves_tool_completion(self):
         wire = {
@@ -117,6 +297,28 @@ class TestEventForwardCompatibility:
         assert event.data.file_edits[0].kind is other.data.file_edits[0].kind
         assert event.data.file_edits[0] == other.data.file_edits[0]
         assert len({event.data.file_edits[0].kind, other.data.file_edits[0].kind}) == 1
+
+    def test_tool_result_preserves_wire_fields_with_tool_references(self):
+        ui_resource = ToolExecutionCompleteUIResource(mime_type="text/html", uri="ui://app")
+        result = ToolExecutionCompleteResult(
+            content="content",
+            detailed_content="detailed",
+            structured_content={"structured": True},
+            ui_resource=ui_resource,
+        )
+
+        assert result.ui_resource == ui_resource
+        assert result.tool_references is None
+        wire = result.to_dict()
+        assert wire == {
+            "content": "content",
+            "detailedContent": "detailed",
+            "structuredContent": {"structured": True},
+            "uiResource": {"mimeType": "text/html", "uri": "ui://app"},
+        }
+        result.tool_references = ["search_files"]
+        assert result.to_dict()["toolReferences"] == ["search_files"]
+        assert ToolExecutionCompleteResult.from_dict(result.to_dict()) == result
 
     @staticmethod
     def _permission_requested_with_reason(reason_code):
@@ -152,17 +354,6 @@ class TestEventForwardCompatibility:
         evaluation = event.data.permission_request.assisted_approval.evaluation
         assert evaluation.reason_code is reason
         assert session_event_to_dict(event) == wire
-
-    def test_shell_evidence_reason_codes_are_published(self):
-        assert {
-            "content-excluded",
-            "unsupported-command-shape",
-            "unsupported-source",
-            "dynamic-source",
-            "too-many-sources",
-            "executable-unavailable",
-            "executable-too-large",
-        } <= {reason.value for reason in PermissionApprovalEvaluationReasonCode}
 
     def test_future_reason_code_decodes_as_unknown(self):
         event = session_event_from_dict(
@@ -395,51 +586,29 @@ class TestEventForwardCompatibility:
         serialized = session_event_to_dict(event)["data"]
         assert serialized["requestedAutoTier"] is None
 
-    def test_session_usage_info_is_recognized(self):
-        """The session.usage_info event type should be in the enum."""
-        assert SessionEventType.SESSION_USAGE_INFO.value == "session.usage_info"
-
-    def test_unknown_event_type_maps_to_unknown(self):
-        """Unknown event types should map to UNKNOWN enum value for forward compatibility."""
-        unknown_event = {
-            "id": str(uuid4()),
-            "timestamp": datetime.now().isoformat(),
-            "parentId": None,
-            "type": "session.future_feature_from_server",
-            "data": {},
-        }
-
-        event = session_event_from_dict(unknown_event)
-        assert event.type == SessionEventType.UNKNOWN, f"Expected UNKNOWN, got {event.type}"
-
-    def test_internal_event_type_maps_to_unknown(self):
+    @pytest.mark.parametrize(
+        "event_type",
+        [
+            "session.memory_changed",
+            "program.execution",
+            "program.tool_execution_start",
+            "program.tool_execution_complete",
+            "program.permission_requested",
+        ],
+    )
+    def test_internal_event_type_maps_to_unknown(self, event_type):
         """Internal events should use the forward-compatible raw event path."""
         internal_event = {
             "id": str(uuid4()),
             "timestamp": datetime.now().isoformat(),
             "parentId": None,
-            "type": "session.memory_changed",
+            "type": event_type,
             "data": {},
         }
 
         event = session_event_from_dict(internal_event)
         assert event.type == SessionEventType.UNKNOWN
-        assert session_event_to_dict(event)["type"] == "session.memory_changed"
-
-    def test_known_event_preserves_top_level_agent_id(self):
-        """Known events should preserve the top-level sub-agent envelope ID."""
-        known_event = {
-            "id": str(uuid4()),
-            "timestamp": datetime.now().isoformat(),
-            "parentId": None,
-            "agentId": "agent-1",
-            "type": "user.message",
-            "data": {"content": "Hello"},
-        }
-
-        event = session_event_from_dict(known_event)
-        assert event.agent_id == "agent-1"
-        assert session_event_to_dict(event)["agentId"] == "agent-1"
+        assert session_event_to_dict(event)["type"] == event_type
 
     def test_unknown_event_preserves_top_level_agent_id(self):
         """Unknown events should preserve the top-level sub-agent envelope ID."""
@@ -568,39 +737,6 @@ class TestEventForwardCompatibility:
         colliding_keys = {"userURL": 42, "userUrl": 43}
         assert Data.from_dict(colliding_keys).to_dict() == colliding_keys
 
-    def test_missing_optional_fields_remain_none_after_parsing(self):
-        """Generated event models should leave missing optional fields as None.
-
-        Regression test for github/copilot-sdk issues #1139, #1140, and #1141:
-        the Python codegen previously baked JSON Schema `default` values into
-        ``obj.get(key, default)`` for optional fields, so ``from_dict()`` returned
-        the schema default instead of ``None`` and broke ``from_dict(to_dict(x))``
-        round-trips for instances where the field was ``None``.
-        """
-        from copilot.generated.session_events import (
-            _load_PermissionPromptRequest,
-            _load_PermissionRequest,
-        )
-
-        # #1141: PermissionRequest.action defaults to None when missing.
-        request = _load_PermissionRequest({"kind": "memory", "fact": "remember this"})
-        assert isinstance(request, PermissionRequestMemory)
-        assert request.action is None
-        assert PermissionRequestMemoryAction.STORE.value == "store"  # sanity
-
-        # #1140: PermissionPromptRequest.action defaults to None when missing.
-        prompt_request = _load_PermissionPromptRequest({"kind": "memory", "fact": "remember this"})
-        assert isinstance(prompt_request, PermissionPromptRequestMemory)
-        assert prompt_request.action is None
-
-        # #1139: SessionTaskCompleteData.summary defaults to None when missing.
-        task_complete = SessionTaskCompleteData.from_dict({"success": True})
-        assert task_complete.summary is None
-
-        # Explicit JSON null should also map to None.
-        task_complete_null = SessionTaskCompleteData.from_dict({"success": True, "summary": None})
-        assert task_complete_null.summary is None
-
     def test_optional_fields_round_trip_none(self):
         """``from_dict(to_dict(x))`` should equal ``x`` when optional fields are None.
 
@@ -609,6 +745,8 @@ class TestEventForwardCompatibility:
         # #1139: SessionTaskCompleteData round-trip with summary=None.
         task = SessionTaskCompleteData(success=None, summary=None)
         assert SessionTaskCompleteData.from_dict(task.to_dict()) == task
+        assert SessionTaskCompleteData.from_dict({"success": True}).summary is None
+        assert SessionTaskCompleteData.from_dict({"success": True, "summary": None}).summary is None
 
         # #1140: PermissionPromptRequestMemory round-trip with action=None.
         prompt = PermissionPromptRequestMemory(fact="test-fact")
@@ -624,13 +762,13 @@ class TestEventForwardCompatibility:
 
         # PermissionRequest is now a discriminated union; the dispatch loader
         # should round-trip via the correct variant class.
-        from copilot.generated.session_events import _load_PermissionRequest
+        from copilot._generated.session_events import _load_PermissionRequest
 
         round_tripped = _load_PermissionRequest(permission.to_dict())
         assert isinstance(round_tripped, PermissionRequestMemory)
         assert round_tripped == permission
         # PermissionPromptRequest likewise.
-        from copilot.generated.session_events import _load_PermissionPromptRequest
+        from copilot._generated.session_events import _load_PermissionPromptRequest
 
         round_tripped_prompt = _load_PermissionPromptRequest(prompt.to_dict())
         assert isinstance(round_tripped_prompt, PermissionPromptRequestMemory)

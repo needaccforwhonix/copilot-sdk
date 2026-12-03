@@ -6,7 +6,6 @@
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, mpsc as std_mpsc};
-use std::time::Duration;
 
 use super::*;
 use crate::Client;
@@ -70,16 +69,21 @@ fn async_stop_keeps_current_thread_executor_responsive_during_native_shutdown() 
             .block_on(async {
                 let directory = tempfile::tempdir().unwrap();
                 let client = Client::from_streams(
+                    crate::ClientMode::CodingAgent,
                     tokio::io::empty(),
                     tokio::io::sink(),
                     directory.path().to_path_buf(),
                 )
                 .unwrap();
                 *client.inner.ffi_host.lock() = Some(Arc::new(FfiShared {
+                    #[cfg(copilot_cli_host)]
+                    library: super::tests::library_without_private_admission(),
+                    auth_owner: parking_lot::Mutex::new(None),
                     host_shutdown: gated_host_shutdown,
                     owns_host: true,
                     connection_write,
                     connection_close,
+                    connection_close_and_wait: None,
                     connection_set_ui_thread_handler,
                     connection_run_ui_action,
                     server_id: AtomicU32::new(11),
@@ -87,6 +91,9 @@ fn async_stop_keeps_current_thread_executor_responsive_during_native_shutdown() 
                     callback_state: AtomicPtr::new(std::ptr::null_mut()),
                     closed: AtomicBool::new(false),
                     operation_lock: parking_lot::Mutex::new(()),
+                    foreground_order: Arc::new(tokio::sync::Mutex::new(())),
+                    protocol_peers: parking_lot::Mutex::new(Some(Vec::new())),
+                    cleanup_done: tokio::sync::watch::channel(CleanupStatus::Pending).0,
                     library_path: PathBuf::from("test-runtime"),
                 }));
                 client.inner.rpc.force_close();
@@ -99,9 +106,9 @@ fn async_stop_keeps_current_thread_executor_responsive_during_native_shutdown() 
             })
     });
 
-    let started = started_rx.recv_timeout(Duration::from_secs(5));
+    let started = started_rx.recv();
     tick_tx.send(()).unwrap();
-    let progress = progress_rx.recv_timeout(Duration::from_secs(5));
+    let progress = progress_rx.recv();
     release_tx.send(()).unwrap();
     let errors = worker.join().unwrap();
     *SHUTDOWN_GATE.lock().unwrap() = None;
@@ -119,10 +126,14 @@ fn async_stop_keeps_current_thread_executor_responsive_during_native_shutdown() 
 fn attached_client_closes_only_its_connection() {
     ATTACHED_SHUTDOWNS.store(0, Ordering::SeqCst);
     let shared = FfiShared {
+        #[cfg(copilot_cli_host)]
+        library: super::tests::library_without_private_admission(),
+        auth_owner: parking_lot::Mutex::new(None),
         host_shutdown: count_attached_host_shutdown,
         owns_host: false,
         connection_write,
         connection_close,
+        connection_close_and_wait: None,
         connection_set_ui_thread_handler,
         connection_run_ui_action,
         server_id: AtomicU32::new(11),
@@ -130,6 +141,9 @@ fn attached_client_closes_only_its_connection() {
         callback_state: AtomicPtr::new(std::ptr::null_mut()),
         closed: AtomicBool::new(false),
         operation_lock: parking_lot::Mutex::new(()),
+        foreground_order: Arc::new(tokio::sync::Mutex::new(())),
+        protocol_peers: parking_lot::Mutex::new(Some(Vec::new())),
+        cleanup_done: tokio::sync::watch::channel(CleanupStatus::Pending).0,
         library_path: PathBuf::from("test-runtime"),
     };
     shared.close();
@@ -142,16 +156,21 @@ async fn stopping_attached_client_does_not_shutdown_the_cli_engine() {
     STOP_SHUTDOWNS.store(0, Ordering::SeqCst);
     let directory = tempfile::tempdir().unwrap();
     let client = Client::from_streams(
+        crate::ClientMode::CodingAgent,
         tokio::io::empty(),
         tokio::io::sink(),
         directory.path().to_path_buf(),
     )
     .unwrap();
     *client.inner.ffi_host.lock() = Some(Arc::new(FfiShared {
+        #[cfg(copilot_cli_host)]
+        library: super::tests::library_without_private_admission(),
+        auth_owner: parking_lot::Mutex::new(None),
         host_shutdown: count_stop_host_shutdown,
         owns_host: false,
         connection_write,
         connection_close,
+        connection_close_and_wait: None,
         connection_set_ui_thread_handler,
         connection_run_ui_action,
         server_id: AtomicU32::new(11),
@@ -159,6 +178,9 @@ async fn stopping_attached_client_does_not_shutdown_the_cli_engine() {
         callback_state: AtomicPtr::new(std::ptr::null_mut()),
         closed: AtomicBool::new(false),
         operation_lock: parking_lot::Mutex::new(()),
+        foreground_order: Arc::new(tokio::sync::Mutex::new(())),
+        protocol_peers: parking_lot::Mutex::new(Some(Vec::new())),
+        cleanup_done: tokio::sync::watch::channel(CleanupStatus::Pending).0,
         library_path: PathBuf::from("test-runtime"),
     }));
     client

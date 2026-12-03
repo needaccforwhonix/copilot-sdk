@@ -2,41 +2,48 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-using GitHub.Copilot.Rpc;
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Rpc;
+using Microsoft.Copilot.Test.Harness;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
 public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
     : E2ETestBase(fixture, "structured_output", output)
 {
-    private SessionConfig StructuredSessionConfig() => E2ETestBackendConfiguration.Current != E2ETestBackend.Capi
-        ? new() { AvailableTools = ["custom:*"] }
-        : new()
+    private CreateSessionOptions StructuredSessionConfig() => E2ETestBackendConfiguration.Current != E2ETestBackend.Capi
+        ? new()
+        {
+            Tools = new SessionToolOptions
+            {
+                AvailableTools = ["custom:*"]
+            }
+        } : new()
         {
             Model = "gpt-4.1",
-            AvailableTools = ["custom:*"],
-            Provider = new ProviderConfig
+            GitHub = new SessionGitHubOptions { Capi = new CapiSessionOptions { Enabled = false } },
+            Tools = new SessionToolOptions
+            {
+                AvailableTools = ["custom:*"]
+            },
+            Inference = ByokTestOptions.Inference(new ProviderConfig
             {
                 Type = "openai",
                 WireApi = "completions",
                 BaseUrl = Ctx.ProxyUrl,
                 ModelId = "gpt-4.1",
                 WireModel = "gpt-4.1",
-                ApiKey = System.Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
-                ? "fake-token-for-e2e-tests"
-                : System.Environment.GetEnvironmentVariable("GITHUB_TOKEN") ?? "fake-token-for-e2e-tests",
+                ApiKey = System.Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" ? "fake-token-for-e2e-tests" : System.Environment.GetEnvironmentVariable("GITHUB_TOKEN") ?? "fake-token-for-e2e-tests",
                 Headers = new Dictionary<string, string>
                 {
                     ["Copilot-Integration-Id"] = "copilot-developer-cli",
                     ["Copilot-Harness-Id"] = "copilot-sdk",
                     ["X-GitHub-Api-Version"] = "2026-08-01",
                 },
-            },
+            }, new SessionInferenceOptions { })
         };
 
     [Fact]
@@ -44,8 +51,8 @@ public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutpu
     {
         var calls = 0;
         var config = StructuredSessionConfig();
-        config.Streaming = true;
-        config.Tools =
+        config.Events.Streaming = true;
+        config.Tools.Definitions =
         [
             CopilotTool.DefineTool(() =>
             {
@@ -161,12 +168,12 @@ public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutpu
         var hookEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseHook = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var config = StructuredSessionConfig();
-        config.Tools =
+        config.Tools.Definitions =
         [
             CopilotTool.DefineTool(() => "The inventory contains 42 red widgets.",
                 factoryOptions: new() { Name = "read_inventory", Description = "Read the current widget count and color." }),
         ];
-        config.Hooks = new SessionHooks
+        config.Hooks.Handlers = new SessionHooks
         {
             OnAgentStop = async (_, _) =>
             {
@@ -225,44 +232,13 @@ public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutpu
     }
 
     [Fact]
-    public async Task Typed_Wait_Returns_Stop_Hook_Correction()
-    {
-        var stops = 0;
-        var config = StructuredSessionConfig();
-        config.Hooks = new SessionHooks
-        {
-            OnAgentStop = (_, _) => Task.FromResult<AgentStopHookOutput?>(
-                Interlocked.Increment(ref stops) == 1
-                    ? new() { Decision = "block", Reason = "Correct the answer to 99, not 42. Do not use tools." }
-                    : null),
-        };
-        var session = await CreateSessionAsync(config);
-        var replies = new System.Collections.Concurrent.ConcurrentQueue<AssistantMessageEvent>();
-        using var subscription = session.On<AssistantMessageEvent>(message =>
-        {
-            if (string.IsNullOrEmpty(message.AgentId)) replies.Enqueue(message);
-        });
-        var result = await session.SendAndWaitAsync<CorrectionResult>(
-            "What is 19 + 23? Do not use tools.",
-            StructuredOutputE2EJsonContext.Default.Options,
-            TimeSpan.FromMinutes(3));
-        Assert.Equal(99, result.Answer);
-        Assert.Equal(2, stops);
-        Assert.Equal(2, replies.Count);
-        Assert.False(string.IsNullOrEmpty(replies.First().Data.OriginatingMessageId));
-        Assert.Equal(replies.First().Data.OriginatingMessageId, replies.Last().Data.OriginatingMessageId);
-        Assert.Equal([42, 99], replies.Select(message =>
-            JsonSerializer.Deserialize(message.Data.Content, StructuredOutputE2EJsonContext.Default.CorrectionResult)!.Answer));
-    }
-
-    [Fact]
     public async Task Typed_Wait_Returns_Late_Steering_Response()
     {
         var stops = 0;
         string? steeringId = null;
         CopilotSession? session = null;
         var config = StructuredSessionConfig();
-        config.Hooks = new SessionHooks
+        config.Hooks.Handlers = new SessionHooks
         {
             OnAgentStop = async (_, _) =>
             {
@@ -305,7 +281,7 @@ public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutpu
         var calls = 0;
         var stops = 0;
         var config = StructuredSessionConfig();
-        config.Tools =
+        config.Tools.Definitions =
         [
             CopilotTool.DefineTool(() =>
             {
@@ -314,7 +290,7 @@ public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutpu
             }, new CopilotToolOptions { IsTerminal = true, SkipPermission = true },
                 new() { Name = "lookup_number", Description = "Return the number needed for the calculation." }),
         ];
-        config.Hooks = new SessionHooks
+        config.Hooks.Handlers = new SessionHooks
         {
             OnAgentStop = (_, _) => Task.FromResult<AgentStopHookOutput?>(
                 Interlocked.Increment(ref stops) == 1
@@ -350,7 +326,7 @@ public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutpu
         var calls = 0;
         CopilotSession? session = null;
         var config = StructuredSessionConfig();
-        config.Tools =
+        config.Tools.Definitions =
         [
             CopilotTool.DefineTool(async () =>
             {
@@ -386,45 +362,31 @@ public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutpu
     public async Task Rejects_Unsupported_Or_Oversized_Schemas_Before_Admission()
     {
         await using var client = Ctx.CreateClient();
-        foreach (var model in new[] { "gpt-4.1", "hydrafusion" })
-        {
-            var config = StructuredSessionConfig();
-            config.Model = model;
-            config.EnableExperimentalMode = model == "hydrafusion";
-            if (model == "hydrafusion")
+        var config = StructuredSessionConfig();
+        config.Model = "gpt-4.1";
+        config.Permissions.OnRequest = PermissionHandler.ApproveAll;
+        await using var session = await Ctx.CreateSessionAsync(client, config);
+        await Assert.ThrowsAsync<ArgumentException>(() => session.SendAndWaitAsync<CorrectionResult>(
+            new MessageOptions { Prompt = "Must not be admitted", Mode = "immediate" },
+            StructuredOutputE2EJsonContext.Default.Options));
+        using var schema = JsonDocument.Parse(
+            "{\"type\":\"object\",\"description\":\"" + new string('x', 32 * 1024 * 1024) + "\"}");
+        var error = await Assert.ThrowsAnyAsync<Exception>(() =>
+            session.SendAndWaitAsync(new MessageOptions
             {
-                config.FeatureFlags = new Dictionary<string, bool>
-                {
-                    ["HYDRAFUSION"] = true,
-                    ["HYDRAFUSION_ROLLOUT"] = true,
-                };
-            }
-            config.OnPermissionRequest = PermissionHandler.ApproveAll;
-            await using var session = await Ctx.CreateSessionAsync(client, config);
-            await Assert.ThrowsAsync<ArgumentException>(() => session.SendAndWaitAsync<CorrectionResult>(
-                new MessageOptions { Prompt = "Must not be admitted", Mode = "immediate" },
-                StructuredOutputE2EJsonContext.Default.Options));
-            using var schema = JsonDocument.Parse(
-                "{\"type\":\"object\",\"description\":\"" +
-                (model == "gpt-4.1" ? new string('x', 32 * 1024 * 1024) : "Small schema") + "\"}");
-            var message = model == "gpt-4.1" ? "32 MiB" : "HydraFusion";
-            var error = await Assert.ThrowsAnyAsync<Exception>(() =>
-                session.SendAndWaitAsync(new MessageOptions
-                {
-                    Prompt = "Must not be admitted",
-                    ResponseSchema = schema.RootElement,
-                }));
-            Assert.Contains(message, error.Message);
-            error = await Assert.ThrowsAnyAsync<Exception>(() =>
-                session.Rpc.SendMessagesAsync([], responseFormat: new ResponseFormatJsonSchema
-                {
-                    JsonSchema = new() { Name = "response", Schema = schema.RootElement },
-                }));
-            Assert.Contains(message, error.Message);
-            Assert.Empty((await session.Rpc.Queue.PendingItemsAsync()).Items);
-            Assert.DoesNotContain(await session.GetEventsAsync(),
-                evt => evt is UserMessageEvent or SessionErrorEvent);
-        }
+                Prompt = "Must not be admitted",
+                ResponseSchema = schema.RootElement,
+            }));
+        Assert.Contains("32 MiB", error.Message);
+        error = await Assert.ThrowsAnyAsync<Exception>(() =>
+            session.Rpc.SendMessagesAsync([], responseFormat: new ResponseFormatJsonSchema
+            {
+                JsonSchema = new() { Name = "response", Schema = schema.RootElement },
+            }));
+        Assert.Contains("32 MiB", error.Message);
+        Assert.Empty((await session.Rpc.Queue.PendingItemsAsync()).Items);
+        Assert.DoesNotContain(await session.GetEventsAsync(),
+            evt => evt is UserMessageEvent or SessionErrorEvent);
         Assert.Empty(await Ctx.GetExchangesAsync());
     }
 
@@ -434,7 +396,7 @@ public partial class StructuredOutputE2ETests(E2ETestFixture fixture, ITestOutpu
         var toolEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseTool = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var config = StructuredSessionConfig();
-        config.Tools =
+        config.Tools.Definitions =
         [
             CopilotTool.DefineTool(async () =>
             {

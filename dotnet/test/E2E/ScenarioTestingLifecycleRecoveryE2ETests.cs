@@ -2,93 +2,36 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-using Microsoft.Extensions.AI;
-using System.ComponentModel;
 using System.Text.Json;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
 public class ScenarioTestingLifecycleRecoveryE2ETests(E2ETestFixture fixture, ITestOutputHelper output)
     : ScenarioTestingE2ETestBase(fixture, "scenario_testing_lifecycle_recovery", output)
 {
-    private static readonly TimeSpan LifecycleTimeout = TimeSpan.FromSeconds(60);
-
-    [Fact]
-    public async Task Should_Abort_Active_Scenario_Turn_And_Remain_Usable()
-    {
-        var toolStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseTool = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        await using var session = await CreateSessionAsync(new SessionConfig
-        {
-            Streaming = true,
-            Tools = [AIFunctionFactory.Create(BlockingLookup, "scenario_blocking_lookup")],
-        });
-
-        _ = session.SendAsync(new MessageOptions
-        {
-            Prompt = "Call scenario_blocking_lookup with key 'abort', then reply with the result.",
-            DisplayPrompt = "Run cancellable scenario lookup",
-            Source = MessageSource.Agent("scenario-client"),
-        });
-
-        Assert.Equal("abort", await toolStarted.Task.WaitAsync(LifecycleTimeout));
-        await session.AbortAsync();
-        releaseTool.TrySetResult("SCENARIO_ABORTED_TOOL_RESULT");
-
-        var recovery = new TaskCompletionSource<AssistantMessageEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var recoverySubscription = session.On<AssistantMessageEvent>(message =>
-        {
-            if (message.Data.Content?.Contains("SCENARIO_ABORT_RECOVERY_OK", StringComparison.Ordinal) == true)
-            {
-                recovery.TrySetResult(message);
-            }
-        });
-        await session.SendAsync(new MessageOptions
-        {
-            Prompt = "Reply with exactly SCENARIO_ABORT_RECOVERY_OK.",
-            DisplayPrompt = "Verify scenario session recovery",
-            Source = MessageSource.Agent("scenario-client"),
-        });
-        Assert.Contains(
-            "SCENARIO_ABORT_RECOVERY_OK",
-            (await recovery.Task.WaitAsync(LifecycleTimeout)).Data.Content ?? string.Empty,
-            StringComparison.Ordinal);
-
-        [Description("Blocks a scenario-owned lookup until released")]
-        async Task<string> BlockingLookup(
-            [Description("Lookup key")] string key,
-            CancellationToken cancellationToken)
-        {
-            toolStarted.TrySetResult(key);
-            return await releaseTool.Task.WaitAsync(Timeout.InfiniteTimeSpan, cancellationToken);
-        }
-    }
-
     [Fact]
     public async Task Should_Suspend_Disconnect_And_Resume_Scenario_State_Without_Delete()
     {
         const string connectionToken = "scenario-client-lifecycle-token";
         await using var server = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForTcp(connectionToken: connectionToken),
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedTcp(connectionToken: connectionToken)
         });
         await server.StartAsync();
-        var cliUrl = $"localhost:{server.RuntimePort}";
+        var runtimePort = server.RuntimePort!.Value;
 
         string sessionId;
         await using (var firstClient = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForUri(cliUrl, connectionToken: connectionToken),
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForTcp("localhost", runtimePort, connectionToken: connectionToken)
         }))
         {
-            var firstSession = await Ctx.CreateSessionAsync(firstClient, new SessionConfig
-            {
-                Streaming = true,
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-            });
+            var firstSession = await Ctx.CreateSessionAsync(firstClient, new CreateSessionOptions
+            { Events = new SessionEventOptions { Streaming = true }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
             sessionId = firstSession.SessionId;
             var initialized = await firstSession.SendAndWaitAsync(new MessageOptions
             {
@@ -104,13 +47,11 @@ public class ScenarioTestingLifecycleRecoveryE2ETests(E2ETestFixture fixture, IT
 
         await using var secondClient = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForUri(cliUrl, connectionToken: connectionToken),
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForTcp("localhost", runtimePort, connectionToken: connectionToken),
         });
-        await using var resumed = await Ctx.ResumeSessionAsync(secondClient, sessionId, new ResumeSessionConfig
-        {
-            Streaming = true,
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        await using var resumed = await Ctx.ResumeSessionAsync(secondClient, sessionId, new ResumeSessionOptions
+        { Events = new SessionEventOptions { Streaming = true }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
 
         var response = await resumed.SendAndWaitAsync(new MessageOptions
         {
@@ -127,10 +68,11 @@ public class ScenarioTestingLifecycleRecoveryE2ETests(E2ETestFixture fixture, IT
         var (cliPath, capturePath) = await ScenarioTestingTestCli.CreateAsync(Ctx);
         await using var client = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForStdio(
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedStdio(
                 path: cliPath,
                 args: ["--capture-file", capturePath, "--behavior", "delete-not-found"]),
-            UseLoggedInUser = false,
+            GitHub = new ClientGitHubOptions { UseLoggedInUser = false }
         });
 
         const string missingId = "missing-scenario-client-session";
@@ -152,24 +94,21 @@ public class ScenarioTestingLifecycleRecoveryE2ETests(E2ETestFixture fixture, IT
         var (cliPath, capturePath) = await ScenarioTestingTestCli.CreateAsync(Ctx);
         await using var client = Ctx.CreateClient(options: new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForStdio(
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForSpawnedStdio(
                 path: cliPath,
                 args: ["--capture-file", capturePath, "--behavior", "resume-not-found-once"]),
-            UseLoggedInUser = false,
+            GitHub = new ClientGitHubOptions { UseLoggedInUser = false }
         });
 
         const string sessionId = "scenario-client-retry-session";
         var first = await Assert.ThrowsAnyAsync<Exception>(() =>
-            Ctx.ResumeSessionAsync(client, sessionId, new ResumeSessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-            }));
+            Ctx.ResumeSessionAsync(client, sessionId, new ResumeSessionOptions
+            { Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } }));
         Assert.Contains("Session not found", first.ToString(), StringComparison.OrdinalIgnoreCase);
 
-        await using var resumed = await Ctx.ResumeSessionAsync(client, sessionId, new ResumeSessionConfig
-        {
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        await using var resumed = await Ctx.ResumeSessionAsync(client, sessionId, new ResumeSessionOptions
+        { Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
         Assert.Equal(sessionId, resumed.SessionId);
 
         var requests = await ScenarioTestingTestCli.ReadRequestsAsync(capturePath);

@@ -38,7 +38,7 @@ impl Peer {
             reply,
         });
         let sender = sink.clone();
-        let (notification_tx, _) = broadcast::channel(16);
+        let (notification_tx, _) = mpsc::unbounded_channel();
         let (request_tx, _) = mpsc::unbounded_channel();
         let rpc = JsonRpcClient::new_with_host_notifications(
             MessageWriter::Synchronous(Arc::new(move |frame| {
@@ -83,7 +83,9 @@ impl Peer {
                 Ok(())
             })),
             reader,
-            notification_tx,
+            Box::new(move |notification| {
+                let _ = notification_tx.send(notification);
+            }),
             request_tx,
             None,
         );
@@ -120,6 +122,33 @@ impl Drop for Peer {
 }
 
 #[tokio::test]
+async fn typed_request_future_is_small_lazy_and_cancel_safe() {
+    let peer = Peer::new(false);
+    let request = peer.rpc.send_raw_request("session.sendAndWait", None);
+    let frame_bytes = std::mem::size_of_val(&request);
+    assert!(
+        frame_bytes <= 128,
+        "typed RPC callers must not embed the transport state machine: {frame_bytes} bytes"
+    );
+    assert!(peer.sink.frames.lock().is_empty());
+    assert!(peer.rpc.pending_requests.read().is_empty());
+    assert_eq!(peer.rpc.raw_requests.load(Ordering::Relaxed), 0);
+    drop(request);
+    assert!(peer.sink.frames.lock().is_empty());
+
+    let mut request = Box::pin(peer.rpc.send_raw_request("session.sendAndWait", None));
+    assert!(futures_util::poll!(&mut request).is_pending());
+    assert_eq!(peer.sink.frames.lock()[0]["method"], "session.sendAndWait");
+    assert_eq!(peer.rpc.pending_requests.read().len(), 1);
+    assert_eq!(peer.rpc.raw_requests.load(Ordering::Relaxed), 1);
+    drop(request);
+    assert!(peer.rpc.pending_requests.read().is_empty());
+    assert_eq!(peer.rpc.raw_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(peer.sink.frames.lock()[1]["method"], "$/cancelRequest");
+    peer.finish().await;
+}
+
+#[tokio::test]
 async fn initiation_submits_before_return_and_unpolled_drop_removes_registration() {
     let peer = Peer::new(false);
     let pending = peer
@@ -141,49 +170,183 @@ async fn initiation_submits_before_return_and_unpolled_drop_removes_registration
 }
 
 #[tokio::test]
-async fn unpolled_send_and_wait_drop_cancels_only_its_completion_wait() {
-    let peer = Peer::new(false);
-    let pending = peer
-        .rpc
-        .begin_request_with_inline_callback("session.sendAndWait", None, None)
-        .unwrap();
-    let request_id = peer.sink.frames.lock()[0]["id"].clone();
-    drop(pending);
+async fn unpolled_cancellable_request_drop_notifies_the_peer() {
+    for (method, params) in [
+        ("ahp.connections.attachSession", None),
+        ("host.transports.start", None),
+        ("session.sendAndWait", None),
+        ("session.featureFlags.read", None),
+        ("session.remote.reattach", None),
+        ("session.remote.readProjection", None),
+        ("session.remote.sendWithAdmission", None),
+        ("feedback.upload.read", None),
+        ("localModels.watch", Some(json!({"afterRevision": 1}))),
+        ("taskAnalytics.classifyTrajectory", None),
+        ("session.resume", None),
+        ("host.telemetry.prepare", Some(json!({}))),
+    ] {
+        let peer = Peer::new(false);
+        let pending = peer
+            .rpc
+            .begin_request_with_inline_callback(method, params, None)
+            .unwrap();
+        let request_id = peer.sink.frames.lock()[0]["id"].clone();
+        drop(pending);
 
+        assert!(peer.rpc.pending_requests.read().is_empty());
+        let frames = peer.sink.frames.lock().clone();
+        assert_eq!(frames.len(), 2, "{method}");
+        assert_eq!(frames[0]["method"], method);
+        assert_eq!(frames[1]["method"], "$/cancelRequest");
+        assert_eq!(frames[1]["params"], json!({"id": request_id}));
+        assert!(frames[1].get("id").is_none());
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn cancellation_preserves_a_racing_transport_start_response() {
+    let peer = Peer::new(false);
+    let (cancel, cancelled) = oneshot::channel();
+    let mut request = Box::pin(peer.rpc.send_request_with_cancellation(
+        "host.transports.start",
+        json!({"protocol": "json-rpc", "transport": "tcp"}),
+        async { cancelled.await.unwrap() },
+    ));
+    assert!(futures_util::poll!(&mut request).is_pending());
+    let request_id = peer.sink.frames.lock()[0]["id"].as_u64().unwrap();
+    cancel.send(()).unwrap();
+    assert!(futures_util::poll!(&mut request).is_pending());
+    assert_eq!(peer.sink.frames.lock()[1]["method"], "$/cancelRequest");
+    assert_eq!(
+        peer.sink.frames.lock()[1]["params"],
+        json!({"id": request_id})
+    );
+    assert!(peer.rpc.pending_requests.read().contains_key(&request_id));
+    peer.sink
+        .replies
+        .send(
+            encode_frame(&JsonRpcResponse {
+                jsonrpc: "2.0".to_owned(),
+                id: request_id,
+                result: Some(json!({"transportId": "committed-listener"})),
+                error: None,
+            })
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
+        )
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), &mut request)
+        .await
+        .expect("cancellation must retain the terminal response")
+        .unwrap();
+    assert_eq!(
+        response.result,
+        Some(json!({"transportId": "committed-listener"}))
+    );
+    drop(request);
     assert!(peer.rpc.pending_requests.read().is_empty());
-    let frames = peer.sink.frames.lock().clone();
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0]["method"], "session.sendAndWait");
-    assert_eq!(frames[1]["method"], "$/cancelRequest");
-    assert_eq!(frames[1]["params"], json!({"id": request_id}));
-    assert!(frames[1].get("id").is_none());
+    assert_eq!(peer.sink.frames.lock().len(), 2);
     peer.finish().await;
 }
 
 #[tokio::test]
-async fn delivered_send_and_wait_reply_is_not_cancelled_by_unpolled_drop() {
-    let peer = Peer::new(true);
-    let (observed, callback) = oneshot::channel();
-    let pending = peer
-        .rpc
-        .begin_request_with_inline_callback(
-            "session.sendAndWait",
+async fn dropped_feature_flag_request_cancels_only_its_admitted_wait() {
+    for (method, params) in [
+        (
+            "session.featureFlags.read",
+            json!({"sessionId": "owner", "afterRevision": 0}),
+        ),
+        (
+            "session.featureFlags.read",
+            json!({"sessionId": "owner", "waitForAssignments": true}),
+        ),
+    ] {
+        let peer = Peer::new(false);
+        let unrelated = peer
+            .rpc
+            .begin_request_with_inline_callback("ping", None, None)
+            .unwrap();
+        let mut pending = Box::pin(peer.rpc.send_request_with_inline_callback(
+            method,
+            Some(params),
             None,
-            Some(Box::new(move |_| {
-                observed.send(()).unwrap();
-                Ok(())
-            })),
-        )
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), callback)
-        .await
-        .unwrap()
-        .unwrap();
-    drop(pending);
+        ));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        let request_id = peer.sink.frames.lock()[1]["id"].clone();
+        assert_eq!(peer.rpc.pending_requests.read().len(), 2);
 
-    assert!(peer.rpc.pending_requests.read().is_empty());
-    assert_eq!(peer.sink.frames.lock().len(), 1);
-    peer.finish().await;
+        drop(pending);
+
+        assert_eq!(peer.rpc.pending_requests.read().len(), 1);
+        let frames = peer.sink.frames.lock().clone();
+        assert_eq!(frames.len(), 3, "{method}: {frames:?}");
+        assert_eq!(frames[2]["method"], "$/cancelRequest");
+        assert_eq!(frames[2]["params"], json!({"id": request_id}));
+        assert!(!peer.rpc.connection_closed.is_cancelled());
+        drop(unrelated);
+        assert_eq!(peer.sink.frames.lock().len(), 3);
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn dropped_settings_updates_do_not_send_cancellation() {
+    for settings in [
+        json!({"enabledFeatureFlags": {"CATALOG_SEARCH": true}}),
+        json!({"memory": false}),
+    ] {
+        let peer = Peer::new(false);
+        let pending = peer
+            .rpc
+            .begin_request_with_inline_callback(
+                "session.options.update",
+                Some(json!({"sessionId": "owner", "settings": settings})),
+                None,
+            )
+            .unwrap();
+        drop(pending);
+        assert!(peer.rpc.pending_requests.read().is_empty());
+        assert_eq!(peer.sink.frames.lock().len(), 1, "{settings}");
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn delivered_cancellable_reply_is_not_cancelled_by_unpolled_drop() {
+    for method in [
+        "ahp.connections.attachSession",
+        "session.sendAndWait",
+        "session.featureFlags.read",
+        "session.remote.reattach",
+        "session.remote.readProjection",
+        "session.remote.sendWithAdmission",
+    ] {
+        let peer = Peer::new(true);
+        let (observed, callback) = oneshot::channel();
+        let pending = peer
+            .rpc
+            .begin_request_with_inline_callback(
+                method,
+                None,
+                Some(Box::new(move |_| {
+                    observed.send(()).unwrap();
+                    Ok(())
+                })),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), callback)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(pending);
+
+        assert!(peer.rpc.pending_requests.read().is_empty());
+        assert_eq!(peer.sink.frames.lock().len(), 1, "{method}");
+        peer.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -308,7 +471,7 @@ async fn close_cancels_completion_and_rejects_new_submission() {
 async fn stream_initiation_enqueues_without_polling_completion() {
     let (writer, reader) = tokio::io::duplex(8192);
     let (_peer_writer, client_reader) = tokio::io::duplex(8192);
-    let (notification_tx, _) = broadcast::channel(16);
+    let (notification_tx, _) = mpsc::unbounded_channel();
     let (request_tx, _) = mpsc::unbounded_channel();
     let rpc = JsonRpcClient::new(writer, client_reader, notification_tx, request_tx);
     let pending = rpc
@@ -317,7 +480,7 @@ async fn stream_initiation_enqueues_without_polling_completion() {
     let mut reader = BufReader::new(reader);
     let request = tokio::time::timeout(
         Duration::from_secs(5),
-        JsonRpcClient::read_message(&mut reader),
+        JsonRpcClient::read_message(&mut reader, &rpc.pending_requests, &rpc.raw_requests),
     )
     .await
     .unwrap()
@@ -335,8 +498,13 @@ async fn stream_initiation_enqueues_without_polling_completion() {
 async fn unpolled_public_completion_cleans_up_without_retracting_stream_frame() {
     let (writer, reader) = tokio::io::duplex(8192);
     let (_peer_writer, client_reader) = tokio::io::duplex(8192);
-    let client =
-        crate::Client::from_streams(client_reader, writer, std::path::PathBuf::from(".")).unwrap();
+    let client = crate::Client::from_streams(
+        crate::ClientMode::CodingAgent,
+        client_reader,
+        writer,
+        std::path::PathBuf::from("."),
+    )
+    .unwrap();
     let pending = client.begin_call("accepted", None).unwrap();
     assert_eq!(client.inner.rpc.pending_requests.read().len(), 1);
     drop(pending);
@@ -345,7 +513,11 @@ async fn unpolled_public_completion_cleans_up_without_retracting_stream_frame() 
     let mut reader = BufReader::new(reader);
     let request = tokio::time::timeout(
         Duration::from_secs(5),
-        JsonRpcClient::read_message(&mut reader),
+        JsonRpcClient::read_message(
+            &mut reader,
+            &client.inner.rpc.pending_requests,
+            &client.inner.rpc.raw_requests,
+        ),
     )
     .await
     .unwrap()

@@ -2,12 +2,13 @@
 
 import asyncio
 import io
-import os
 import signal
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import pytest
 
@@ -21,6 +22,8 @@ from e2e.timeout_diagnostics import (
     add_timeout_diagnostics,
 )
 
+pytest_plugins = ["pytester"]
+
 
 @pytest.mark.parametrize("blocked_write", [False, True])
 async def test_timeout_report_identifies_pending_rpc_without_payloads(
@@ -31,7 +34,7 @@ async def test_timeout_report_identifies_pending_rpc_without_payloads(
     sent = asyncio.Event()
     release_write = asyncio.Event()
 
-    async def send_message(message):
+    async def send_message(message, **_kwargs):
         sent.set()
         if blocked_write:
             await release_write.wait()
@@ -131,17 +134,7 @@ async def test_teardown_dump_follows_async_generator_and_disconnect_lock(monkeyp
         await generator.aclose()
 
 
-@pytest.mark.parametrize("error", [None, AssertionError("ordinary failure")])
-def test_non_timeout_does_not_collect_diagnostics(error):
-    item = SimpleNamespace()
-    call = SimpleNamespace(excinfo=None if error is None else SimpleNamespace(value=error))
-    report = SimpleNamespace(failed=error is not None, sections=[])
-    add_timeout_diagnostics(item, call, report)
-    assert report.sections == []
-
-
-@pytest.mark.parametrize("process_id", [None, 12345])
-def test_native_sample_is_bounded_and_targets_requested_process(tmp_path, monkeypatch, process_id):
+def test_native_sample_is_bounded_and_targets_requested_process(tmp_path, monkeypatch):
     calls = []
 
     def run(args, **kwargs):
@@ -151,10 +144,9 @@ def test_native_sample_is_bounded_and_targets_requested_process(tmp_path, monkey
     monkeypatch.setattr(subprocess, "run", run)
     path = tmp_path / "native.sample.txt"
     output = io.StringIO()
-    _sample_native_threads(path, output, process_id)
+    _sample_native_threads(path, output, 12345)
     args, options = calls[0]
-    expected_pid = os.getpid() if process_id is None else process_id
-    assert args == ["sample", str(expected_pid), "1", "-file", str(path)]
+    assert args == ["sample", "12345", "1", "-file", str(path)]
     assert options["timeout"] == 10
     assert "Native sample exit=0" in output.getvalue()
 
@@ -168,7 +160,9 @@ async def test_timeout_samples_owned_cli_from_pending_test_frame(tmp_path, monke
         config=SimpleNamespace(rootpath=tmp_path),
         funcargs={"ctx": SimpleNamespace(_client=context_client)},
     )
-    owner = CopilotClient(connection=RuntimeConnection.for_stdio(path=sys.executable))
+    owner = CopilotClient(
+        mode="coding-agent", runtime=RuntimeConnection.for_spawned_stdio(path=sys.executable)
+    )
     process = subprocess.Popen(
         [sys.executable, "-c", "import sys; sys.stdin.read()"],
         stdin=subprocess.PIPE,
@@ -274,20 +268,34 @@ async def test_signal_snapshot_precedes_task_cleanup_and_keeps_original_failure(
     assert not item.stash
 
 
-@pytest.mark.parametrize("phase", ["call", "teardown"] if hasattr(signal, "SIGALRM") else ["call"])
-def test_timeout_report_survives_xdist_without_stdout_capture(tmp_path, phase):
+@pytest.mark.parametrize("phase", ["call"])
+def test_timeout_report_survives_xdist_without_stdout_capture(pytester, monkeypatch, phase):
+    tmp_path = pytester.path
+    retained_artifact = (
+        Path(__file__).parent / ".pytest-diagnostics" / f"xdist-{uuid.uuid4().hex}.txt"
+    )
     # Deliver the real POSIX signal at a safe loop boundary, not during callback
     # queue mutation. Windows emulates the exception because thread timeouts exit.
     (tmp_path / "conftest.py").write_text(
-        """
+        f"""
+import sys
+from pathlib import Path
 import pytest
+
+sys.path.insert(0, {str(Path(__file__).parent.resolve())!r})
 from e2e.timeout_diagnostics import add_timeout_diagnostics
 from e2e.timeout_diagnostics import pytest_timeout_set_timer as pytest_timeout_set_timer
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
-    add_timeout_diagnostics(item, call, outcome.get_result())
+    report = outcome.get_result()
+    add_timeout_diagnostics(item, call, report)
+    for heading, text in report.sections:
+        if heading == "Async timeout diagnostics":
+            artifact = Path({str(retained_artifact)!r})
+            artifact.parent.mkdir(exist_ok=True)
+            artifact.write_text(text, encoding="utf-8")
 """,
         encoding="utf-8",
     )
@@ -339,36 +347,42 @@ def test_stalled(runner, cleanup):
     )
     with (tmp_path / "test_stalled.py").open("a", encoding="utf-8") as source:
         source.write(f"\nPHASE = {phase!r}\n")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).parent.resolve())
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-v",
-            "-s",
-            "-n",
-            "1",
-            "--dist=loadfile",
-            "--basetemp",
-            str(tmp_path / "workers"),
-            "--rootdir",
-            str(tmp_path),
-            str(tmp_path / "test_stalled.py"),
-        ],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parent.resolve()))
+    # This fixture owns its asyncio.Runner; unrelated plugins add startup and shutdown work.
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    # Reuse this worker as the controller; pytester isolates the inner session,
+    # and xdist/execnet owns its worker. The suite watchdog still bounds a hang.
+    result = pytester.runpytest_inprocess(
+        "-p",
+        "xdist.plugin",
+        "-p",
+        "pytest_timeout",
+        "-v",
+        "-s",
+        "-n",
+        "1",
+        "--dist=loadfile",
+        "--junitxml",
+        str(retained_artifact.with_suffix(".xml")),
+        "--basetemp",
+        str(tmp_path / "workers"),
+        "--rootdir",
+        str(tmp_path),
+        str(tmp_path / "test_stalled.py"),
     )
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert ("1 failed" if phase == "call" else "1 error") in result.stdout
-    assert "Async timeout diagnostics" in result.stdout
-    assert f"Phase: {phase}" in result.stdout
-    assert "stalled_rpc" in result.stdout
-    assert "awaiting FutureIter" in result.stdout
+    stdout = result.stdout.str()
+    assert result.ret == pytest.ExitCode.TESTS_FAILED, stdout + result.stderr.str()
+    assert ("1 failed" if phase == "call" else "1 error") in stdout
+    assert "Async timeout diagnostics" in stdout
+    assert f"Phase: {phase}" in stdout
+    assert "stalled_rpc" in stdout
+    assert "awaiting FutureIter" in stdout
     (artifact,) = (tmp_path / ".pytest-diagnostics").glob("*.txt")
     assert "stalled_rpc" in artifact.read_text(encoding="utf-8")
+    assert retained_artifact.read_text(encoding="utf-8") == artifact.read_text(encoding="utf-8")
+    assert (
+        ElementTree.parse(retained_artifact.with_suffix(".xml")).find(
+            ".//testcase[@name='test_stalled']/failure"
+        )
+        is not None
+    )

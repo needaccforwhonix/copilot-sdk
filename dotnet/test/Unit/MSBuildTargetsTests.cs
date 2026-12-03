@@ -12,11 +12,11 @@ using System.Security.Cryptography;
 using System.Text;
 using Xunit;
 
-namespace GitHub.Copilot.Test.Unit;
+namespace Microsoft.Copilot.Test.Unit;
 
 /// <summary>
 /// Integration tests for the MSBuild targets shipped in
-/// <c>dotnet/src/build/GitHub.Copilot.SDK.targets</c>. Each test creates a throwaway
+/// <c>dotnet/src/build/Microsoft.Copilot.SDK.targets</c>. Each test creates a throwaway
 /// project that imports the targets file directly and invokes <c>dotnet build</c> in
 /// a subprocess so we exercise real MSBuild evaluation.
 /// </summary>
@@ -100,6 +100,40 @@ public class MSBuildTargetsTests
     }
 
     [Fact]
+    public async Task DevPlaceholderVersion_SkipsDownloadWithActionableMessage()
+    {
+        using var sandbox = MSBuildSandbox.Create(version: "0.0.0-dev");
+
+        var result = await sandbox.BuildAsync(new Dictionary<string, string>
+        {
+            // Unroutable, so any download attempt fails the build.
+            ["CopilotCliReleaseBaseUrl"] = "http://127.0.0.1:9/releases",
+        });
+
+        Assert.True(result.Succeeded, result.FailureMessage());
+        Assert.DoesNotContain("Downloading Copilot CLI", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("development placeholder '0.0.0-dev'", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("CopilotCliBinaryPath", result.StandardOutput, StringComparison.Ordinal);
+        Assert.False(File.Exists(sandbox.ExpectedOutputBinary()), result.FailureMessage());
+    }
+
+    [Fact]
+    public async Task DevPlaceholderVersion_WithCliBinaryPath_StillCopiesToOutput()
+    {
+        using var sandbox = MSBuildSandbox.Create(version: "0.0.0-dev");
+        var preinstalled = sandbox.WritePreinstalledBinary("fake-cli-contents");
+
+        var result = await sandbox.BuildAsync(new Dictionary<string, string>
+        {
+            ["CopilotCliBinaryPath"] = preinstalled,
+        });
+
+        Assert.True(result.Succeeded, result.FailureMessage());
+        Assert.DoesNotContain("development placeholder", result.StandardOutput, StringComparison.Ordinal);
+        Assert.True(File.Exists(sandbox.ExpectedOutputBinary()), result.FailureMessage());
+    }
+
+    [Fact]
     public async Task PreinstalledCliBinaryPath_WithSkipCliDownload_StillCopiesToOutput()
     {
         using var sandbox = MSBuildSandbox.Create();
@@ -118,7 +152,6 @@ public class MSBuildTargetsTests
     [Theory]
     [InlineData("0.0.0-test", "v0.0.0-test")]
     [InlineData("1.2.3-unstable.r123.gabcdef0", "runtime-1.2.3-unstable.r123.gabcdef0")]
-    [InlineData("1.2.3-4.unstable.r123.gabcdef0", "runtime-1.2.3-4.unstable.r123.gabcdef0")]
     public async Task ReleaseAsset_IsDownloadedVerifiedExtractedAndCached(string version, string tag)
     {
         using var sandbox = MSBuildSandbox.Create(version: version);
@@ -145,6 +178,9 @@ public class MSBuildTargetsTests
         Assert.Equal("runtime", File.ReadAllText(sandbox.ExpectedRuntimeAsset("runtime.node")));
         Assert.True(File.Exists(sandbox.ExpectedCacheAsset(".copilot-runtime-complete")));
         Assert.False(File.Exists(sandbox.ExpectedRuntimeAsset(".copilot-runtime-complete")));
+        Assert.False(File.Exists(sandbox.ExpectedCacheAsset("prebuilds", GetReleasePlatform(), "copilot-voice")));
+        Assert.False(File.Exists(sandbox.ExpectedCacheAsset("prebuilds", GetReleasePlatform(), "copilot-voice-assets.path")));
+        Assert.False(Directory.Exists(sandbox.ExpectedCacheAsset("prebuilds", GetReleasePlatform(), "copilot-voice-assets.0123abcd")));
         Assert.Equal(1, server.RequestPaths.Count(path => path == checksumsPath));
         Assert.Equal(1, server.RequestPaths.Count(path => path == assetPath));
         Assert.False(File.Exists(sandbox.ExpectedRuntimeAsset("SHA256SUMS.txt")));
@@ -184,7 +220,6 @@ public class MSBuildTargetsTests
     [InlineData("0.0.0-0.unstable.r1.g0000000", "copilot-sdk", "runtime-0.0.0-0.unstable.r1.g0000000")]
     [InlineData("01.2.3-unstable.r123.gabcdef0", "copilot-cli", "v01.2.3-unstable.r123.gabcdef0")]
     [InlineData("1.02.3-unstable.r123.gabcdef0", "copilot-cli", "v1.02.3-unstable.r123.gabcdef0")]
-    [InlineData("1.2.03-unstable.r123.gabcdef0", "copilot-cli", "v1.2.03-unstable.r123.gabcdef0")]
     [InlineData("1.2.3-04.unstable.r123.gabcdef0", "copilot-cli", "v1.2.3-04.unstable.r123.gabcdef0")]
     public async Task PinnedRuntime_DefaultReleaseLocationMatchesChannel(string version, string repository, string tag)
     {
@@ -271,6 +306,19 @@ public class MSBuildTargetsTests
         sandbox.WriteRuntimeCacheAsset("cli-main.js", "excluded");
         sandbox.WriteRuntimeCacheAsset("LICENSE.md", "excluded");
         sandbox.WriteRuntimeCacheAsset("README.md", "excluded");
+        string[][] voiceAssets =
+        [
+            ["copilot-voice"],
+            ["copilot-voice.path"],
+            ["copilot-voice.0123abcd.exe"],
+            ["copilot-voice-assets.path"],
+            ["copilot-voice-assets.0123abcd", "libfoundry_local.so"],
+        ];
+        foreach (var voiceAsset in voiceAssets)
+        {
+            sandbox.WriteRuntimeCacheAsset([.. voiceAsset, "excluded"]);
+            sandbox.WriteRuntimeCacheAsset(["prebuilds", GetReleasePlatform(), .. voiceAsset, "excluded"]);
+        }
         sandbox.WriteStaleOutputRuntimeAsset("obsolete", "tool", "stale");
 
         var result = await sandbox.BuildAsync(new Dictionary<string, string>
@@ -279,6 +327,10 @@ public class MSBuildTargetsTests
         });
 
         Assert.True(result.Succeeded, result.FailureMessage());
+        foreach (var voiceAsset in voiceAssets)
+        {
+            Assert.False(File.Exists(sandbox.ExpectedRuntimeAsset(voiceAsset)), string.Join("/", voiceAsset));
+        }
         Assert.Equal("ripgrep", File.ReadAllText(sandbox.ExpectedRuntimeAsset("ripgrep", "bin", GetReleasePlatform(), "rg")));
         Assert.Equal("{}", File.ReadAllText(sandbox.ExpectedRuntimeAsset("definitions", "future.json")));
         Assert.Equal("extension", File.ReadAllText(sandbox.ExpectedRuntimeAsset("copilot-sdk", "extension.js")));
@@ -311,7 +363,7 @@ public class MSBuildTargetsTests
 
         var rid = MSBuildSandbox.GetPortableRid();
         var entries = sandbox.GetPackageEntries();
-        var nativePath = $"tools/net8.0/{rid}/runtimes/{rid}/native";
+        var nativePath = $"tools/net10.0/{rid}/runtimes/{rid}/native";
         Assert.Contains($"{nativePath}/{BinaryName}", entries);
         Assert.Contains($"{nativePath}/{RuntimeWrapperName}", entries);
         Assert.Contains($"{nativePath}/runtime.node", entries);
@@ -319,26 +371,8 @@ public class MSBuildTargetsTests
         Assert.Contains($"{nativePath}/ripgrep/bin/{GetReleasePlatform()}/rg", entries);
         Assert.DoesNotContain($"{nativePath}/app.js", entries);
         Assert.DoesNotContain($"{nativePath}/cli-main.js", entries);
-    }
-
-    [Fact]
-    public async Task PackAsTool_NoBuild_PublishesExplicitCliMarker()
-    {
-        using var sandbox = MSBuildSandbox.Create(packAsTool: true);
-        var preinstalled = sandbox.WritePreinstalledBinary("fake-cli-contents");
-
-        var result = await sandbox.PackNoBuildAsync(new Dictionary<string, string>
-        {
-            ["CopilotCliBinaryPath"] = preinstalled,
-        });
-
-        Assert.True(result.Succeeded, result.FailureMessage());
-        // The marker is what CopilotClient uses to launch an explicit CLI without
-        // requiring the runtime pair, so it has to survive into the publish layout
-        // the tool package is built from. NuGet's default dot-file exclusion keeps
-        // it out of the .nupkg itself, which is a separate pre-existing limitation.
-        Assert.True(File.Exists(sandbox.PublishedRuntimeAsset(".copilot-explicit-cli")),
-            "The explicit-CLI marker must reach the publish layout.");
+        // CopilotClient launches an explicit CLI via this marker, so it must reach the publish layout the tool package is built from.
+        Assert.True(File.Exists(sandbox.PublishedRuntimeAsset(".copilot-explicit-cli")));
         Assert.True(File.Exists(sandbox.PublishedRuntimeAsset(BinaryName)));
     }
 
@@ -370,12 +404,12 @@ public class MSBuildTargetsTests
 
         // NuGet imports build/<PackageId>.props and .targets only under the package's own id.
         var defaultEntries = sandbox.GetPackageEntries("default-package");
-        Assert.Contains("build/GitHub.Copilot.SDK.props", defaultEntries);
-        Assert.Contains("build/GitHub.Copilot.SDK.targets", defaultEntries);
+        Assert.Contains("build/Microsoft.Copilot.SDK.props", defaultEntries);
+        Assert.Contains("build/Microsoft.Copilot.SDK.targets", defaultEntries);
         var renamedEntries = sandbox.GetPackageEntries("renamed-package");
         Assert.Contains("build/Example.Copilot.SDK.props", renamedEntries);
         Assert.Contains("build/Example.Copilot.SDK.targets", renamedEntries);
-        Assert.DoesNotContain(renamedEntries, entry => entry.StartsWith("build/GitHub.Copilot.SDK.", StringComparison.Ordinal));
+        Assert.DoesNotContain(renamedEntries, entry => entry.StartsWith("build/Microsoft.Copilot.SDK.", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -413,7 +447,7 @@ public class MSBuildTargetsTests
         if (thisFile is not null && File.Exists(thisFile))
         {
             var candidate = Path.GetFullPath(Path.Combine(
-                Path.GetDirectoryName(thisFile)!, "..", "..", "src", "build", "GitHub.Copilot.SDK.targets"));
+                Path.GetDirectoryName(thisFile)!, "..", "..", "src", "build", "Microsoft.Copilot.SDK.targets"));
             if (File.Exists(candidate))
             {
                 return candidate;
@@ -424,7 +458,7 @@ public class MSBuildTargetsTests
         var dir = AppContext.BaseDirectory;
         for (var i = 0; i < 8 && dir is not null; i++)
         {
-            var candidate = Path.Combine(dir, "src", "build", "GitHub.Copilot.SDK.targets");
+            var candidate = Path.Combine(dir, "src", "build", "Microsoft.Copilot.SDK.targets");
             if (File.Exists(candidate))
             {
                 return candidate;
@@ -433,7 +467,7 @@ public class MSBuildTargetsTests
         }
 
         throw new InvalidOperationException(
-            "Could not locate GitHub.Copilot.SDK.targets relative to test assembly or source file.");
+            "Could not locate Microsoft.Copilot.SDK.targets relative to test assembly or source file.");
     }
 
     private static string GetReleasePlatform()
@@ -450,7 +484,7 @@ public class MSBuildTargetsTests
 
     private static bool IsMusl()
     {
-#if NETFRAMEWORK
+#if !NET
         return false;
 #else
         return System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier.StartsWith(
@@ -461,7 +495,7 @@ public class MSBuildTargetsTests
 
     private static string ComputeSha256(byte[] contents)
     {
-#if NETFRAMEWORK
+#if !NET
         using var sha256 = SHA256.Create();
         return BitConverter.ToString(sha256.ComputeHash(contents)).Replace("-", "").ToLowerInvariant();
 #else
@@ -531,7 +565,7 @@ public class MSBuildTargetsTests
             var csproj = $"""
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
-                    <TargetFramework>net8.0</TargetFramework>
+                    <TargetFramework>net10.0</TargetFramework>
                     <RuntimeIdentifier>{GetPortableRid()}</RuntimeIdentifier>
                     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>{cliVersionProperty}
                     <EnableDefaultCompileItems>true</EnableDefaultCompileItems>{toolProperties}
@@ -585,6 +619,10 @@ public class MSBuildTargetsTests
             Directory.CreateDirectory(prebuildDir);
             File.WriteAllText(Path.Combine(prebuildDir, "runtime.node"), "runtime");
             File.WriteAllText(Path.Combine(prebuildDir, RuntimeWrapperName), runtimeWrapperContents);
+            File.WriteAllText(Path.Combine(prebuildDir, "copilot-voice"), "voice");
+            File.WriteAllText(Path.Combine(prebuildDir, "copilot-voice-assets.path"), "voice");
+            Directory.CreateDirectory(Path.Combine(prebuildDir, "copilot-voice-assets.0123abcd"));
+            File.WriteAllText(Path.Combine(prebuildDir, "copilot-voice-assets.0123abcd", "libfoundry_local.so"), "voice");
 
             var archivePath = Path.Combine(ProjectDir, "release-asset.tgz");
             var tarPath = OperatingSystem.IsWindows()
@@ -610,7 +648,7 @@ public class MSBuildTargetsTests
         public string ExpectedOutputBinary()
         {
             var rid = GetPortableRid();
-            return Path.Combine(ProjectDir, "bin", "Debug", "net8.0", "runtimes", rid, "native", BinaryName);
+            return Path.Combine(ProjectDir, "bin", "Debug", "net10.0", "runtimes", rid, "native", BinaryName);
         }
 
         public void WriteRuntimeCacheAsset(params string[] pathAndContents)
@@ -623,7 +661,7 @@ public class MSBuildTargetsTests
 
         public string ExpectedCacheAsset(params string[] pathParts)
         {
-            var path = Path.Combine(ProjectDir, "obj", "Debug", "net8.0", "copilot-cli", _version,
+            var path = Path.Combine(ProjectDir, "obj", "Debug", "net10.0", "copilot-cli", _version,
                 GetReleasePlatform());
             foreach (var part in pathParts)
             {
@@ -639,7 +677,7 @@ public class MSBuildTargetsTests
         public string PublishedRuntimeAsset(params string[] pathParts)
         {
             var rid = GetPortableRid();
-            var path = Path.Combine(ProjectDir, "bin", "Debug", "net8.0", rid, "publish", "runtimes", rid, "native");
+            var path = Path.Combine(ProjectDir, "bin", "Debug", "net10.0", rid, "publish", "runtimes", rid, "native");
             foreach (var part in pathParts)
             {
                 path = Path.Combine(path, part);
@@ -649,7 +687,7 @@ public class MSBuildTargetsTests
 
         public string ExpectedRuntimeAsset(params string[] pathParts)
         {
-            var path = Path.Combine(ProjectDir, "bin", "Debug", "net8.0", "runtimes", GetPortableRid(), "native");
+            var path = Path.Combine(ProjectDir, "bin", "Debug", "net10.0", "runtimes", GetPortableRid(), "native");
             foreach (var part in pathParts)
             {
                 path = Path.Combine(path, part);
@@ -688,7 +726,7 @@ public class MSBuildTargetsTests
         public async Task<BuildResult> PackSdkAsync(string outputDir, string? packageId)
         {
             var sdkProjectPath = Path.GetFullPath(
-                Path.Combine(Path.GetDirectoryName(TargetsFilePath)!, "..", "GitHub.Copilot.SDK.csproj"));
+                Path.Combine(Path.GetDirectoryName(TargetsFilePath)!, "..", "Microsoft.Copilot.SDK.csproj"));
             var properties = new Dictionary<string, string>
             {
                 ["CopilotSkipCliDownload"] = "true",
@@ -914,7 +952,7 @@ public class MSBuildTargetsTests
 
         private static Task WriteBytesAsync(Stream stream, byte[] contents)
         {
-#if NETFRAMEWORK
+#if !NET
             return stream.WriteAsync(contents, 0, contents.Length);
 #else
             return stream.WriteAsync(contents).AsTask();

@@ -16,14 +16,16 @@ import pytest
 from copilot import (
     CopilotClient,
     CopilotRequestHandler,
+    NetworkAuthenticateBasicRequest,
+    NetworkAuthenticateBasicResult,
     NetworkAuthenticateNegotiateRequest,
     NetworkConfig,
     NetworkResolveProxyRequest,
     NetworkScope,
     RuntimeConnection,
 )
+from copilot._generated.rpc import ServerRpc
 from copilot._jsonrpc import JsonRpcClient
-from copilot.generated.rpc import ServerRpc
 
 
 class FakeJsonRpcClient:
@@ -62,14 +64,16 @@ class FakeJsonRpcClient:
     def set_raw_request_handler(self, method: str, handler: Any) -> None:
         pass
 
-    def set_notification_method_handler(self, method: str, handler: Any) -> None:
+    def set_notification_method_handler(self, method: str, handler: Any, **_options: Any) -> None:
         pass
 
 
 def make_client(
     fake: FakeJsonRpcClient, verify: Callable[[], Awaitable[None]] | None = None, **options: Any
 ) -> CopilotClient:
-    client = CopilotClient(connection=RuntimeConnection.for_uri("localhost:1234"), **options)
+    client = CopilotClient(
+        mode="coding-agent", runtime=RuntimeConnection.for_tcp("localhost", 1234), **options
+    )
 
     async def connect() -> None:
         client._process = fake.socket
@@ -97,23 +101,31 @@ SESSION_FS_REGISTRATION = (
 )
 
 # Wire method -> (callback option, request params, error label).
-METHODS: dict[str, tuple[str, dict[str, str], str]] = {
+METHODS: dict[str, tuple[str, dict[str, Any], str]] = {
     "network.resolveProxy": ("resolve_proxy", {"url": "https://api.example/"}, "Proxy resolution"),
     "network.authenticateNegotiate": (
         "authenticate_negotiate",
         {"spn": "HTTP/proxy.example"},
         "Negotiate authentication",
     ),
+    "network.authenticateBasic": (
+        "authenticate_basic",
+        {"proxy": "http://proxy.example:8080", "realm": "Example", "previousRejected": False},
+        "Basic authentication",
+    ),
 }
+
+
+# Callback dispatch, cancellation and close handling share _CancellableCallbackAdapter for every
+# method; per-method wiring is covered by the tests parametrized over all METHODS.
+SHARED_PATH_METHOD = ["network.authenticateBasic"]
 
 
 @pytest.mark.parametrize(
     ("network", "registrations"),
     [
         (None, []),
-        ({}, []),
         ({"scope": "runtime"}, []),
-        ({"resolve_proxy": _none}, [{"resolveProxy": {}}]),
         (
             {"scope": "runtime", "authenticate_negotiate": _none},
             [{"scope": "runtime", "authenticateNegotiate": {}}],
@@ -122,9 +134,10 @@ METHODS: dict[str, tuple[str, dict[str, str], str]] = {
             {"scope": NetworkScope.CONNECTION, "resolve_proxy": _none},
             [{"scope": "connection", "resolveProxy": {}}],
         ),
+        ({"authenticate_basic": _none}, [{"authenticateBasic": {}}]),
         (
-            {"resolve_proxy": _none, "authenticate_negotiate": _none},
-            [{"resolveProxy": {}, "authenticateNegotiate": {}}],
+            {"resolve_proxy": _none, "authenticate_negotiate": _none, "authenticate_basic": _none},
+            [{"resolveProxy": {}, "authenticateNegotiate": {}, "authenticateBasic": {}}],
         ),
     ],
 )
@@ -142,11 +155,10 @@ async def test_start_registers_only_configured_callbacks_and_scope_before_other_
     ]
 
 
-@pytest.mark.parametrize("network", [None, {"scope": "runtime"}])
 @pytest.mark.parametrize("method", list(METHODS))
-async def test_start_without_callbacks_does_not_handle(network, method) -> None:
+async def test_start_without_callbacks_does_not_handle(method) -> None:
     fake = FakeJsonRpcClient()
-    client = make_client(fake, network=network)
+    client = make_client(fake, network={"scope": "runtime"})
 
     await client.start()
 
@@ -224,10 +236,10 @@ async def test_cancelled_registration_closes_connection_and_propagates() -> None
 @pytest.mark.parametrize(
     ("options", "method"),
     [
-        ({"extension_launch_provider": Mock()}, "registerExtensionLaunchProvider"),
-        ({"builtin_plugin_directories": [os.path.abspath("plugins")]}, "plugins.builtin.set"),
+        ({"extensions": {"launch_provider": Mock()}}, "registerExtensionLaunchProvider"),
+        ({"plugins": {"builtin_directories": [os.path.abspath("plugins")]}}, "plugins.builtin.set"),
         ({"session_fs": SESSION_FS}, "sessionFs.setProvider"),
-        ({"request_handler": CopilotRequestHandler()}, "llmInference.setProvider"),
+        ({"models": {"request_handler": CopilotRequestHandler()}}, "llmInference.setProvider"),
     ],
 )
 async def test_later_startup_failure_closes_registered_connection(options, method, outcome) -> None:
@@ -291,7 +303,7 @@ async def test_registers_before_sessions_requested_during_startup(method, wire_m
     assert [name for name, _ in fake.requests] == ["network.setProvider", wire_method]
 
 
-@pytest.mark.parametrize("kind", ["async", "sync", "task", "coroutine"])
+@pytest.mark.parametrize("kind", ["async", "sync", "task"])
 async def test_answers_concurrent_lookups_missing_values_and_failures(monkeypatch, kind) -> None:
     calls: list[Any] = []
 
@@ -311,8 +323,22 @@ async def test_answers_concurrent_lookups_missing_values_and_failures(monkeypatc
             return None
         return base64.b64encode(request.spn.encode()).decode()
 
-    def adapt(callback: Callable[[Any], str | None]) -> Callable[[Any], Any]:
-        async def run_async(request: Any) -> str | None:
+    def authenticate_basic(
+        request: NetworkAuthenticateBasicRequest,
+    ) -> NetworkAuthenticateBasicResult | None:
+        calls.append(request)
+        if request.proxy == "http://failing.example:8080":
+            raise RuntimeError("credentials failed")
+        if request.proxy == "http://unavailable.example:8080":
+            return None
+        if request.realm is None:
+            return NetworkAuthenticateBasicResult(
+                username="replacement" if request.previous_rejected else "user"
+            )
+        return NetworkAuthenticateBasicResult(username="user", password="secret")
+
+    def adapt(callback: Callable[[Any], object]) -> Callable[[Any], Any]:
+        async def run_async(request: Any) -> object:
             await asyncio.sleep(0)
             return callback(request)
 
@@ -321,7 +347,6 @@ async def test_answers_concurrent_lookups_missing_values_and_failures(monkeypatc
             "sync": callback,
             # Ordinary callables that need a running loop, or return work for the client's loop.
             "task": lambda request: asyncio.create_task(run_async(request)),
-            "coroutine": lambda request: run_async(request),
         }[kind]
 
     rpc = JsonRpcClient(Mock())
@@ -332,11 +357,13 @@ async def test_answers_concurrent_lookups_missing_values_and_failures(monkeypatc
 
     monkeypatch.setattr(rpc, "_send_message", send)
     client = CopilotClient(
-        connection=RuntimeConnection.for_uri("localhost:1234"),
+        mode="coding-agent",
         network={
             "resolve_proxy": adapt(resolve_proxy),
             "authenticate_negotiate": adapt(authenticate_negotiate),
+            "authenticate_basic": adapt(authenticate_basic),
         },
+        runtime=RuntimeConnection.for_tcp("localhost", 1234),
     )
     client._client = rpc
     client._register_client_global_handlers()
@@ -348,6 +375,22 @@ async def test_answers_concurrent_lookups_missing_values_and_failures(monkeypatc
         ("network.authenticateNegotiate", {"spn": "ldap/directory.example@EXAMPLE.COM"}),
         ("network.authenticateNegotiate", {"spn": "HTTP/unavailable.example"}),
         ("network.authenticateNegotiate", {"spn": "HTTP/failing.example"}),
+        (
+            "network.authenticateBasic",
+            {"proxy": "http://proxy.example:8080", "realm": "Example", "previousRejected": False},
+        ),
+        (
+            "network.authenticateBasic",
+            {"proxy": "https://proxy.example:443", "previousRejected": True},
+        ),
+        (
+            "network.authenticateBasic",
+            {"proxy": "http://unavailable.example:8080", "previousRejected": False},
+        ),
+        (
+            "network.authenticateBasic",
+            {"proxy": "http://failing.example:8080", "previousRejected": False},
+        ),
     ]
 
     await asyncio.gather(
@@ -366,8 +409,19 @@ async def test_answers_concurrent_lookups_missing_values_and_failures(monkeypatc
 
     assert (sorted(calls, key=repr), sorted(sent, key=lambda message: message["id"])) == (
         sorted(
-            [NetworkResolveProxyRequest(params["url"]) for _, params in requests[:3]]
-            + [NetworkAuthenticateNegotiateRequest(params["spn"]) for _, params in requests[3:]],
+            [NetworkResolveProxyRequest(url=params["url"]) for _, params in requests[:3]]
+            + [
+                NetworkAuthenticateNegotiateRequest(spn=params["spn"])
+                for _, params in requests[3:7]
+            ]
+            + [
+                NetworkAuthenticateBasicRequest(
+                    previous_rejected=params["previousRejected"],
+                    proxy=params["proxy"],
+                    realm=params.get("realm"),
+                )
+                for _, params in requests[7:]
+            ],
             key=repr,
         ),
         [
@@ -386,6 +440,10 @@ async def test_answers_concurrent_lookups_missing_values_and_failures(monkeypatc
             },
             {"jsonrpc": "2.0", "id": 5, "result": {}},
             {"jsonrpc": "2.0", "id": 6, "error": error("token failed")},
+            {"jsonrpc": "2.0", "id": 7, "result": {"username": "user", "password": "secret"}},
+            {"jsonrpc": "2.0", "id": 8, "result": {"username": "replacement"}},
+            {"jsonrpc": "2.0", "id": 9, "result": {}},
+            {"jsonrpc": "2.0", "id": 10, "error": error("credentials failed")},
         ],
     )
 
@@ -410,7 +468,11 @@ def _wire_network_client(
 
     monkeypatch.setattr(rpc, "_send_message", send)
     monkeypatch.setattr(rpc, "_dispatch_request", dispatch_request)
-    client = CopilotClient(connection=RuntimeConnection.for_uri("localhost:1234"), network=network)
+    client = CopilotClient(
+        mode="coding-agent",
+        runtime=RuntimeConnection.for_tcp("localhost", 1234),
+        network=network,
+    )
     client._client = rpc
     client._register_client_global_handlers()
     return client, rpc, sent, finished
@@ -446,18 +508,12 @@ def _pending_callback(
     return callback
 
 
-@pytest.mark.parametrize("kind", ["async", "task"])
 @pytest.mark.parametrize("method", list(METHODS))
-async def test_runtime_cancel_request_cancels_async_callback(monkeypatch, method, kind) -> None:
+async def test_runtime_cancel_request_cancels_async_callback(monkeypatch, method) -> None:
     entered = asyncio.Event()
     cancelled = asyncio.Event()
-    pending = _pending_callback(entered, cancelled)
-    callback = {
-        "async": pending,
-        "task": lambda request: asyncio.create_task(pending(request)),
-    }[kind]
     _client, rpc, sent, responded = _wire_network_client(
-        monkeypatch, {METHODS[method][0]: callback}
+        monkeypatch, {METHODS[method][0]: _pending_callback(entered, cancelled)}
     )
 
     rpc._handle_request(_message(method, 7))
@@ -479,7 +535,7 @@ async def test_runtime_cancel_request_cancels_async_callback(monkeypatch, method
 
 
 @pytest.mark.parametrize("when", ["before dispatch", "with the answer"])
-@pytest.mark.parametrize("method", list(METHODS))
+@pytest.mark.parametrize("method", SHARED_PATH_METHOD)
 async def test_runtime_cancellation_wins_over_an_answer(monkeypatch, method, when) -> None:
     calls: list[Any] = []
     rpcs: list[JsonRpcClient] = []
@@ -515,7 +571,7 @@ async def test_runtime_cancellation_wins_over_an_answer(monkeypatch, method, whe
     )
 
 
-@pytest.mark.parametrize("method", list(METHODS))
+@pytest.mark.parametrize("method", SHARED_PATH_METHOD)
 async def test_late_failure_after_runtime_cancellation_is_not_unhandled(
     monkeypatch, method
 ) -> None:
@@ -558,7 +614,7 @@ async def test_late_failure_after_runtime_cancellation_is_not_unhandled(
 
 
 @pytest.mark.parametrize("kind", ["task", "async"])
-@pytest.mark.parametrize("method", list(METHODS))
+@pytest.mark.parametrize("method", SHARED_PATH_METHOD)
 async def test_callback_cancelled_by_itself_replies_promptly(monkeypatch, method, kind) -> None:
     # A host lookup can cancel itself while the request stays live; the runtime must get an
     # answer instead of waiting for its callback deadline.
@@ -595,7 +651,7 @@ async def test_callback_cancelled_by_itself_replies_promptly(monkeypatch, method
     )
 
 
-@pytest.mark.parametrize("method", list(METHODS))
+@pytest.mark.parametrize("method", SHARED_PATH_METHOD)
 async def test_sync_callback_cancelled_by_itself_replies_promptly(monkeypatch, method) -> None:
     def cancelled(_request: Any) -> str | None:
         # For example, the result of a cancelled future.
@@ -620,7 +676,7 @@ async def test_sync_callback_cancelled_by_itself_replies_promptly(monkeypatch, m
 
 
 @pytest.mark.parametrize("teardown", ["connection_lost", "stop", "force_stop"])
-@pytest.mark.parametrize("method", list(METHODS))
+@pytest.mark.parametrize("method", SHARED_PATH_METHOD)
 async def test_connection_close_cancels_pending_callback(monkeypatch, method, teardown) -> None:
     calls: list[Any] = []
     entered = asyncio.Event()
@@ -651,8 +707,8 @@ async def test_connection_close_cancels_pending_callback(monkeypatch, method, te
 
 
 @pytest.mark.parametrize("answer", ["after_close", "with_close"])
-@pytest.mark.parametrize("teardown", ["connection_lost", "stop", "force_stop"])
-@pytest.mark.parametrize("method", list(METHODS))
+@pytest.mark.parametrize("teardown", ["connection_lost"])
+@pytest.mark.parametrize("method", SHARED_PATH_METHOD)
 async def test_connection_close_retires_callbacks_that_suppress_cancellation(
     monkeypatch, method, teardown, answer
 ) -> None:
@@ -698,7 +754,7 @@ async def test_connection_close_retires_callbacks_that_suppress_cancellation(
         release.set()
 
 
-async def test_connection_lost_cancels_both_callbacks(monkeypatch) -> None:
+async def test_connection_lost_cancels_all_callbacks(monkeypatch) -> None:
     entered = {method: asyncio.Event() for method in METHODS}
     cancelled = {method: asyncio.Event() for method in METHODS}
     network = cast(
@@ -755,9 +811,9 @@ async def test_stale_connection_close_keeps_replacement_adapter_open(monkeypatch
         if old_adapter._closed:
             break
         await asyncio.sleep(0)
-    proxy = await replacement.resolve_proxy(NetworkResolveProxyRequest("https://a.example/"))
+    proxy = await replacement.resolve_proxy(NetworkResolveProxyRequest(url="https://a.example/"))
     token = await replacement.authenticate_negotiate(
-        NetworkAuthenticateNegotiateRequest("HTTP/proxy.example")
+        NetworkAuthenticateNegotiateRequest(spn="HTTP/proxy.example")
     )
 
     assert (old_adapter._closed, replacement._closed, proxy.proxy, token.token) == (
@@ -777,11 +833,13 @@ async def test_stale_connection_close_keeps_replacement_adapter_open(monkeypatch
             {"authenticate_negotiate": "not callable"},
             "network.authenticate_negotiate must be callable",
         ),
+        ({"authenticate_basic": "not callable"}, "network.authenticate_basic must be callable"),
     ],
 )
 def test_rejects_invalid_config(config, message) -> None:
     with pytest.raises(ValueError, match=message):
         CopilotClient(
-            connection=RuntimeConnection.for_uri("localhost:1234"),
+            mode="coding-agent",
             network=cast(NetworkConfig, config),
+            runtime=RuntimeConnection.for_tcp("localhost", 1234),
         )

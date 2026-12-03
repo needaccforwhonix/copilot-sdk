@@ -16,12 +16,13 @@ from pathlib import Path
 from typing import Any
 
 from copilot import CopilotClient, CopilotSession, RuntimeConnection
-from copilot.client import _InternalTestOptions
+from copilot._ffi_runtime_host import resolve_library_path
+from copilot.client import ChildProcessRuntimeConnection, _InternalTestOptions
 
 from .proxy import CapiProxy
 
 
-def _prepare_pinned_cli(repo_root: Path) -> str:
+def _prepare_checkout_cli(repo_root: Path) -> str:
     npm = "npm.cmd" if os.name == "nt" else "npm"
     result = subprocess.run(
         [npm, "run", "--silent", "prepare:runtime", "--", "--print-path"],
@@ -33,28 +34,27 @@ def _prepare_pinned_cli(repo_root: Path) -> str:
     output = result.stdout.strip()
     if result.returncode != 0 or not output:
         detail = result.stderr.strip() or output or f"exit code {result.returncode}"
-        raise RuntimeError(f"Failed to prepare the pinned Copilot CLI: {detail}")
+        raise RuntimeError(f"Failed to prepare the same-checkout Copilot CLI: {detail}")
     cli_path = Path(output.splitlines()[-1])
     if not cli_path.is_file():
-        raise RuntimeError(f"Pinned Copilot CLI was not created at {cli_path}")
+        raise RuntimeError(f"Same-checkout Copilot CLI was not found at {cli_path}")
     return str(cli_path.resolve())
 
 
 def get_cli_path_for_tests() -> str:
     """Get CLI path for E2E tests.
 
-    Uses COPILOT_CLI_PATH env var if set, otherwise prepares the release pinned
-    by the sibling Node.js SDK.
+    Uses COPILOT_CLI_PATH if set, otherwise resolves the same-checkout runtime.
     """
     env_path = os.environ.get("COPILOT_CLI_PATH")
-    if env_path and Path(env_path).exists():
+    if env_path and Path(env_path).is_file():
         return str(Path(env_path).resolve())
-    if os.environ.get("COPILOT_RUNTIME_SOURCE") == "checkout":
+    if env_path:
         raise RuntimeError(
             "COPILOT_CLI_PATH must select an existing same-checkout runtime for SDK tests"
         )
 
-    return _prepare_pinned_cli(Path(__file__).parents[3])
+    return _prepare_checkout_cli(Path(__file__).parents[3])
 
 
 CLI_PATH = get_cli_path_for_tests()
@@ -65,16 +65,26 @@ DEFAULT_GITHUB_TOKEN = "fake-token-for-e2e-tests"
 def is_inprocess_transport() -> bool:
     """Return True when the E2E suite should run over the in-process (FFI) transport.
 
-    Selected by the ``inprocess`` CI matrix cell via
-    ``COPILOT_SDK_DEFAULT_CONNECTION=inprocess``. Mirrors the Node/.NET harnesses.
+    This is the SDK default; the stdio CI cell selects its transport explicitly.
     """
-    return (os.environ.get("COPILOT_SDK_DEFAULT_CONNECTION") or "").lower() == "inprocess"
+    return (os.environ.get("COPILOT_SDK_DEFAULT_CONNECTION") or "").lower() in ("", "inprocess")
 
 
 class _TestClient(CopilotClient):
-    def __init__(self, work_dir: str | None, **options: Any):
+    def __init__(self, work_dir: str | None, *, cli_path: str, **options: Any):
+        self._test_cli_path = cli_path
         super().__init__(**options)
         self._test_work_dir = work_dir
+
+    def _resolve_inprocess_runtime(self) -> str:
+        runtime_path = resolve_library_path(self._test_cli_path)
+        if runtime_path is None:
+            raise RuntimeError(
+                f"In-process runtime library not found next to '{self._test_cli_path}'."
+            )
+        self._cli_path_source = "explicit"
+        self._inprocess_cli_entrypoint = self._test_cli_path
+        return runtime_path
 
     @wraps(CopilotClient.create_session)
     async def create_session(self, **options: Any) -> CopilotSession:
@@ -141,33 +151,46 @@ class E2ETestContext:
         if self._client_inprocess:
             self._client = _TestClient(
                 self.work_dir,
-                connection=RuntimeConnection.for_inprocess(),
-                github_token=DEFAULT_GITHUB_TOKEN,
+                mode="coding-agent",
+                cli_path=self.cli_path,
                 _test_options=test_options,
-                base_directory=self.home_dir,
+                runtime=RuntimeConnection.for_inprocess(base_directory=self.home_dir),
+                github={"token": DEFAULT_GITHUB_TOKEN},
             )
         else:
             self._client = _TestClient(
                 None,
-                connection=RuntimeConnection.for_stdio(
+                mode="coding-agent",
+                cli_path=self.cli_path,
+                _test_options=test_options,
+                runtime=RuntimeConnection.for_spawned_stdio(
                     path=self.cli_path,
                     args=tuple(cli_args or []),
+                    working_directory=self.work_dir,
+                    base_directory=self.home_dir,
+                    env=runtime_env,
                 ),
-                working_directory=self.work_dir,
-                base_directory=self.home_dir,
-                env=runtime_env,
-                _test_options=test_options,
-                github_token=DEFAULT_GITHUB_TOKEN,
+                github={"token": DEFAULT_GITHUB_TOKEN},
             )
+
+    def create_inprocess_client(self, **options: Any) -> CopilotClient:
+        """Create an independent client using this fixture's prepared runtime."""
+        options.setdefault("runtime", RuntimeConnection.for_inprocess())
+        return _TestClient(
+            None,
+            cli_path=self.cli_path,
+            **options,
+        )
 
     def add_runtime_env(self, key: str, value: str) -> None:
         """Set a child runtime's environment before starting the client."""
         if self._client_inprocess:
             raise ValueError("In-process fixtures require typed client/session options")
-        options = self.client._options
-        if options.env is None:
-            options.env = {}
-        options.env[key] = value
+        connection = self.client._options.connection
+        assert isinstance(connection, ChildProcessRuntimeConnection)
+        if connection.env is None:
+            connection.env = {}
+        connection.env[key] = value
 
     async def teardown(self, test_failed: bool = False):
         """Clean up the test context.

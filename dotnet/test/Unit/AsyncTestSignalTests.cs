@@ -2,10 +2,10 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Test.Harness;
 using Xunit;
 
-namespace GitHub.Copilot.Test.Unit;
+namespace Microsoft.Copilot.Test.Unit;
 
 public class AsyncTestSignalTests
 {
@@ -64,7 +64,10 @@ public class AsyncTestSignalTests
         try
         {
             signal.Pulse();
-            await Task.WhenAll(firstCheckedAgain.Task, secondCheckedAgain.Task).WaitAsync(TimeSpan.FromSeconds(1));
+            // Observe both rechecks, or an invalid early exit, without timing worker scheduling.
+            await Task.WhenAny(Task.WhenAll(firstCheckedAgain.Task, secondCheckedAgain.Task), first, second);
+            Assert.True(firstCheckedAgain.Task.IsCompleted);
+            Assert.True(secondCheckedAgain.Task.IsCompleted);
             Assert.False(first.IsCompleted);
             Assert.False(second.IsCompleted);
             lock (gate)
@@ -72,7 +75,7 @@ public class AsyncTestSignalTests
                 ready = true;
             }
             signal.Pulse();
-            await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(1));
+            await Task.WhenAll(first, second);
         }
         finally
         {
@@ -95,7 +98,8 @@ public class AsyncTestSignalTests
         Assert.Same(error, await Assert.ThrowsAsync<InvalidOperationException>(
             () => signal.WaitForAsync(() => throw error, TimeSpan.FromSeconds(1))));
         using var cancellation = new CancellationTokenSource();
-        var pending = signal.WaitForAsync(() => false, TimeSpan.FromSeconds(1), cancellationToken: cancellation.Token);
+        // No deadline, so only the cancellation below can end the wait.
+        var pending = signal.WaitForAsync(() => false, Timeout.InfiniteTimeSpan, cancellationToken: cancellation.Token);
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
         await Assert.ThrowsAsync<TimeoutException>(

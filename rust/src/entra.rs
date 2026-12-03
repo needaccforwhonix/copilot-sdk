@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
@@ -13,7 +13,7 @@ use tracing::warn;
 pub use crate::rpc::EntraTokenAcquireRequest as EntraTokenProviderArgs;
 use crate::rpc::EntraTokenGetTokenRequest;
 use crate::{
-    Client, ClientInner, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Result, error_codes,
+    Client, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Result, WeakClientInner, error_codes,
 };
 
 pub(crate) const ACQUIRE_METHOD: &str = "entraToken.getToken";
@@ -26,12 +26,16 @@ pub(crate) const ACQUIRE_METHOD: &str = "entraToken.getToken";
 pub enum EntraTokenProviderResult {
     /// An identity was selected or revalidated without acquiring a resource token.
     Identity {
-        /// Opaque host account identifier, preserved for subsequent acquisitions.
+        /// Stable opaque host ID, preserved exactly in `entra:<account_id>` and
+        /// subsequent acquisitions. Nonblank, no controls, at most 480 UTF-8 bytes.
         #[serde(rename = "accountId")]
         account_id: String,
         /// Optional display name for the selected identity.
         #[serde(skip_serializing_if = "Option::is_none")]
         username: Option<String>,
+        /// Non-secret tenant metadata for service routing; not part of identity.
+        #[serde(rename = "tenantId")]
+        tenant_id: String,
     },
     /// A resource token was acquired for exactly the requested identity.
     Token {
@@ -113,7 +117,7 @@ where
 
 pub(crate) struct EntraTokenDispatcher {
     provider: Option<Arc<dyn EntraTokenProvider>>,
-    client: OnceLock<Weak<ClientInner>>,
+    client: OnceLock<WeakClientInner>,
 }
 
 impl EntraTokenDispatcher {
@@ -124,18 +128,17 @@ impl EntraTokenDispatcher {
         }
     }
 
-    pub(crate) fn set_client(&self, client: Weak<ClientInner>) {
+    pub(crate) fn set_client(&self, client: WeakClientInner) {
         let _ = self.client.set(client);
     }
 
     pub(crate) fn dispatch(self: &Arc<Self>, request: JsonRpcRequest) {
-        let Some(client) = self.client.get().and_then(Weak::upgrade) else {
+        let Some(client) = self.client.get().and_then(WeakClientInner::upgrade) else {
             return;
         };
         let Some(pending) = client.rpc.cancellable_requests.claim(request.id) else {
             return;
         };
-        let request_cancelled = pending.cancellation().clone();
         let connection_closed = client.rpc.connection_closed_token();
         let context = EntraTokenProviderContext {
             cancellation: connection_closed.child_token(),
@@ -143,6 +146,7 @@ impl EntraTokenDispatcher {
         drop(client);
         let dispatcher = self.clone();
         tokio::spawn(async move {
+            let request_cancelled = pending.cancellation();
             let outcome = tokio::select! {
                 biased;
                 _ = connection_closed.cancelled() => return,
@@ -175,7 +179,7 @@ impl EntraTokenDispatcher {
                     }),
                 ),
             };
-            let Some(client) = dispatcher.client.get().and_then(Weak::upgrade) else {
+            let Some(client) = dispatcher.client.get().and_then(WeakClientInner::upgrade) else {
                 return;
             };
             if Client::from_inner(client)

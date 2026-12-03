@@ -13,20 +13,19 @@
 //!    `bundled-cli` is off).
 //!
 //! There is no PATH scanning and no walking of standard install locations.
-//! If none of the above resolves to a real file,
+//! An invalid explicit environment override fails without falling back.
+//! If no configured source resolves to a real file,
 //! [`Client::start`](crate::Client::start) returns
 //! an [`ErrorKind::BinaryNotFound`](crate::ErrorKind::BinaryNotFound) error.
 
-use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use tracing::warn;
-
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, StartupOptions};
 
 /// Resolve the CLI binary, optionally overriding the directory the bundled
 /// CLI is extracted to. Called by `Client::start` to thread
-/// `ClientOptions::bundled_cli_extract_dir` through to
+/// `StartupOptions::bundled_cli_extract_directory` through to
 /// `embeddedcli::install_at`. `extract_dir` only applies when the
 /// `bundled-cli` feature is on — with it off the binary lives at a
 /// build-time-known conventional location and `extract_dir` is ignored
@@ -34,41 +33,34 @@ use crate::{Error, ErrorKind};
 /// would be exactly equivalent to setting `CliProgram::Path`). Set
 /// `COPILOT_CLI_EXTRACT_DIR` at build time to relocate that extraction;
 /// the same env var is honored at runtime to find binaries written
-/// under it.
+/// under it. `env_cli_path` comes from the effective process environment,
+/// not unconditionally from the host.
 pub(crate) fn copilot_binary_with_extract_dir(
-    extract_dir: Option<&Path>,
+    options: &StartupOptions,
     use_runtime_wrapper: bool,
+    env_cli_path: Option<&OsStr>,
 ) -> Result<PathBuf, Error> {
-    if let Ok(value) = env::var("COPILOT_CLI_PATH") {
-        let candidate = PathBuf::from(&value);
+    if let Some(value) = env_cli_path.filter(|value| !value.is_empty()) {
+        let directory = options
+            .transport
+            .spawned_process()
+            .map(|process| process.working_directory.as_path())
+            .unwrap_or_else(|| Path::new(""));
+        let candidate = std::path::absolute(directory.join(value))?;
         if candidate.is_file() {
             return Ok(candidate);
         }
-        warn!(
-            path = %candidate.display(),
-            "COPILOT_CLI_PATH is set but does not point to a file; falling back"
-        );
+        return Err(ErrorKind::BinaryNotFound {
+            name: candidate.display().to_string(),
+            hint: Some("COPILOT_CLI_PATH does not point to a file".into()),
+        }
+        .into());
     }
 
+    let extract_dir = options.bundled_cli_extract_directory.as_deref();
     #[cfg(feature = "bundled-cli")]
-    {
-        let bundled = if use_runtime_wrapper {
-            match extract_dir {
-                Some(dir) => Ok(crate::embeddedcli::install_runtime_at(dir)),
-                None => crate::embeddedcli::runtime_path(),
-            }
-        } else {
-            match extract_dir {
-                Some(dir) => Ok(crate::embeddedcli::install_at(dir)),
-                None => crate::embeddedcli::path(),
-            }
-        }?;
-        if let Some(path) = bundled {
-            if use_runtime_wrapper {
-                validate_runtime_pair(&path)?;
-            }
-            return Ok(path);
-        }
+    if let Some(path) = bundled_program(extract_dir, use_runtime_wrapper)? {
+        return Ok(path);
     }
 
     #[cfg(not(feature = "bundled-cli"))]
@@ -87,14 +79,40 @@ pub(crate) fn copilot_binary_with_extract_dir(
     Err(ErrorKind::BinaryNotFound {
         name: binary_name.into(),
         hint: Some(
-            "the Copilot CLI is not bundled in this build of github-copilot-sdk and \
+            "the Copilot CLI is not bundled in this build of copilot-sdk and \
              no applicable path override is set. Either keep the default `bundled-cli` cargo \
              feature enabled, set COPILOT_CLI_PATH, or supply an explicit path via \
-             `CliProgram::Path(...)` on `ClientOptions::program`."
+             `CliProgram::Path(...)` on `SpawnedProcessOptions::program`."
                 .into(),
         ),
     }
     .into())
+}
+
+/// Install (or find) the bundled program. `Ok(None)` means nothing is bundled;
+/// an installation failure is an error that names the directory.
+#[cfg(feature = "bundled-cli")]
+fn bundled_program(
+    extract_dir: Option<&Path>,
+    use_runtime_wrapper: bool,
+) -> Result<Option<PathBuf>, Error> {
+    let bundled = if use_runtime_wrapper {
+        match extract_dir {
+            Some(dir) => crate::embeddedcli::install_runtime_at(dir),
+            None => crate::embeddedcli::runtime_path(),
+        }
+    } else {
+        match extract_dir {
+            Some(dir) => crate::embeddedcli::install_at(dir),
+            None => crate::embeddedcli::path(),
+        }
+    }?;
+    if let Some(path) = &bundled
+        && use_runtime_wrapper
+    {
+        validate_runtime_pair(path)?;
+    }
+    Ok(bundled)
 }
 
 /// Path to the program extracted into the per-user cache by `build.rs` when
@@ -134,7 +152,7 @@ fn extracted_program(use_runtime_wrapper: bool) -> Result<Option<PathBuf>, Error
     } else if path.is_file() {
         return Ok(Some(path));
     }
-    warn!(
+    tracing::warn!(
         path = %path.display(),
         "expected build-time-extracted CLI is missing; rebuild the crate or set COPILOT_CLI_PATH"
     );

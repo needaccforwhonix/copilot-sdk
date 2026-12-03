@@ -92,14 +92,14 @@ alias(
 )
 
 alias(
-    name = "bytes-1.12.1",
-    actual = "@sdk_vendor__bytes-1.12.1//:bytes",
+    name = "bytes-1.12.2",
+    actual = "@sdk_vendor__bytes-1.12.2//:bytes",
     tags = ["manual"],
 )
 
 alias(
     name = "bytes",
-    actual = "@sdk_vendor__bytes-1.12.1//:bytes",
+    actual = "@sdk_vendor__bytes-1.12.2//:bytes",
     tags = ["manual"],
 )
 
@@ -140,14 +140,14 @@ alias(
 )
 
 alias(
-    name = "hpke-0.15.1",
-    actual = "@sdk_vendor__hpke-0.15.1//:hpke",
+    name = "hpke-0.15.2",
+    actual = "@sdk_vendor__hpke-0.15.2//:hpke",
     tags = ["manual"],
 )
 
 alias(
     name = "hpke",
-    actual = "@sdk_vendor__hpke-0.15.1//:hpke",
+    actual = "@sdk_vendor__hpke-0.15.2//:hpke",
     tags = ["manual"],
 )
 
@@ -176,14 +176,26 @@ alias(
 )
 
 alias(
-    name = "libloading-0.9.0",
-    actual = "@sdk_vendor__libloading-0.9.0//:libloading",
+    name = "libc-0.2.191",
+    actual = "@sdk_vendor__libc-0.2.191//:libc",
+    tags = ["manual"],
+)
+
+alias(
+    name = "libc",
+    actual = "@sdk_vendor__libc-0.2.191//:libc",
+    tags = ["manual"],
+)
+
+alias(
+    name = "libloading-0.9.1",
+    actual = "@sdk_vendor__libloading-0.9.1//:libloading",
     tags = ["manual"],
 )
 
 alias(
     name = "libloading",
-    actual = "@sdk_vendor__libloading-0.9.0//:libloading",
+    actual = "@sdk_vendor__libloading-0.9.1//:libloading",
     tags = ["manual"],
 )
 
@@ -200,26 +212,26 @@ alias(
 )
 
 alias(
-    name = "openssl-0.10.81",
-    actual = "@sdk_vendor__openssl-0.10.81//:openssl",
+    name = "openssl-0.10.82",
+    actual = "@sdk_vendor__openssl-0.10.82//:openssl",
     tags = ["manual"],
 )
 
 alias(
     name = "openssl",
-    actual = "@sdk_vendor__openssl-0.10.81//:openssl",
+    actual = "@sdk_vendor__openssl-0.10.82//:openssl",
     tags = ["manual"],
 )
 
 alias(
-    name = "openssl-sys-0.9.117",
-    actual = "@sdk_vendor__openssl-sys-0.9.117//:openssl_sys",
+    name = "openssl-sys-0.9.118",
+    actual = "@sdk_vendor__openssl-sys-0.9.118//:openssl_sys",
     tags = ["manual"],
 )
 
 alias(
     name = "openssl-sys",
-    actual = "@sdk_vendor__openssl-sys-0.9.117//:openssl_sys",
+    actual = "@sdk_vendor__openssl-sys-0.9.118//:openssl_sys",
     tags = ["manual"],
 )
 
@@ -260,14 +272,14 @@ alias(
 )
 
 alias(
-    name = "regex-1.13.1",
-    actual = "@sdk_vendor__regex-1.13.1//:regex",
+    name = "regex-1.13.2",
+    actual = "@sdk_vendor__regex-1.13.2//:regex",
     tags = ["manual"],
 )
 
 alias(
     name = "regex",
-    actual = "@sdk_vendor__regex-1.13.1//:regex",
+    actual = "@sdk_vendor__regex-1.13.2//:regex",
     tags = ["manual"],
 )
 
@@ -284,26 +296,26 @@ alias(
 )
 
 alias(
-    name = "rusqlite-0.41.1",
-    actual = "@sdk_vendor__rusqlite-0.41.1//:rusqlite",
+    name = "rusqlite-0.43.0",
+    actual = "@sdk_vendor__rusqlite-0.43.0//:rusqlite",
     tags = ["manual"],
 )
 
 alias(
     name = "rusqlite",
-    actual = "@sdk_vendor__rusqlite-0.41.1//:rusqlite",
+    actual = "@sdk_vendor__rusqlite-0.43.0//:rusqlite",
     tags = ["manual"],
 )
 
 alias(
-    name = "rustls-0.23.46",
-    actual = "@sdk_vendor__rustls-0.23.46//:rustls",
+    name = "rustls-0.23.47",
+    actual = "@sdk_vendor__rustls-0.23.47//:rustls",
     tags = ["manual"],
 )
 
 alias(
     name = "rustls",
-    actual = "@sdk_vendor__rustls-0.23.46//:rustls",
+    actual = "@sdk_vendor__rustls-0.23.47//:rustls",
     tags = ["manual"],
 )
 
@@ -368,14 +380,14 @@ alias(
 )
 
 alias(
-    name = "sha2-0.11.1",
-    actual = "@sdk_vendor__sha2-0.11.1//:sha2",
+    name = "sha2-0.11.3",
+    actual = "@sdk_vendor__sha2-0.11.3//:sha2",
     tags = ["manual"],
 )
 
 alias(
     name = "sha2",
-    actual = "@sdk_vendor__sha2-0.11.1//:sha2",
+    actual = "@sdk_vendor__sha2-0.11.3//:sha2",
     tags = ["manual"],
 )
 
@@ -476,26 +488,26 @@ alias(
 )
 
 alias(
-    name = "ureq-3.5.1",
-    actual = "@sdk_vendor__ureq-3.5.1//:ureq",
+    name = "ureq-3.5.2",
+    actual = "@sdk_vendor__ureq-3.5.2//:ureq",
     tags = ["manual"],
 )
 
 alias(
     name = "ureq",
-    actual = "@sdk_vendor__ureq-3.5.1//:ureq",
+    actual = "@sdk_vendor__ureq-3.5.2//:ureq",
     tags = ["manual"],
 )
 
 alias(
-    name = "uuid-1.29.0",
-    actual = "@sdk_vendor__uuid-1.29.0//:uuid",
+    name = "uuid-1.29.3",
+    actual = "@sdk_vendor__uuid-1.29.3//:uuid",
     tags = ["manual"],
 )
 
 alias(
     name = "uuid",
-    actual = "@sdk_vendor__uuid-1.29.0//:uuid",
+    actual = "@sdk_vendor__uuid-1.29.3//:uuid",
     tags = ["manual"],
 )
 
@@ -512,13 +524,13 @@ alias(
 )
 
 alias(
-    name = "zip-9.4.1",
-    actual = "@sdk_vendor__zip-9.4.1//:zip",
+    name = "zip-9.9.0",
+    actual = "@sdk_vendor__zip-9.9.0//:zip",
     tags = ["manual"],
 )
 
 alias(
     name = "zip",
-    actual = "@sdk_vendor__zip-9.4.1//:zip",
+    actual = "@sdk_vendor__zip-9.9.0//:zip",
     tags = ["manual"],
 )

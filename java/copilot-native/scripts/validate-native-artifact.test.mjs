@@ -21,7 +21,7 @@ import {
 import { validateLocalPublication } from "./validate-local-publication.mjs";
 
 const classifier = "win32-x64";
-const artifactName = "copilot-sdk-java-runtime-1.2.3-win32-x64.jar";
+const artifactName = "copilot-sdk-runtime-1.2.3-win32-x64.jar";
 const moduleRoot = fileURLToPath(new URL("../", import.meta.url));
 
 test("accepts a matching, complete Windows classifier", (t) => {
@@ -40,117 +40,6 @@ test("accepts a matching, complete Windows classifier", (t) => {
       repoRoot: fixture.repoRoot,
     }),
     { classifier, nativeVersion: "9.8.7", sha256: undefined },
-  );
-});
-
-test("accepts a matching, complete Windows ARM64 classifier", (t) => {
-  const fixture = createFixture(t);
-  const windowsArm64Classifier = "win32-arm64";
-  const windowsArm64ArtifactName =
-    "copilot-sdk-java-runtime-1.2.3-win32-arm64.jar";
-  const windowsArm64JarPath = path.join(
-    fixture.root,
-    windowsArm64ArtifactName,
-  );
-  createNativeClassifierTestFixture({
-    classifier: windowsArm64Classifier,
-    outputPath: windowsArm64JarPath,
-    repoRoot: fixture.repoRoot,
-  });
-
-  assert.deepEqual(
-    validateNativeClassifierJar({
-      classifier: windowsArm64Classifier,
-      jarPath: windowsArm64JarPath,
-      expectedFilename: windowsArm64ArtifactName,
-      repoRoot: fixture.repoRoot,
-    }),
-    {
-      classifier: windowsArm64Classifier,
-      nativeVersion: "9.8.7",
-      sha256: undefined,
-    },
-  );
-});
-
-test("accepts a matching, complete Darwin classifier", (t) => {
-  const fixture = createFixture(t);
-  const darwinClassifier = "darwin-arm64";
-  const darwinArtifactName =
-    "copilot-sdk-java-runtime-1.2.3-darwin-arm64.jar";
-  const darwinJarPath = path.join(fixture.root, darwinArtifactName);
-  createNativeClassifierTestFixture({
-    classifier: darwinClassifier,
-    outputPath: darwinJarPath,
-    repoRoot: fixture.repoRoot,
-  });
-
-  assert.deepEqual(
-    validateNativeClassifierJar({
-      classifier: darwinClassifier,
-      jarPath: darwinJarPath,
-      expectedFilename: darwinArtifactName,
-      repoRoot: fixture.repoRoot,
-    }),
-    {
-      classifier: darwinClassifier,
-      nativeVersion: "9.8.7",
-      sha256: undefined,
-    },
-  );
-});
-
-test("accepts a matching, complete Darwin x64 classifier", (t) => {
-  const fixture = createFixture(t);
-  const darwinClassifier = "darwin-x64";
-  const darwinArtifactName =
-    "copilot-sdk-java-runtime-1.2.3-darwin-x64.jar";
-  const darwinJarPath = path.join(fixture.root, darwinArtifactName);
-  createNativeClassifierTestFixture({
-    classifier: darwinClassifier,
-    outputPath: darwinJarPath,
-    repoRoot: fixture.repoRoot,
-  });
-
-  assert.deepEqual(
-    validateNativeClassifierJar({
-      classifier: darwinClassifier,
-      jarPath: darwinJarPath,
-      expectedFilename: darwinArtifactName,
-      repoRoot: fixture.repoRoot,
-    }),
-    {
-      classifier: darwinClassifier,
-      nativeVersion: "9.8.7",
-      sha256: undefined,
-    },
-  );
-});
-
-test("accepts a matching, complete Linux ARM64 classifier", (t) => {
-  const fixture = createFixture(t);
-  const linuxArm64Classifier = "linux-arm64";
-  const linuxArm64ArtifactName =
-    "copilot-sdk-java-runtime-1.2.3-linux-arm64.jar";
-  const linuxArm64JarPath = path.join(fixture.root, linuxArm64ArtifactName);
-  createNativeClassifierTestFixture({
-    classifier: linuxArm64Classifier,
-    outputPath: linuxArm64JarPath,
-    repoRoot: fixture.repoRoot,
-  });
-
-  assert.deepEqual(
-    validateNativeClassifierJar({
-      classifier: linuxArm64Classifier,
-      jarPath: linuxArm64JarPath,
-      expectedFilename: linuxArm64ArtifactName,
-      repoRoot: fixture.repoRoot,
-    }),
-    {
-      classifier: linuxArm64Classifier,
-      nativeVersion: "9.8.7",
-      sha256: undefined,
-    },
   );
 });
 
@@ -268,7 +157,7 @@ test("rejects Windows resources in a Linux classifier", (t) => {
   const fixture = createFixture(t);
   const linuxClassifier = "linux-x64";
   const linuxArtifactName =
-    "copilot-sdk-java-runtime-1.2.3-linux-x64.jar";
+    "copilot-sdk-runtime-1.2.3-linux-x64.jar";
   const linuxJarPath = path.join(fixture.root, linuxArtifactName);
   writeStoredZip(linuxJarPath, [
     ["native/linux-x64/runtime.node", "runtime"],
@@ -294,26 +183,16 @@ test("rejects Windows resources in a Linux classifier", (t) => {
 
 test("rejects native resources in the placeholder JAR", (t) => {
   const fixture = createFixture(t);
-  writeStoredZip(fixture.jarPath, [
-    ["native/win32-x64/runtime.node", "runtime"],
-  ]);
+  for (const classifier of ["win32-x64", "darwin-arm64"]) {
+    writeStoredZip(fixture.jarPath, [
+      [`native/${classifier}/runtime.node`, "runtime"],
+    ]);
 
-  assert.throws(
-    () => validatePlaceholderJar(fixture.jarPath),
-    /must not contain/,
-  );
-});
-
-test("rejects Darwin native resources in the placeholder JAR", (t) => {
-  const fixture = createFixture(t);
-  writeStoredZip(fixture.jarPath, [
-    ["native/darwin-arm64/runtime.node", "runtime"],
-  ]);
-
-  assert.throws(
-    () => validatePlaceholderJar(fixture.jarPath),
-    /must not contain/,
-  );
+    assert.throws(
+      () => validatePlaceholderJar(fixture.jarPath),
+      /must not contain/,
+    );
+  }
 });
 
 test("accepts a native-free placeholder JAR", (t) => {
@@ -368,7 +247,7 @@ test("accepts a matching SHA-256 manifest", (t) => {
   );
 });
 
-for (const artifactId of ["copilot-sdk-java-runtime", "copilot-sdk-java"]) {
+for (const artifactId of ["copilot-sdk-runtime", "copilot-sdk"]) {
   for (const version of ["0.0.0-ci", "1.2.3-SNAPSHOT"]) {
     test(`validates signed ${artifactId} publication at ${version}`, (t) => {
       const fixture = createPublicationFixture(t, { artifactId, version });
@@ -379,7 +258,11 @@ for (const artifactId of ["copilot-sdk-java-runtime", "copilot-sdk-java"]) {
       );
     });
   }
+}
 
+// POM validation does not depend on the artifact; use the fixture without classifier JARs.
+{
+  const artifactId = "copilot-sdk";
   for (const { name, from, to, error } of [
     {
       name: "unresolved revision",
@@ -395,7 +278,7 @@ for (const artifactId of ["copilot-sdk-java-runtime", "copilot-sdk-java"]) {
     },
     {
       name: "an incorrect group",
-      from: "<groupId>com.github</groupId>",
+      from: "<groupId>com.microsoft</groupId>",
       to: "<groupId>org.example</groupId>",
       error: /Unexpected Maven coordinates/,
     },
@@ -422,8 +305,8 @@ for (const artifactId of ["copilot-sdk-java-runtime", "copilot-sdk-java"]) {
       from: "<modelVersion>4.0.0</modelVersion>",
       to: `<modelVersion>4.0.0</modelVersion>
   <parent>
-    <groupId>com.github</groupId>
-    <artifactId>copilot-sdk-java-parent</artifactId>
+    <groupId>com.microsoft</groupId>
+    <artifactId>copilot-sdk-parent</artifactId>
     <version>1.2.3</version>
   </parent>`,
       error: /must not depend on a parent/,
@@ -479,14 +362,14 @@ test("local publication validation rejects cross-classifier contamination", (t) 
 
 function createPublicationFixture(
   t,
-  { artifactId = "copilot-sdk-java-runtime", version = "1.2.3" } = {},
+  { artifactId = "copilot-sdk-runtime", version = "1.2.3" } = {},
 ) {
   const fixture = createFixture(t);
   const repositoryPath = path.join(fixture.root, "repository");
   const publicationDirectory = path.join(
     repositoryPath,
     "com",
-    "github",
+    "microsoft",
     artifactId,
     version,
   );
@@ -500,7 +383,7 @@ function createPublicationFixture(
     `<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>com.github</groupId>
+  <groupId>com.microsoft</groupId>
   <artifactId>${artifactId}</artifactId>
   <version>${version}</version>
 </project>`,
@@ -511,7 +394,7 @@ function createPublicationFixture(
       [["META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n"]],
     );
   }
-  if (artifactId === "copilot-sdk-java-runtime") {
+  if (artifactId === "copilot-sdk-runtime") {
     for (const nativeClassifier of [
       "linux-x64",
       "linux-arm64",

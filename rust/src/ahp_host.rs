@@ -22,12 +22,13 @@ use crate::generated::api_types::{
     HostAuthenticationCancelledNotification, HostDisposeRequest, HostListSessionsRequest,
     HostListSessionsResult, HostPublishSessionRequest, HostPublishSessionResult,
     HostSessionCreateCallback, HostSessionReleasedNotification,
-    HostSetSessionCreationPolicyRequest, HostStartOptions, HostStartResult,
+    HostSetSessionCreationPolicyRequest, HostStartRequest, HostStartResult,
     HostUnpublishSessionRequest, HostUnpublishSessionResult, HostValidateAuthenticationRequest,
 };
 use crate::session::Session;
 use crate::{
-    Client, ClientInner, Error, ErrorKind, ProtocolErrorKind, ResumeSessionConfig, SessionConfig,
+    Client, CreateSessionOptions, Error, ErrorKind, ProtocolErrorKind, ResumeSessionOptions,
+    WeakClientInner,
 };
 
 /// Experimental local callback for a host's exit or owner disconnection.
@@ -144,7 +145,7 @@ pub struct AhpSessionRequest {
     /// Trusted admission identity, never part of session configuration.
     pub authentication: AhpSessionAuthentication,
     /// Host-selected settings, with no permission handler installed.
-    pub config: SessionConfig,
+    pub config: CreateSessionOptions,
     /// Cancelled when the handoff ends, including timeout or owner loss.
     ///
     /// This is a child token: cancelling it does not cancel the host or session.
@@ -159,7 +160,7 @@ pub struct AhpSessionResumeRequest {
     /// Trusted admission context under the current application policy.
     pub authentication: AhpSessionAuthentication,
     /// Preserve these settings and add application tools, hooks and handlers.
-    pub config: ResumeSessionConfig,
+    pub config: ResumeSessionOptions,
     /// Cooperative cancellation; late returned sessions are still released once.
     pub cancellation_token: CancellationToken,
 }
@@ -231,7 +232,7 @@ where
 /// To choose asynchronous cleanup, spawn a task that owns the released `Arc`:
 ///
 /// ```no_run
-/// use github_copilot_sdk::AhpHostOptions;
+/// use copilot_sdk::AhpHostOptions;
 ///
 /// let options = AhpHostOptions::new().with_on_session_released(|original| {
 ///     tokio::spawn(async move {
@@ -368,9 +369,9 @@ impl AhpHostOptions {
     ///
     /// ```no_run
     /// use std::sync::Arc;
-    /// use github_copilot_sdk::{AhpHostAuthentication, AhpHostOptions, AhpSessionRequest, Client};
+    /// use copilot_sdk::{AhpHostAuthentication, AhpHostOptions, AhpSessionRequest, Client};
     ///
-    /// # async fn example(owner: &Client) -> Result<(), github_copilot_sdk::Error> {
+    /// # async fn example(owner: &Client) -> Result<(), copilot_sdk::Error> {
     /// let host = owner.start_ahp_host(
     ///     AhpHostOptions::new()
     ///         .with_authentication(AhpHostAuthentication::Github)
@@ -433,7 +434,7 @@ pub struct AhpHost {
     pub pid: Option<i64>,
     /// Connection token, absent when token authentication is disabled.
     pub token: Option<String>,
-    client: Weak<ClientInner>,
+    client: WeakClientInner,
 }
 
 impl std::fmt::Debug for AhpHost {
@@ -541,6 +542,31 @@ impl AhpHost {
 
 pub(crate) type ExitCallbacks = Mutex<HashMap<String, AhpHostExitCallback>>;
 
+/// Scoped observation of one host on its original SDK connection.
+///
+/// Dropping the subscription removes only its own observer. A callback already
+/// dispatched by the client can finish after the subscription is dropped.
+pub struct AhpHostExitSubscription {
+    callbacks: Weak<ExitCallbacks>,
+    host_id: String,
+    callback: AhpHostExitCallback,
+}
+
+impl Drop for AhpHostExitSubscription {
+    fn drop(&mut self) {
+        let Some(callbacks) = self.callbacks.upgrade() else {
+            return;
+        };
+        let mut callbacks = callbacks.lock();
+        if callbacks
+            .get(&self.host_id)
+            .is_some_and(|callback| Arc::ptr_eq(callback, &self.callback))
+        {
+            callbacks.remove(&self.host_id);
+        }
+    }
+}
+
 fn invoke_exit_callback(callback: AhpHostExitCallback, exit: AhpHostExit) {
     tokio::task::spawn_blocking(move || {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(exit))).is_err() {
@@ -556,7 +582,7 @@ struct PendingStart {
     sessions: Arc<HostSessions>,
     host_id: Option<String>,
     start: Option<tokio::task::JoinHandle<Result<HostStartResult, Error>>>,
-    client: Weak<ClientInner>,
+    client: WeakClientInner,
 }
 
 impl Drop for PendingStart {
@@ -590,10 +616,53 @@ impl Drop for PendingStart {
 }
 
 impl Client {
+    /// Observe exits for a caller-owned host without changing its start options.
+    ///
+    /// Register before `host.start` on this same client and retain the returned
+    /// subscription through disposal. This does not transfer host ownership.
+    /// An existing observer is preserved and makes this call fail.
+    /// Do not capture the owning client in the callback.
+    ///
+    /// ```no_run
+    /// # use copilot_sdk::{Client, Error};
+    /// # async fn observe(client: &Client, host_id: &str) -> Result<(), Error> {
+    /// let observer = client.observe_ahp_host_exit(
+    ///     host_id,
+    ///     std::sync::Arc::new(|exit| eprintln!("AHP host exited: {}", exit.host_id)),
+    /// )?;
+    /// // Use this same client for host.start and host.dispose.
+    /// # drop(observer);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn observe_ahp_host_exit(
+        &self,
+        host_id: impl Into<String>,
+        callback: AhpHostExitCallback,
+    ) -> Result<AhpHostExitSubscription, Error> {
+        let host_id = host_id.into();
+        let mut callbacks = self.inner.ahp_host_callbacks.lock();
+        if callbacks.contains_key(&host_id) {
+            return Err(Error::with_message(
+                ErrorKind::InvalidConfig,
+                "An AHP host exit observer is already registered for this host",
+            ));
+        }
+        // A fresh wrapper distinguishes registrations that reuse the same callback.
+        let callback: AhpHostExitCallback = Arc::new(move |exit| callback(exit));
+        callbacks.insert(host_id.clone(), callback.clone());
+        Ok(AhpHostExitSubscription {
+            callbacks: Arc::downgrade(&self.inner.ahp_host_callbacks),
+            host_id,
+            callback,
+        })
+    }
+
     pub(crate) fn host_sessions(&self) -> Result<Arc<HostSessions>, Error> {
         self.ahp_host_sessions
             .clone()
             .or_else(|| self.inner.ahp_host_sessions.upgrade())
+            .map(|owner| owner.into_sessions())
             .ok_or_else(|| handoff_error("AHP owning client has been dropped"))
     }
 
@@ -637,7 +706,7 @@ impl Client {
             sessions: self.host_sessions()?,
             host_id: Some(host_id.clone()),
             start: None,
-            client: Arc::downgrade(&self.inner),
+            client: WeakClientInner::downgrade(&self.inner),
         };
         if let AhpHostAuthentication::Custom { authenticate, .. } = &authentication {
             pending
@@ -669,29 +738,17 @@ impl Client {
                 },
             );
         }
-        let mut start_options =
-            HostStartOptions::new(host_id).authentication(authentication.wire_policy());
-        if let Some(allowed) = options.allow_creating_new_sessions {
-            start_options = start_options.allow_creating_new_sessions(allowed);
-        }
-        if let Some(compute_id) = options.compute_id {
-            start_options = start_options.compute_id(compute_id);
-        }
-        if let Some(workspace) = options.workspace {
-            start_options = start_options.workspace(workspace);
-        }
-        if let Some(local_server) = options.local_server {
-            start_options = start_options.local_server(local_server);
-        }
-        if let Some(github_environment) = options.github_environment {
-            start_options = start_options.github_environment(github_environment);
-        }
-        if let Some(session_factory) = session_factory {
-            start_options = start_options.session_factory(session_factory);
-        }
-        if let Some(resume_factory) = resume_factory {
-            start_options = start_options.resume_factory(resume_factory);
-        }
+        let start_options = HostStartRequest {
+            host_id,
+            authentication: Some(authentication.wire_policy()),
+            allow_creating_new_sessions: options.allow_creating_new_sessions,
+            compute_id: options.compute_id,
+            workspace: options.workspace,
+            local_server: options.local_server,
+            github_environment: options.github_environment,
+            session_factory,
+            resume_factory,
+        };
         let request = self.inner.rpc.send_request_with_inline_callback(
             "host.start",
             Some(serde_json::to_value(start_options)?),
@@ -720,7 +777,7 @@ impl Client {
             environment_id: result.environment_id,
             pid: result.pid,
             token: result.token,
-            client: Arc::downgrade(&self.inner),
+            client: WeakClientInner::downgrade(&self.inner),
         })
     }
 
@@ -752,7 +809,7 @@ impl Client {
                             }
                         };
                         if let Some(sessions) = sessions.upgrade() {
-                            sessions.release_host(&exit.host_id);
+                            sessions.into_sessions().release_host(&exit.host_id);
                         }
                         let callback = callbacks.lock().remove(&exit.host_id);
                         if let Some(callback) = callback {
@@ -765,7 +822,9 @@ impl Client {
                                 serde_json::from_value::<HostSessionReleasedNotification>(params)
                             && let Some(sessions) = sessions.upgrade()
                         {
-                            sessions.release(&released.host_id, &released.handoff_id);
+                            sessions
+                                .into_sessions()
+                                .release(&released.host_id, &released.handoff_id);
                         }
                     }
                     Some(notification) if notification.method == "host.authenticationCancelled" => {
@@ -776,6 +835,7 @@ impl Client {
                             && let Some(sessions) = sessions.upgrade()
                         {
                             sessions
+                                .into_sessions()
                                 .cancel_authentication(&cancelled.host_id, &cancelled.request_id);
                         }
                     }
@@ -784,7 +844,7 @@ impl Client {
                 }
             }
             if let Some(sessions) = sessions.upgrade() {
-                sessions.release_all();
+                sessions.into_sessions().release_all();
             }
             let callbacks = std::mem::take(&mut *callbacks.lock());
             for (host_id, callback) in callbacks {
@@ -880,9 +940,21 @@ impl Drop for HostSessionState {
     }
 }
 
+// Retained sessions contain Client handles. Hide this ownership edge from
+// recursive auto-trait proofs while retaining the same allocation and lifetime.
+pub(crate) trait HostSessionOwner: Send + Sync {
+    fn into_sessions(self: Arc<Self>) -> Arc<HostSessions>;
+}
+
+impl HostSessionOwner for HostSessions {
+    fn into_sessions(self: Arc<Self>) -> Arc<HostSessions> {
+        self
+    }
+}
+
 pub(crate) struct HostSessions(
     Mutex<HostSessionState>,
-    Mutex<Weak<ClientInner>>,
+    Mutex<WeakClientInner>,
     tokio::runtime::Handle,
 );
 
@@ -1001,7 +1073,7 @@ impl HostSessions {
         )
     }
 
-    pub(crate) fn set_owner(&self, owner: Weak<ClientInner>) {
+    pub(crate) fn set_owner(&self, owner: WeakClientInner) {
         *self.1.lock() = owner;
     }
 
@@ -1084,7 +1156,7 @@ fn handoff_error(message: &'static str) -> Error {
 
 impl Client {
     fn register_ahp_authenticator(&self) -> Result<(), Error> {
-        let client = Arc::downgrade(&self.inner);
+        let client = WeakClientInner::downgrade(&self.inner);
         self.inner.rpc.register_request_handler(
             "host.validateAuthentication",
             Arc::new(move |params| {
@@ -1146,7 +1218,7 @@ impl Client {
 
     pub(crate) fn register_ahp_session_factory(&self) -> Result<(), Error> {
         self.register_ahp_authenticator()?;
-        let client = Arc::downgrade(&self.inner);
+        let client = WeakClientInner::downgrade(&self.inner);
         self.inner.rpc.register_request_handler(
             "host.materializeSession",
             Arc::new(move |params| {
@@ -1286,110 +1358,122 @@ impl Client {
         if result.is_err()
             && let Some(sessions) = self.inner.ahp_host_sessions.upgrade()
         {
-            sessions.release(&params.host_id, &params.handoff_id);
+            sessions
+                .into_sessions()
+                .release(&params.host_id, &params.handoff_id);
         }
         result
     }
 }
 
-// These are SDK config names, not session.create wire names (notably
-// enableMcpApps and the options.update settings). Reject new unknown settings
-// rather than silently losing a host-selected constraint.
+// The host's flat settings are internal, not public session RPC payloads.
+// Decode into grouped SDK options without dropping a host-selected constraint.
 macro_rules! host_settings {
     ($apply:ident) => {
         $apply! {
             "workingDirectory" => working_directory,
             "configDir" => config_directory,
-            "enableExperimentalMode" => enable_experimental_mode,
-            "infiniteSessions" => infinite_sessions,
-            "additionalDirectories" => additional_directories,
-            "streaming" => streaming,
-            "gitHubToken" => github_token,
-            "mcpOAuthTokenStorage" => mcp_oauth_token_storage,
+            "enableExperimentalMode" => experiments.enable_experimental_mode,
+            "infiniteSessions" => state.infinite_sessions,
+            "additionalDirectories" => filesystem.additional_directories,
+            "streaming" => events.streaming,
+            "gitHubToken" => github.token,
+            "mcpOAuthTokenStorage" => mcp.oauth_token_storage,
             "enableConfigDiscovery" => enable_config_discovery,
-            "featureFlags" => feature_flags,
-            "enableManagedSettings" => enable_managed_settings,
-            "excludedManagedSettings" => excluded_managed_settings,
-            "enableSessionStore" => enable_session_store,
-            "availableTools" => available_tools,
-            "excludedTools" => excluded_tools,
-            "allowedModels" => allowed_models,
+            "sessionLifecycleMode" => session_lifecycle_mode,
+            "extensionSources" => extension_sources,
+            "extensionPaths" => extension_paths,
+            "featureFlags" => experiments.flags,
+            "enableManagedSettings" => github.fetch_managed_settings,
+            "excludedManagedSettings" => policy.excluded_managed_settings,
+            "enableSessionStore" => state.enable_cross_session_store,
+            "availableTools" => tools.available_tools,
+            "excludedTools" => tools.excluded_tools,
+            "allowedModels" => policy.allowed_models,
             "systemMessage" => system_message,
-            "skipCustomInstructions" => skip_custom_instructions,
-            "customAgentsLocalOnly" => custom_agents_local_only,
-            "coauthorEnabled" => coauthor_enabled,
-            "manageScheduleEnabled" => manage_schedule_enabled,
-            "memory" => memory,
-            "pluginDirectories" => plugin_directories,
-            "skillDirectories" => skill_directories,
-            "agentDirectories" => agent_directories,
-            "hookDirectories" => hook_directories,
-            "instructionDirectories" => instruction_directories,
-            "enableMcpApps" => enable_mcp_apps,
+            "skipCustomInstructions" => instructions.skip_custom_instructions,
+            "customAgentsLocalOnly" => agents.local_discovery_only,
+            "coauthorEnabled" => git.coauthor_enabled,
+            "manageScheduleEnabled" => tools.manage_schedule_enabled,
+            "memory" => state.memory,
+            "pluginDirectories" => plugins.directories,
+            "skillDirectories" => skills.directories,
+            "agentDirectories" => agents.directories,
+            "hookDirectories" => hooks.directories,
+            "instructionDirectories" => instructions.directories,
+            "enableMcpApps" => mcp.enable_apps,
             "model" => model,
-            "reasoningEffort" => reasoning_effort,
-            "allowMultipleToolCalls" => allow_multiple_tool_calls,
-            "contextTier" => context_tier,
-            "autopilot" => autopilot,
-            "permissionMode" => permission_mode,
+            "reasoningEffort" => inference.reasoning_effort,
+            "allowMultipleToolCalls" => inference.allow_multiple_tool_calls,
+            "contextTier" => inference.context_tier,
+            "providers" => inference.providers,
+            "models" => inference.models,
+            "capi" => github.capi,
+            "autopilot" => execution.autopilot,
+            "permissionMode" => permissions.mode,
         }
     };
 }
 
-fn config_from_host(settings: &HashMap<String, Value>) -> Result<SessionConfig, Error> {
-    let mut config = SessionConfig::default();
+fn config_from_host(settings: &HashMap<String, Value>) -> Result<CreateSessionOptions, Error> {
+    let mut config = CreateSessionOptions::default();
     macro_rules! decode {
-                    ($($name:literal => $field:ident,)*) => {
-                        for (key, value) in settings {
-                            match key.as_str() {
-                                "sessionId" => config.session_id = Deserialize::deserialize(value)?,
-                                "refreshCustomInstructions" => config.refresh_custom_instructions = Deserialize::deserialize(value)?,
-                                $($name => config.$field = Deserialize::deserialize(value)?,)*
-                                _ => return Err(handoff_error("Unsupported AHP session configuration setting")),
-                            }
-                        }
-                    };
+        ($($name:literal => $($field:ident).+,)*) => {
+            for (name, value) in settings {
+                match name.as_str() {
+                    "sessionId" => config.session_id = Deserialize::deserialize(value)?,
+                    "refreshCustomInstructions" => config.instructions.refresh_custom_instructions = Deserialize::deserialize(value)?,
+                    "defaultProvider" => config.inference.default_provider = Some(Deserialize::deserialize(value)?),
+                    $($name => config.$($field).+ = Deserialize::deserialize(value)?,)*
+                    _ => return Err(handoff_error("Unsupported AHP session configuration setting")),
                 }
+            }
+        };
+    }
     host_settings!(decode);
     Ok(config)
 }
 
-pub(crate) fn config_for_host(config: &SessionConfig) -> Result<Value, Error> {
+pub(crate) fn config_for_host(config: &CreateSessionOptions) -> Result<Value, Error> {
     let mut settings = serde_json::Map::new();
     if let Some(id) = &config.session_id {
         settings.insert("sessionId".into(), serde_json::to_value(id)?);
     }
-    if let Some(refresh) = config.refresh_custom_instructions {
+    if let Some(refresh) = config.instructions.refresh_custom_instructions {
         settings.insert("refreshCustomInstructions".into(), Value::Bool(refresh));
     }
+    if let Some(value) = &config.inference.default_provider {
+        settings.insert("defaultProvider".into(), serde_json::to_value(value)?);
+    }
     macro_rules! encode {
-                    ($($name:literal => $field:ident,)*) => {
-                        $(if let Some(value) = &config.$field {
-                            settings.insert($name.to_owned(), serde_json::to_value(value)?);
-                        })*
-                    };
-                }
+        ($($name:literal => $($field:ident).+,)*) => {
+            $(if let Some(value) = &config.$($field).+ {
+                settings.insert($name.to_owned(), serde_json::to_value(value)?);
+            })*
+        };
+    }
     host_settings!(encode);
     Ok(Value::Object(settings))
 }
 
 fn resume_config_from_host(
     settings: &HashMap<String, Value>,
-) -> Result<ResumeSessionConfig, Error> {
+) -> Result<ResumeSessionOptions, Error> {
     let id = settings
         .get("sessionId")
         .and_then(Value::as_str)
         .ok_or_else(|| handoff_error("AHP resume requires sessionId"))?;
-    let mut config = ResumeSessionConfig::new(id.into());
+    let mut config = ResumeSessionOptions::new(id.into());
     macro_rules! decode {
-        ($($name:literal => $field:ident,)*) => {
-            for (key, value) in settings {
-                match key.as_str() {
+        ($($name:literal => $($field:ident).+,)*) => {
+            for (name, value) in settings {
+                match name.as_str() {
                     "sessionId" => {},
                     "continuePendingWork" => config.continue_pending_work = Deserialize::deserialize(value)?,
                     "suppressResumeEvent" => config.suppress_resume_event = Deserialize::deserialize(value)?,
                     "allowTranscriptRecovery" => config.allow_transcript_recovery = Deserialize::deserialize(value)?,
-                    $($name => config.$field = Deserialize::deserialize(value)?,)*
+                    "defaultProvider" => config.inference.default_provider = Some(Deserialize::deserialize(value)?),
+                    $($name => config.$($field).+ = Deserialize::deserialize(value)?,)*
                     _ => return Err(handoff_error("Unsupported AHP resume configuration setting")),
                 }
             }
@@ -1399,15 +1483,18 @@ fn resume_config_from_host(
     Ok(config)
 }
 
-pub(crate) fn resume_config_for_host(config: &ResumeSessionConfig) -> Result<Value, Error> {
+pub(crate) fn resume_config_for_host(config: &ResumeSessionOptions) -> Result<Value, Error> {
     let mut settings = serde_json::Map::new();
     settings.insert(
         "sessionId".into(),
         serde_json::to_value(&config.session_id)?,
     );
+    if let Some(value) = &config.inference.default_provider {
+        settings.insert("defaultProvider".into(), serde_json::to_value(value)?);
+    }
     macro_rules! encode {
-        ($($name:literal => $field:ident,)*) => {
-            $(if let Some(value) = &config.$field {
+        ($($name:literal => $($field:ident).+,)*) => {
+            $(if let Some(value) = &config.$($field).+ {
                 settings.insert($name.to_owned(), serde_json::to_value(value)?);
             })*
         };

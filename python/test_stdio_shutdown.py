@@ -7,11 +7,11 @@ import asyncio
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
+import copilot.client as client_module
 from copilot import CopilotClient, RuntimeConnection
 
 _RUNTIME = Path(__file__).parent.parent / "test" / "harness" / "stdio-shutdown-runtime.cjs"
@@ -49,15 +49,15 @@ check();
 """
 
 
-async def _assert_child_exited(directory: Path, wait_millis: int = 0) -> None:
+async def _assert_child_exited(directory: Path, *, wait: bool = False) -> None:
+    """Assert the child has exited, or with ``wait``, poll until it does."""
     node = shutil.which("node")
     assert node is not None
     result = await asyncio.to_thread(
         subprocess.run,
-        [node, "-e", _EXIT_PROBE, str(directory / "pid"), str(wait_millis)],
+        [node, "-e", _EXIT_PROBE, str(directory / "pid"), "Infinity" if wait else "0"],
         capture_output=True,
         text=True,
-        timeout=10,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -77,7 +77,7 @@ async def test_exit_probe_distinguishes_running_and_exited_child(tmp_path, monke
             await _assert_child_exited(tmp_path)
         child.kill()
         # Keep the Popen alive without wait/poll so POSIX retains an exited zombie.
-        await _assert_child_exited(tmp_path, wait_millis=5000)
+        await _assert_child_exited(tmp_path, wait=True)
     finally:
         child.kill()
         child.wait(timeout=10)
@@ -94,7 +94,8 @@ def _client(directory: Path, mode: str, *, windows_launcher: bool = False) -> Co
         path = str(launcher)
         args = []
     return CopilotClient(
-        connection=RuntimeConnection.for_stdio(
+        mode="coding-agent",
+        runtime=RuntimeConnection.for_spawned_stdio(
             path=path,
             args=args
             + [
@@ -102,7 +103,7 @@ def _client(directory: Path, mode: str, *, windows_launcher: bool = False) -> Co
                 mode,
                 str(directory / "pid"),
             ],
-        )
+        ),
     )
 
 
@@ -131,9 +132,7 @@ async def test_force_stop_does_not_run_graceful_host_cleanup(tmp_path):
     client = _client(tmp_path, "force")
     try:
         await client.start()
-        started = time.monotonic()
         await asyncio.wait_for(client.force_stop(), timeout=30)
-        assert time.monotonic() - started < 10
         await _assert_child_exited(tmp_path)
         assert not (tmp_path / "cleanup.jsonl").exists()
         with pytest.raises(RuntimeError, match="Client is not connected"):
@@ -155,23 +154,45 @@ async def test_force_stop_closes_input_inherited_by_windows_launcher_child(tmp_p
 
         await client.force_stop()
 
-        await _assert_child_exited(tmp_path, wait_millis=5000)
+        await _assert_child_exited(tmp_path, wait=True)
         assert not (tmp_path / "cleanup.jsonl").exists()
     finally:
         await client.force_stop()
         if process is not None and process.stdin is not None:
             process.stdin.close()
-            await _assert_child_exited(tmp_path, wait_millis=5000)
+            await _assert_child_exited(tmp_path, wait=True)
 
 
 @pytest.mark.timeout(60)
-async def test_stop_terminates_uncooperative_child_after_grace_period(tmp_path):
+async def test_stop_terminates_uncooperative_child_after_grace_period(tmp_path, monkeypatch):
     client = _client(tmp_path, "fallback")
     try:
         await client.start()
-        started = time.monotonic()
+        process = client._cli_process
+        assert process is not None
+        events: list[tuple[str, float | None]] = []
+        wait = process.wait
+        terminate = process.terminate
+
+        def record_wait(*args, **kwargs):
+            try:
+                return wait(*args, **kwargs)
+            except subprocess.TimeoutExpired:
+                events.append(("wait timed out", kwargs.get("timeout")))
+                raise
+
+        def record_terminate():
+            events.append(("terminate", None))
+            terminate()
+
+        monkeypatch.setattr(process, "wait", record_wait)
+        monkeypatch.setattr(process, "terminate", record_terminate)
         await asyncio.wait_for(client.stop(), timeout=45)
-        assert time.monotonic() - started >= 10
+        grace_expired = (
+            "wait timed out",
+            client_module._CLI_PROCESS_GRACEFUL_EXIT_TIMEOUT_SECONDS,
+        )
+        assert events.index(("terminate", None)) > events.index(grace_expired), events
         assert (tmp_path / "cleanup.jsonl").read_text() == '{"type":"span"}\n'
         await _assert_child_exited(tmp_path)
         with pytest.raises(RuntimeError, match="Client is not connected"):

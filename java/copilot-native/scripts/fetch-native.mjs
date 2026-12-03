@@ -21,7 +21,6 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { findRuntimeRoot } from '../../../scripts/runtime-layout.mjs';
 import { runtimeReleaseUrl } from '../../../scripts/runtime-release.mjs';
 
 const excludedTopLevel = new Set([
@@ -71,9 +70,10 @@ const platformPropertiesPath = path.join(resourceDir, 'platform.properties');
 const expectedPlatformProperties = `classifier=${classifier}\nversion=${version}\n`;
 const stagingSchema = 'hostless-runtime-v3';
 const stampPath = path.join(outDir, '.version');
-const runtimeRoot = findRuntimeRoot(repoRoot);
+const runtimeRoot = path.resolve(repoRoot, '../..');
 const localPackageRoot =
-  !process.env.COPILOT_CLI_RELEASE_TARBALL && runtimeRoot
+  !process.env.COPILOT_CLI_RELEASE_TARBALL &&
+  fs.statSync(path.join(runtimeRoot, 'script/sea-build.ts'), { throwIfNoEntry: false })?.isFile()
     ? path.join(runtimeRoot, 'dist-cli')
     : undefined;
 if (localPackageRoot && !fs.statSync(localPackageRoot, { throwIfNoEntry: false })?.isDirectory()) {
@@ -106,6 +106,7 @@ if (
     stampTreeDigest === currentTreeDigest &&
     currentPlatformProperties === expectedPlatformProperties
   ) {
+    removeStagedVoiceArtifacts(stampLines);
     console.log(`${assetName} already staged at ${runtimePath}`);
     process.exit(0);
   }
@@ -232,6 +233,38 @@ fs.writeFileSync(stampPath, `${stagingSchema}\n${version}\n${expectedHash}\n${tr
 
 console.log(`Staged ${runtimePath}`);
 
+// A tree staged before the voice filter is migrated in place, so a verified
+// tree stays usable offline and clean trees keep their stamp.
+function removeStagedVoiceArtifacts(stampLines) {
+  const voiceRoots = new Set();
+  for (const file of walkFiles(resourceDir)) {
+    const parts = path.relative(resourceDir, file).split(path.sep);
+    const index = parts.findIndex(isCliVoiceArtifact);
+    if (index !== -1) {
+      voiceRoots.add(path.join(resourceDir, ...parts.slice(0, index + 1)));
+    }
+  }
+  if (voiceRoots.size === 0) {
+    return;
+  }
+  for (const voiceRoot of voiceRoots) {
+    fs.rmSync(voiceRoot, { recursive: true, force: true });
+  }
+  const retainedInventory = fs
+    .readFileSync(inventoryPath, 'utf8')
+    .split('\n')
+    .filter((line) => line && !line.split('\t')[1]?.split('/').some(isCliVoiceArtifact));
+  fs.writeFileSync(inventoryPath, `${retainedInventory.join('\n')}\n`);
+  stampLines[3] = digestTree(resourceDir);
+  fs.writeFileSync(stampPath, `${stampLines.join('\n')}\n`);
+}
+
+// The CLI voice service, its .path references, and its native asset
+// generations. SDK clients have no voice API.
+function isCliVoiceArtifact(part) {
+  return part === 'copilot-voice' || part.startsWith('copilot-voice.') || part.startsWith('copilot-voice-assets.');
+}
+
 function hostlessRuntimePath(packageRelative, platform) {
   if (packageRelative.includes('\\')) {
     return null;
@@ -249,6 +282,7 @@ function hostlessRuntimePath(packageRelative, platform) {
     (topLevel.startsWith('voice-') && topLevel.endsWith('.js')) ||
     fileName === 'cli-native.node' ||
     parts.includes('mediaremote-adapter') ||
+    parts.some(isCliVoiceArtifact) ||
     fileName.startsWith('copilot-runtime-bin')
   ) {
     return null;

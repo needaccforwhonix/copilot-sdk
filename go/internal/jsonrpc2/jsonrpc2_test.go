@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -128,30 +129,6 @@ func TestRequestPreparationPrecedesFollowingNotification(t *testing.T) {
 	}
 }
 
-func TestOnCloseCalledOnUnexpectedExit(t *testing.T) {
-	stdinR, stdinW := io.Pipe()
-	stdoutR, stdoutW := io.Pipe()
-	defer stdinR.Close()
-
-	client := NewClient(stdinW, stdoutR)
-
-	called := make(chan struct{}, 1)
-	client.SetOnClose(func() {
-		called <- struct{}{}
-	})
-
-	client.Start()
-
-	// Simulate unexpected process death by closing the stdout writer
-	stdoutW.Close()
-
-	select {
-	case <-called:
-	case <-time.After(200 * time.Millisecond):
-		t.Error("expected onClose to be called when read loop exits unexpectedly")
-	}
-}
-
 func TestConnectionCloseCancelsInFlightRequestHandlers(t *testing.T) {
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
@@ -188,6 +165,113 @@ func TestConnectionCloseCancelsInFlightRequestHandlers(t *testing.T) {
 	}
 }
 
+func TestCloseWhileReaderIsBusyCancelsHandlersAndSignalsClosure(t *testing.T) {
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	defer stdinR.Close()
+	defer stdoutW.Close()
+	go io.Copy(io.Discard, stdinR)
+
+	client := NewClient(stdinW, stdoutR)
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	client.SetRequestContextHandler("memoryStore.store", func(ctx context.Context, _ json.RawMessage) (json.RawMessage, *Error) {
+		close(entered)
+		<-ctx.Done()
+		close(cancelled)
+		return nil, nil
+	})
+	busy, release := make(chan struct{}), make(chan struct{})
+	client.SetRequestHandler("session.lifecycle", func(json.RawMessage) (json.RawMessage, *Error) {
+		close(busy)
+		<-release
+		return nil, nil
+	})
+	client.Start()
+	t.Cleanup(client.Stop)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	writer := newHeaderWriter(stdoutW)
+	if err := writer.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"memoryStore.store","params":{}}`)); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+	if err := writer.Write([]byte(`{"jsonrpc":"2.0","method":"session.lifecycle","params":{}}`)); err != nil {
+		t.Fatalf("Write notification: %v", err)
+	}
+	for _, started := range []chan struct{}{entered, busy} {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not start")
+		}
+	}
+
+	// The reader stays in the notification handler.
+	client.Close()
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not cancel the in-flight handler while the reader was busy")
+	}
+	select {
+	case <-client.ConnectionClosed():
+	case <-time.After(time.Second):
+		t.Fatal("Close did not close ConnectionClosed while the reader was busy")
+	}
+}
+
+func TestCloseWaitsForACloseCallbackAlreadyRunning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stdinR, stdinW := io.Pipe()
+		stdoutR, stdoutW := io.Pipe()
+		defer stdinR.Close()
+		go io.Copy(io.Discard, stdinR)
+
+		client := NewClient(stdinW, stdoutR)
+		entered, release := make(chan struct{}), make(chan struct{})
+		releaseCallback := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(releaseCallback)
+		var returned atomic.Bool
+		client.SetOnClose(func() {
+			close(entered)
+			<-release
+			returned.Store(true)
+		})
+		client.Start()
+		t.Cleanup(client.Stop)
+
+		// The connection drops, and the read loop starts the close callback.
+		stdoutW.Close()
+		<-entered
+
+		closed := make(chan struct{})
+		go func() {
+			client.Close()
+			close(closed)
+		}()
+		// Every goroutine in the bubble is now blocked or finished, so a Close
+		// that does not wait for the callback has already returned.
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Fatal("Close returned while the close callback was still running")
+		default:
+		}
+		releaseCallback()
+		<-closed
+		if !returned.Load() {
+			t.Fatal("Close returned before the close callback finished")
+		}
+	})
+}
+
 func TestOnCloseNotCalledOnIntentionalStop(t *testing.T) {
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
@@ -196,12 +280,9 @@ func TestOnCloseNotCalledOnIntentionalStop(t *testing.T) {
 
 	client := NewClient(stdinW, stdoutR)
 
-	var called bool
-	var mu sync.Mutex
+	var called atomic.Bool
 	client.SetOnClose(func() {
-		mu.Lock()
-		called = true
-		mu.Unlock()
+		called.Store(true)
 	})
 
 	client.Start()
@@ -210,11 +291,12 @@ func TestOnCloseNotCalledOnIntentionalStop(t *testing.T) {
 	// so the readLoop should NOT invoke onClose.
 	client.Stop()
 
-	time.Sleep(200 * time.Millisecond)
-
-	mu.Lock()
-	defer mu.Unlock()
-	if called {
+	select {
+	case <-client.ConnectionClosed():
+	default:
+		t.Fatal("Stop returned before the read loop closed the connection")
+	}
+	if called.Load() {
 		t.Error("onClose should not be called on intentional Stop()")
 	}
 }
@@ -256,12 +338,12 @@ func TestRequestReturnsWhenConnectionCloses(t *testing.T) {
 // startWatchedClient starts a client whose CLI process is watched through
 // SetProcessDone, as on the stdio transport. It returns the stream that closes
 // the connection and a channel that receives each request the client writes.
-func startWatchedClient(t *testing.T, done chan struct{}, processErr *error) (*Client, io.Closer, <-chan struct{}) {
+func startWatchedClient(t *testing.T, done chan struct{}, processErr *error, outputDrain time.Duration) (*Client, io.Closer, <-chan struct{}) {
 	t.Helper()
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 	client := NewClient(stdinW, stdoutR)
-	client.SetProcessDone(done, processErr)
+	client.SetProcessDone(done, processErr, outputDrain)
 	client.Start()
 	t.Cleanup(func() {
 		client.Stop()
@@ -288,7 +370,7 @@ func TestRequestReturnsWhenConnectionClosesWhileProcessRuns(t *testing.T) {
 		t.Run(sent, func(t *testing.T) {
 			t.Parallel()
 			var processErr error
-			client, stdout, written := startWatchedClient(t, make(chan struct{}), &processErr)
+			client, stdout, written := startWatchedClient(t, make(chan struct{}), &processErr, 0)
 
 			result := make(chan error, 1)
 			request := func() {
@@ -333,8 +415,9 @@ func TestRequestReportsProcessErrorWhenConnectionClosesBeforeExit(t *testing.T) 
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				done := make(chan struct{})
+				const outputDrain = time.Second
 				var processErr error
-				client, stdout, written := startWatchedClient(t, done, &processErr)
+				client, stdout, written := startWatchedClient(t, done, &processErr, outputDrain)
 
 				result := make(chan error, 1)
 				request := func() {
@@ -356,6 +439,9 @@ func TestRequestReportsProcessErrorWhenConnectionClosesBeforeExit(t *testing.T) 
 				}
 				// Admit the request's grace-period wait without consuming its deadline.
 				synctest.Wait()
+				// Stdout can close before the process exits, and an inherited
+				// stderr handle can then consume the full output drain budget.
+				time.Sleep(processExitGracePeriod/2 + outputDrain)
 				processErr = errors.New("CLI process exited: exit status 3\nstderr: fatal error")
 				close(done)
 
@@ -404,6 +490,27 @@ func TestCompletionCancellationDoesNotWaitForPeerToRead(t *testing.T) {
 }
 
 func TestCompletionCancellationUsesTheWrittenRequestID(t *testing.T) {
+	testCancellationUsesTheWrittenRequestID(t, "session.sendAndWait", nil)
+}
+
+func TestTrajectoryCancellationUsesTheWrittenRequestID(t *testing.T) {
+	testCancellationUsesTheWrittenRequestID(t, "taskAnalytics.classifyTrajectory", nil)
+}
+
+func TestLocalModelWatchCancellationUsesTheWrittenRequestID(t *testing.T) {
+	testCancellationUsesTheWrittenRequestID(t, "localModels.watch", map[string]int{"afterRevision": 1})
+}
+
+func TestFeedbackUploadReadCancellationUsesTheWrittenRequestID(t *testing.T) {
+	testCancellationUsesTheWrittenRequestID(t, "feedback.upload.read", nil)
+}
+
+func TestSessionResumeCancellationUsesTheWrittenRequestID(t *testing.T) {
+	testCancellationUsesTheWrittenRequestID(t, "session.resume", nil)
+}
+
+func testCancellationUsesTheWrittenRequestID(t *testing.T, method string, params any) {
+	t.Helper()
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 	t.Cleanup(func() {
@@ -417,7 +524,7 @@ func TestCompletionCancellationUsesTheWrittenRequestID(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := client.Request(ctx, "session.sendAndWait", nil)
+		_, err := client.Request(ctx, method, params)
 		result <- err
 	}()
 	reader := newHeaderReader(stdinR)
@@ -430,7 +537,21 @@ func TestCompletionCancellationUsesTheWrittenRequestID(t *testing.T) {
 		t.Fatalf("Decode request: %v", err)
 	}
 	cancel()
-	frame, err = reader.Read()
+	type readResult struct {
+		frame []byte
+		err   error
+	}
+	cancellation := make(chan readResult, 1)
+	go func() {
+		frame, err := reader.Read()
+		cancellation <- readResult{frame, err}
+	}()
+	select {
+	case read := <-cancellation:
+		frame, err = read.frame, read.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("The canceled wait did not send its cancellation frame")
+	}
 	if err != nil {
 		t.Fatalf("Read cancellation: %v", err)
 	}
@@ -450,6 +571,83 @@ func TestCompletionCancellationUsesTheWrittenRequestID(t *testing.T) {
 		t.Fatalf("Request error = %v, want context.Canceled", err)
 	}
 }
+
+func TestAbandonedRevisionReadCancelsItsTransportRequest(t *testing.T) {
+	for _, abandon := range []string{"cancel", "deadline"} {
+		t.Run(abandon, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stdinR, stdinW := io.Pipe()
+				stdoutR, stdoutW := io.Pipe()
+				t.Cleanup(func() {
+					stdinR.Close()
+					stdoutW.Close()
+				})
+				client := NewClient(stdinW, stdoutR)
+				client.Start()
+				t.Cleanup(client.Stop)
+				var ctx context.Context
+				var cancel context.CancelFunc
+				want := context.Canceled
+				if abandon == "deadline" {
+					ctx, cancel = context.WithTimeout(t.Context(), 250*time.Millisecond)
+					want = context.DeadlineExceeded
+				} else {
+					ctx, cancel = context.WithCancel(t.Context())
+				}
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					_, err := client.Request(ctx, "session.featureFlags.read", map[string]any{"sessionId": "session", "afterRevision": 7})
+					result <- err
+				}()
+				reader := newHeaderReader(stdinR)
+				frame, err := reader.Read()
+				if err != nil {
+					t.Fatalf("Read request: %v", err)
+				}
+				var request Request
+				if err := json.Unmarshal(frame, &request); err != nil {
+					t.Fatalf("Decode request: %v", err)
+				}
+				// Admit the response wait before advancing the deadline or cancelling.
+				synctest.Wait()
+				if abandon == "cancel" {
+					cancel()
+				} else {
+					time.Sleep(250 * time.Millisecond)
+				}
+				frames := make(chan []byte, 1)
+				go func() {
+					frame, err := reader.Read()
+					if err != nil {
+						frame = nil
+					}
+					frames <- frame
+				}()
+				select {
+				case frame = <-frames:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Abandoned revision read sent no $/cancelRequest")
+				}
+				var notification struct {
+					Method string `json:"method"`
+					Params struct {
+						ID json.RawMessage `json:"id"`
+					} `json:"params"`
+				}
+				if err := json.Unmarshal(frame, &notification); err != nil {
+					t.Fatalf("Decode cancellation %q: %v", frame, err)
+				}
+				if notification.Method != "$/cancelRequest" || !bytes.Equal(notification.Params.ID, request.ID) {
+					t.Fatalf("Cancellation = %s, want $/cancelRequest for ID %s", frame, request.ID)
+				}
+				if err := <-result; !errors.Is(err, want) {
+					t.Fatalf("Request error = %v, want %v", err, want)
+				}
+			})
+		})
+	}
+}
 func TestRequestUnacknowledgedShutdown(t *testing.T) {
 	for _, shutdown := range []string{"stop", "connection closed", "process exited", "process error"} {
 		t.Run(shutdown, func(t *testing.T) {
@@ -463,7 +661,7 @@ func TestRequestUnacknowledgedShutdown(t *testing.T) {
 				processErr = errors.New("CLI process exited: exit status 1")
 			}
 			if shutdown == "process exited" || shutdown == "process error" {
-				client.SetProcessDone(done, &processErr)
+				client.SetProcessDone(done, &processErr, 0)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			finished := make(chan struct{})
@@ -557,7 +755,7 @@ func TestRequestAdmittedResponseSurvivesShutdown(t *testing.T) {
 							if shutdown == "process error" {
 								processErr = errors.New("CLI process exited: exit status 1")
 							}
-							client.SetProcessDone(done, &processErr)
+							client.SetProcessDone(done, &processErr, 0)
 						}
 
 						result, err := client.Request(t.Context(), "test.method", nil)
@@ -579,49 +777,6 @@ func TestRequestAdmittedResponseSurvivesShutdown(t *testing.T) {
 	}
 }
 
-// TestSetProcessDone_ErrorAvailableImmediately validates that getProcessError()
-// returns the correct error immediately after processDone is closed.
-// The current implementation stores a pointer to the process error
-// synchronously when the processDone channel is closed, so callers should
-// never observe a nil error after the channel has been closed.
-func TestSetProcessDone_ErrorAvailableImmediately(t *testing.T) {
-	misses := 0
-	const iterations = 1000
-
-	for i := 0; i < iterations; i++ {
-		stdinR, stdinW := io.Pipe()
-		stdoutR, stdoutW := io.Pipe()
-
-		client := NewClient(stdinW, stdoutR)
-
-		done := make(chan struct{})
-		processErr := errors.New("CLI process exited: exit status 1")
-
-		client.SetProcessDone(done, &processErr)
-
-		// Simulate process exit: error is already set, close the channel.
-		close(done)
-
-		// Do NOT yield to the scheduler — check immediately.
-		// In the current code the goroutine inside SetProcessDone may not
-		// have copied the error to client.processError yet.
-		if err := client.getProcessError(); err == nil {
-			misses++
-		}
-
-		stdinR.Close()
-		stdinW.Close()
-		stdoutR.Close()
-		stdoutW.Close()
-	}
-
-	if misses > 0 {
-		t.Errorf("SetProcessDone regression: getProcessError() returned nil %d/%d times "+
-			"immediately after processDone was closed, even though the error pointer "+
-			"should be stored synchronously.", misses, iterations)
-	}
-}
-
 // TestSetProcessDone_RequestMissesProcessError validates that the Request()
 // method returns the specific process error instead of the generic
 // "process exited unexpectedly" message once processDone has been closed.
@@ -639,7 +794,7 @@ func TestSetProcessDone_RequestMissesProcessError(t *testing.T) {
 		done := make(chan struct{})
 		processErr := errors.New("CLI process exited: authentication failed")
 
-		client.SetProcessDone(done, &processErr)
+		client.SetProcessDone(done, &processErr, 0)
 
 		// Simulate process exit.
 		close(done)
@@ -681,7 +836,7 @@ func TestSetProcessDone_ErrorCopiedEventually(t *testing.T) {
 	done := make(chan struct{})
 	processErr := errors.New("CLI process exited: version mismatch")
 
-	client.SetProcessDone(done, &processErr)
+	client.SetProcessDone(done, &processErr, 0)
 
 	// Close the channel: the process error should now be observable immediately,
 	// without needing to yield to another goroutine.

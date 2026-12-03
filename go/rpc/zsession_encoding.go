@@ -4,8 +4,10 @@
 package rpc
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
 )
 
@@ -21,6 +23,7 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 		Data       json.RawMessage  `json:"data"`
 		Ephemeral  *bool            `json:"ephemeral,omitempty"`
 		ID         string           `json:"id"`
+		OccurredAt *time.Time       `json:"occurredAt,omitempty"`
 		ParentID   *string          `json:"parentId"`
 		Timestamp  time.Time        `json:"timestamp"`
 		Type       SessionEventType `json:"type"`
@@ -33,6 +36,7 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 	e.Checkpoint = raw.Checkpoint
 	e.Ephemeral = raw.Ephemeral
 	e.ID = raw.ID
+	e.OccurredAt = raw.OccurredAt
 	e.ParentID = raw.ParentID
 	e.Timestamp = raw.Timestamp
 
@@ -273,6 +277,30 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 		e.Data = &d
 	case SessionEventTypeHumanResponseRecorded:
 		var d HumanResponseRecordedData
+		if err := json.Unmarshal(raw.Data, &d); err != nil {
+			return err
+		}
+		e.Data = &d
+	case SessionEventTypeIdeAddFileReference:
+		var d IdeAddFileReferenceData
+		if err := json.Unmarshal(raw.Data, &d); err != nil {
+			return err
+		}
+		e.Data = &d
+	case SessionEventTypeIdeConnectionChanged:
+		var d IdeConnectionChangedData
+		if err := json.Unmarshal(raw.Data, &d); err != nil {
+			return err
+		}
+		e.Data = &d
+	case SessionEventTypeIdeElicitationComplete:
+		var d IdeElicitationCompleteData
+		if err := json.Unmarshal(raw.Data, &d); err != nil {
+			return err
+		}
+		e.Data = &d
+	case SessionEventTypeIdeSelectionChanged:
+		var d IdeSelectionChangedData
 		if err := json.Unmarshal(raw.Data, &d); err != nil {
 			return err
 		}
@@ -529,6 +557,12 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		e.Data = &d
+	case SessionEventTypeSessionCompactionSummarized:
+		var d SessionCompactionSummarizedData
+		if err := json.Unmarshal(raw.Data, &d); err != nil {
+			return err
+		}
+		e.Data = &d
 	case SessionEventTypeSessionCompletionReceipt:
 		var d SessionCompletionReceiptData
 		if err := json.Unmarshal(raw.Data, &d); err != nil {
@@ -573,6 +607,12 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 		e.Data = &d
 	case SessionEventTypeSessionExtensionsLoaded:
 		var d SessionExtensionsLoadedData
+		if err := json.Unmarshal(raw.Data, &d); err != nil {
+			return err
+		}
+		e.Data = &d
+	case SessionEventTypeSessionFeedbackNudge:
+		var d SessionFeedbackNudgeData
 		if err := json.Unmarshal(raw.Data, &d); err != nil {
 			return err
 		}
@@ -751,6 +791,12 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		e.Data = &d
+	case SessionEventTypeSessionSandboxStateChanged:
+		var d SessionSandboxStateChangedData
+		if err := json.Unmarshal(raw.Data, &d); err != nil {
+			return err
+		}
+		e.Data = &d
 	case SessionEventTypeSessionScheduleCancelled:
 		var d SessionScheduleCancelledData
 		if err := json.Unmarshal(raw.Data, &d); err != nil {
@@ -765,6 +811,12 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 		e.Data = &d
 	case SessionEventTypeSessionScheduleRearmed:
 		var d SessionScheduleRearmedData
+		if err := json.Unmarshal(raw.Data, &d); err != nil {
+			return err
+		}
+		e.Data = &d
+	case SessionEventTypeSessionSensitivityLabelObservation:
+		var d SessionSensitivityLabelObservationData
 		if err := json.Unmarshal(raw.Data, &d); err != nil {
 			return err
 		}
@@ -931,12 +983,6 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		e.Data = &d
-	case SessionEventTypeToolExecutionPartialResult:
-		var d ToolExecutionPartialResultData
-		if err := json.Unmarshal(raw.Data, &d); err != nil {
-			return err
-		}
-		e.Data = &d
 	case SessionEventTypeToolExecutionProgress:
 		var d ToolExecutionProgressData
 		if err := json.Unmarshal(raw.Data, &d); err != nil {
@@ -1015,24 +1061,6 @@ func (e *SessionEvent) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (e *SessionEventWithAutoModeRecovery) UnmarshalJSON(data []byte) error {
-	var event SessionEvent
-	if err := json.Unmarshal(data, &event); err != nil {
-		return err
-	}
-	if event.Type() == SessionEventTypeCapabilitiesChanged {
-		var raw struct {
-			Data CapabilitiesChangedDataWithAutoModeRecovery `json:"data"`
-		}
-		if err := json.Unmarshal(data, &raw); err != nil {
-			return err
-		}
-		event.Data = &raw.Data
-	}
-	e.SessionEvent = event
-	return nil
-}
-
 func (e SessionEvent) MarshalJSON() ([]byte, error) {
 	type rawEvent struct {
 		AgentID    *string          `json:"agentId,omitempty"`
@@ -1040,6 +1068,7 @@ func (e SessionEvent) MarshalJSON() ([]byte, error) {
 		Data       any              `json:"data"`
 		Ephemeral  *bool            `json:"ephemeral,omitempty"`
 		ID         string           `json:"id"`
+		OccurredAt *time.Time       `json:"occurredAt,omitempty"`
 		ParentID   *string          `json:"parentId"`
 		Timestamp  time.Time        `json:"timestamp"`
 		Type       SessionEventType `json:"type"`
@@ -1050,6 +1079,7 @@ func (e SessionEvent) MarshalJSON() ([]byte, error) {
 		Data:       e.Data,
 		Ephemeral:  e.Ephemeral,
 		ID:         e.ID,
+		OccurredAt: e.OccurredAt,
 		ParentID:   e.ParentID,
 		Timestamp:  e.Timestamp,
 		Type:       e.Type(),
@@ -1080,12 +1110,14 @@ func (r *UserMessageData) UnmarshalJSON(data []byte) error {
 		ClientTurnID                     *string               `json:"clientTurnId,omitempty"`
 		Content                          string                `json:"content"`
 		Delivery                         *UserMessageDelivery  `json:"delivery,omitempty"`
+		HasSubmittedTask                 *bool                 `json:"hasSubmittedTask,omitempty"`
 		InteractionID                    *string               `json:"interactionId,omitempty"`
 		IsAutopilotContinuation          *bool                 `json:"isAutopilotContinuation,omitempty"`
 		MessageID                        *string               `json:"messageId,omitempty"`
 		NativeDocumentPathFallbackPaths  []string              `json:"nativeDocumentPathFallbackPaths,omitzero"`
 		ParentAgentTaskID                *string               `json:"parentAgentTaskId,omitempty"`
 		ResponsesReasoning               *ResponsesReasoning   `json:"responsesReasoning,omitempty"`
+		ResponsesTextFormat              *ResponsesTextFormat  `json:"responsesTextFormat,omitempty"`
 		Source                           *string               `json:"source,omitempty"`
 		SupportedNativeDocumentMIMETypes []string              `json:"supportedNativeDocumentMimeTypes,omitzero"`
 		TransformedContent               *string               `json:"transformedContent,omitempty"`
@@ -1110,12 +1142,14 @@ func (r *UserMessageData) UnmarshalJSON(data []byte) error {
 	r.ClientTurnID = raw.ClientTurnID
 	r.Content = raw.Content
 	r.Delivery = raw.Delivery
+	r.HasSubmittedTask = raw.HasSubmittedTask
 	r.InteractionID = raw.InteractionID
 	r.IsAutopilotContinuation = raw.IsAutopilotContinuation
 	r.MessageID = raw.MessageID
 	r.NativeDocumentPathFallbackPaths = raw.NativeDocumentPathFallbackPaths
 	r.ParentAgentTaskID = raw.ParentAgentTaskID
 	r.ResponsesReasoning = raw.ResponsesReasoning
+	r.ResponsesTextFormat = raw.ResponsesTextFormat
 	r.Source = raw.Source
 	r.SupportedNativeDocumentMIMETypes = raw.SupportedNativeDocumentMIMETypes
 	r.TransformedContent = raw.TransformedContent
@@ -1444,12 +1478,6 @@ func unmarshalToolExecutionCompleteContent(data []byte) (ToolExecutionCompleteCo
 			return nil, err
 		}
 		return &d, nil
-	case ToolExecutionCompleteContentTypeTerminal:
-		var d ToolExecutionCompleteContentTerminal
-		if err := json.Unmarshal(data, &d); err != nil {
-			return nil, err
-		}
-		return &d, nil
 	case ToolExecutionCompleteContentTypeText:
 		var d ToolExecutionCompleteContentText
 		if err := json.Unmarshal(data, &d); err != nil {
@@ -1589,17 +1617,6 @@ func (r ToolExecutionCompleteContentShellExit) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func (r ToolExecutionCompleteContentTerminal) MarshalJSON() ([]byte, error) {
-	type alias ToolExecutionCompleteContentTerminal
-	return json.Marshal(struct {
-		Type ToolExecutionCompleteContentType `json:"type"`
-		alias
-	}{
-		Type:  r.Type(),
-		alias: alias(r),
-	})
-}
-
 func (r ToolExecutionCompleteContentText) MarshalJSON() ([]byte, error) {
 	type alias ToolExecutionCompleteContentText
 	return json.Marshal(struct {
@@ -1620,7 +1637,9 @@ func (r *ToolExecutionCompleteResult) UnmarshalJSON(data []byte) error {
 		DetailedContent     *string                          `json:"detailedContent,omitempty"`
 		MCPMeta             any                              `json:"mcpMeta,omitempty"`
 		MCPResultMeta       map[string]any                   `json:"mcpResultMeta,omitzero"`
+		SensitivityLabel    *SensitivityLabel                `json:"sensitivityLabel,omitempty"`
 		StructuredContent   any                              `json:"structuredContent,omitempty"`
+		ToolReferences      []string                         `json:"toolReferences,omitzero"`
 		UIResource          *ToolExecutionCompleteUIResource `json:"uiResource,omitempty"`
 	}
 	var raw rawToolExecutionCompleteResult
@@ -1652,7 +1671,9 @@ func (r *ToolExecutionCompleteResult) UnmarshalJSON(data []byte) error {
 	r.DetailedContent = raw.DetailedContent
 	r.MCPMeta = raw.MCPMeta
 	r.MCPResultMeta = raw.MCPResultMeta
+	r.SensitivityLabel = raw.SensitivityLabel
 	r.StructuredContent = raw.StructuredContent
+	r.ToolReferences = raw.ToolReferences
 	r.UIResource = raw.UIResource
 	return nil
 }
@@ -1933,10 +1954,11 @@ func (r SystemNotificationWorkflowCompleted) MarshalJSON() ([]byte, error) {
 
 func (r *SystemNotificationData) UnmarshalJSON(data []byte) error {
 	type rawSystemNotificationData struct {
-		CausalDependencies []string            `json:"causalDependencies,omitzero"`
-		Content            string              `json:"content"`
-		Kind               json.RawMessage     `json:"kind"`
-		ResponsesReasoning *ResponsesReasoning `json:"responsesReasoning,omitempty"`
+		CausalDependencies  []string             `json:"causalDependencies,omitzero"`
+		Content             string               `json:"content"`
+		Kind                json.RawMessage      `json:"kind"`
+		ResponsesReasoning  *ResponsesReasoning  `json:"responsesReasoning,omitempty"`
+		ResponsesTextFormat *ResponsesTextFormat `json:"responsesTextFormat,omitempty"`
 	}
 	var raw rawSystemNotificationData
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -1952,6 +1974,7 @@ func (r *SystemNotificationData) UnmarshalJSON(data []byte) error {
 		r.Kind = value
 	}
 	r.ResponsesReasoning = raw.ResponsesReasoning
+	r.ResponsesTextFormat = raw.ResponsesTextFormat
 	return nil
 }
 
@@ -2094,14 +2117,14 @@ func unmarshalPermissionRequest(data []byte) (PermissionRequest, error) {
 			return nil, err
 		}
 		return &d, nil
-	case PermissionRequestKindExtensionManagement:
-		var d PermissionRequestExtensionManagement
+	case PermissionRequestKindExtensionLaunch:
+		var d PermissionRequestExtensionLaunch
 		if err := json.Unmarshal(data, &d); err != nil {
 			return nil, err
 		}
 		return &d, nil
-	case PermissionRequestKindExtensionPermissionAccess:
-		var d PermissionRequestExtensionPermissionAccess
+	case PermissionRequestKindExtensionManagement:
+		var d PermissionRequestExtensionManagement
 		if err := json.Unmarshal(data, &d); err != nil {
 			return nil, err
 		}
@@ -2159,6 +2182,101 @@ func unmarshalPermissionRequest(data []byte) (PermissionRequest, error) {
 	}
 }
 
+func marshalPermissionRequestWithOriginalFields(original, previous, current json.RawMessage) ([]byte, error) {
+	if string(previous) == string(current) {
+		return original, nil
+	}
+	if bytes.HasPrefix(bytes.TrimSpace(original), []byte("[")) &&
+		bytes.HasPrefix(bytes.TrimSpace(previous), []byte("[")) &&
+		bytes.HasPrefix(bytes.TrimSpace(current), []byte("[")) {
+		var items, before, after []json.RawMessage
+		if err := json.Unmarshal(original, &items); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(previous, &before); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(current, &after); err != nil {
+			return nil, err
+		}
+		// Resizing replaces the array; otherwise merge a single entry edit by index.
+		if len(items) != len(before) || len(before) != len(after) {
+			return current, nil
+		}
+		// Typed array values have no stable identity after multiple edits.
+		changed := 0
+		for i := range after {
+			if !bytes.Equal(before[i], after[i]) {
+				changed++
+				for j := range before {
+					if i != j && bytes.Equal(before[j], after[i]) {
+						return nil, errors.New("ambiguous array edits: edit the original JSON and decode a new PermissionRequestEnvelope")
+					}
+				}
+			}
+		}
+		if changed > 1 {
+			return nil, errors.New("ambiguous array edits: edit the original JSON and decode a new PermissionRequestEnvelope")
+		}
+		if changed == 1 && len(before) > 1 {
+			// Hidden metadata makes copies followed by field edits ambiguous too.
+			var originalValue, projectedValue any
+			originalDecoder := json.NewDecoder(bytes.NewReader(original))
+			originalDecoder.UseNumber()
+			if err := originalDecoder.Decode(&originalValue); err != nil {
+				return nil, err
+			}
+			projectedDecoder := json.NewDecoder(bytes.NewReader(previous))
+			projectedDecoder.UseNumber()
+			if err := projectedDecoder.Decode(&projectedValue); err != nil {
+				return nil, err
+			}
+			if !reflect.DeepEqual(originalValue, projectedValue) {
+				return nil, errors.New("ambiguous array edits: edit the original JSON and decode a new PermissionRequestEnvelope")
+			}
+		}
+		for i, value := range after {
+			merged, err := marshalPermissionRequestWithOriginalFields(items[i], before[i], value)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = merged
+		}
+		return json.Marshal(items)
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace(original), []byte("{")) ||
+		!bytes.HasPrefix(bytes.TrimSpace(previous), []byte("{")) ||
+		!bytes.HasPrefix(bytes.TrimSpace(current), []byte("{")) {
+		return current, nil
+	}
+	var fields, before, after map[string]json.RawMessage
+	if err := json.Unmarshal(original, &fields); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(previous, &before); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(current, &after); err != nil {
+		return nil, err
+	}
+	// Apply typed field edits without changing untouched original JSON values.
+	for key := range before {
+		if _, present := after[key]; !present {
+			delete(fields, key)
+		}
+	}
+	for key, value := range after {
+		if string(value) != string(before[key]) {
+			merged, err := marshalPermissionRequestWithOriginalFields(fields[key], before[key], value)
+			if err != nil {
+				return nil, err
+			}
+			fields[key] = merged
+		}
+	}
+	return json.Marshal(fields)
+}
+
 func (r RawPermissionRequest) MarshalJSON() ([]byte, error) {
 	if r.Raw != nil {
 		return r.Raw, nil
@@ -2192,8 +2310,8 @@ func (r PermissionRequestExtensionEnvAccess) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func (r PermissionRequestExtensionManagement) MarshalJSON() ([]byte, error) {
-	type alias PermissionRequestExtensionManagement
+func (r PermissionRequestExtensionLaunch) MarshalJSON() ([]byte, error) {
+	type alias PermissionRequestExtensionLaunch
 	return json.Marshal(struct {
 		Kind PermissionRequestKind `json:"kind"`
 		alias
@@ -2203,8 +2321,8 @@ func (r PermissionRequestExtensionManagement) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func (r PermissionRequestExtensionPermissionAccess) MarshalJSON() ([]byte, error) {
-	type alias PermissionRequestExtensionPermissionAccess
+func (r PermissionRequestExtensionManagement) MarshalJSON() ([]byte, error) {
+	type alias PermissionRequestExtensionManagement
 	return json.Marshal(struct {
 		Kind PermissionRequestKind `json:"kind"`
 		alias
@@ -2333,14 +2451,14 @@ func unmarshalPermissionPromptRequest(data []byte) (PermissionPromptRequest, err
 			return nil, err
 		}
 		return &d, nil
-	case PermissionPromptRequestKindExtensionManagement:
-		var d PermissionPromptRequestExtensionManagement
+	case PermissionPromptRequestKindExtensionLaunch:
+		var d PermissionPromptRequestExtensionLaunch
 		if err := json.Unmarshal(data, &d); err != nil {
 			return nil, err
 		}
 		return &d, nil
-	case PermissionPromptRequestKindExtensionPermissionAccess:
-		var d PermissionPromptRequestExtensionPermissionAccess
+	case PermissionPromptRequestKindExtensionManagement:
+		var d PermissionPromptRequestExtensionManagement
 		if err := json.Unmarshal(data, &d); err != nil {
 			return nil, err
 		}
@@ -2442,8 +2560,8 @@ func (r PermissionPromptRequestExtensionEnvAccess) MarshalJSON() ([]byte, error)
 	})
 }
 
-func (r PermissionPromptRequestExtensionManagement) MarshalJSON() ([]byte, error) {
-	type alias PermissionPromptRequestExtensionManagement
+func (r PermissionPromptRequestExtensionLaunch) MarshalJSON() ([]byte, error) {
+	type alias PermissionPromptRequestExtensionLaunch
 	return json.Marshal(struct {
 		Kind PermissionPromptRequestKind `json:"kind"`
 		alias
@@ -2453,8 +2571,8 @@ func (r PermissionPromptRequestExtensionManagement) MarshalJSON() ([]byte, error
 	})
 }
 
-func (r PermissionPromptRequestExtensionPermissionAccess) MarshalJSON() ([]byte, error) {
-	type alias PermissionPromptRequestExtensionPermissionAccess
+func (r PermissionPromptRequestExtensionManagement) MarshalJSON() ([]byte, error) {
+	type alias PermissionPromptRequestExtensionManagement
 	return json.Marshal(struct {
 		Kind PermissionPromptRequestKind `json:"kind"`
 		alias
@@ -2561,6 +2679,7 @@ func (r *PermissionRequestedData) UnmarshalJSON(data []byte) error {
 		OwnerSessionID             *string            `json:"ownerSessionId,omitempty"`
 		PermissionMode             *PermissionMode    `json:"permissionMode,omitempty"`
 		PermissionRequest          json.RawMessage    `json:"permissionRequest"`
+		ProgramToolCallID          *string            `json:"programToolCallId,omitempty"`
 		PromptRequest              json.RawMessage    `json:"promptRequest,omitempty"`
 		RecoveryEpisodeID          *string            `json:"recoveryEpisodeId,omitempty"`
 		RequestID                  string             `json:"requestId"`
@@ -2590,6 +2709,7 @@ func (r *PermissionRequestedData) UnmarshalJSON(data []byte) error {
 		}
 		r.PermissionRequest = value
 	}
+	r.ProgramToolCallID = raw.ProgramToolCallID
 	if raw.PromptRequest != nil {
 		value, err := unmarshalPermissionPromptRequest(raw.PromptRequest)
 		if err != nil {

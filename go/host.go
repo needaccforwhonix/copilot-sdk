@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/github/copilot-sdk/go/internal/jsonrpc2"
-	"github.com/github/copilot-sdk/go/rpc"
 	"github.com/google/uuid"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/jsonrpc2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 // AhpHostExit reports termination of a connection-owned listener.
@@ -54,19 +54,36 @@ type AhpHostAuthentication struct {
 
 // AhpSessionCreateRequest contains the settings selected by the AHP host.
 // Preserve Config when creating the session; add application prompts, tools and callbacks.
+// Use AhpSessionLifecycleMode with the factory context to preserve the selected lifecycle.
 // Experimental: AHP hosting may change or be removed.
 type AhpSessionCreateRequest struct {
 	Authentication AhpSessionAuthentication
-	Config         *SessionConfig
+	Config         *CreateSessionOptions
 }
 
 // AhpSessionResumeRequest identifies a durable application session to resume.
 // Preserve Config, or return the exact retained original from the owning client.
+// Use AhpSessionLifecycleMode with the factory context on cold resume.
 // Experimental: AHP hosting may change or be removed.
 type AhpSessionResumeRequest struct {
 	Authentication AhpSessionAuthentication
 	SessionID      string
-	Config         *ResumeSessionConfig
+	Config         *ResumeSessionOptions
+}
+
+type ahpSessionLifecycleModeKey struct{}
+
+// AhpSessionLifecycleMode returns the host-selected lifecycle mode from a factory context.
+// Pass it to CreateSessionWithLifecycleMode or ResumeSessionWithLifecycleMode with the request's Config.
+// An empty mode inherits the runtime default.
+// Experimental: AHP hosting may change or be removed.
+//
+// For example, an AhpHostOptions.CreateSession factory can return:
+//
+//	client.CreateSessionWithLifecycleMode(ctx, request.Config, AhpSessionLifecycleMode(ctx))
+func AhpSessionLifecycleMode(ctx context.Context) SessionLifecycleMode {
+	mode, _ := ctx.Value(ahpSessionLifecycleModeKey{}).(SessionLifecycleMode)
+	return mode
 }
 
 // AhpHostOptions configures an experimental, in-process AHP listener.
@@ -372,7 +389,7 @@ func (c *Client) captureAhpSession(session *Session, request any) error {
 	return nil
 }
 
-func decodeAhpConfig(config map[string]any, target any) error {
+func decodeAhpConfig(config map[string]any, target any) (SessionLifecycleMode, error) {
 	copy := make(map[string]any, len(config))
 	var token string
 	for key, value := range config {
@@ -380,38 +397,53 @@ func decodeAhpConfig(config map[string]any, target any) error {
 			var ok bool
 			token, ok = value.(string)
 			if !ok {
-				return errors.New("AHP gitHubToken must be a string")
+				return "", errors.New("AHP gitHubToken must be a string")
 			}
 			continue
 		}
-		if key == "configDir" {
-			key = "configDirectory"
-		}
 		copy[key] = value
 	}
-	if _, resume := target.(*ResumeSessionConfig); resume {
+	if _, resume := target.(*ResumeSessionOptions); resume {
 		delete(copy, "sessionId")
 	}
-	data, err := json.Marshal(copy)
+	data, err := groupSessionJSON(copy)
 	if err != nil {
-		return err
+		return "", err
+	}
+	var mode SessionLifecycleMode
+	var decoded any
+	switch options := target.(type) {
+	case *CreateSessionOptions:
+		decoded = &struct {
+			*CreateSessionOptions
+			SessionLifecycleMode *SessionLifecycleMode `json:"sessionLifecycleMode"`
+		}{options, &mode}
+	case *ResumeSessionOptions:
+		decoded = &struct {
+			*ResumeSessionOptions
+			SessionLifecycleMode *SessionLifecycleMode `json:"sessionLifecycleMode"`
+		}{options, &mode}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
+	if err := decoder.Decode(decoded); err != nil {
+		return "", err
 	}
 	// Per-session credentials are intentionally excluded from ordinary config JSON.
 	switch options := target.(type) {
-	case *SessionConfig:
-		options.GitHubToken = token
-	case *ResumeSessionConfig:
-		options.GitHubToken = token
+	case *CreateSessionOptions:
+		options.GitHub.Token = token
+	case *ResumeSessionOptions:
+		options.GitHub.Token = token
 	}
-	return nil
+	return mode, nil
 }
 
 func containsAhpConfig(actual, expected any, root bool) bool {
+	return containsAhpConfigAt(actual, expected, "")
+}
+
+func containsAhpConfigAt(actual, expected any, path string) bool {
 	if required, ok := expected.(map[string]any); ok {
 		value, ok := actual.(map[string]any)
 		if !ok {
@@ -420,10 +452,10 @@ func containsAhpConfig(actual, expected any, root bool) bool {
 		for key, expectedValue := range required {
 			actualValue, exists := value[key]
 			// These default-false flags are omitted by the session request builder.
-			if !exists && root && expectedValue == false && (key == "requestMcpApps" || key == "disableResume") {
+			if !exists && expectedValue == false && ((path == "" && key == "suppressResumeEvent") || (path == "mcp" && key == "enableApps")) {
 				continue
 			}
-			if !exists || !containsAhpConfig(actualValue, expectedValue, false) {
+			if !exists || !containsAhpConfigAt(actualValue, expectedValue, key) {
 				return false
 			}
 		}
@@ -471,6 +503,14 @@ func (c *Client) materializeAhpSession(params *rpc.HostSessionCreateCallback) (*
 	}
 	resume := params.Resume != nil && *params.Resume
 	sessionID, _ := params.Config["sessionId"].(string)
+	expectedJSON, err := groupSessionJSON(params.Config)
+	if err != nil {
+		return fail(err)
+	}
+	var expected map[string]any
+	if err := json.Unmarshal(expectedJSON, &expected); err != nil {
+		return fail(err)
+	}
 	c.ahp.mu.Lock()
 	options, exists := c.ahp.hosts[params.HostID]
 	if !exists || c.ahp.handoffs[params.HandoffID] != nil ||
@@ -500,18 +540,6 @@ func (c *Client) materializeAhpSession(params *rpc.HostSessionCreateCallback) (*
 			if !owned {
 				err = errors.New("AHP callback must return the requested session from this client")
 			}
-		}
-		expected := make(map[string]any, len(params.Config))
-		for key, value := range params.Config {
-			switch key {
-			case "suppressResumeEvent":
-				key = "disableResume"
-			case "enableExperimentalMode":
-				key = "isExperimentalMode"
-			case "enableMcpApps":
-				key = "requestMcpApps"
-			}
-			expected[key] = value
 		}
 		c.ahp.mu.Lock()
 		entry.session = session
@@ -568,17 +596,21 @@ func invokeAhpFactory(entry *ahpHandoff, config map[string]any, authentication A
 		}
 	}()
 	if resume {
-		var options ResumeSessionConfig
-		if err := decodeAhpConfig(config, &options); err != nil {
+		var options ResumeSessionOptions
+		mode, err := decodeAhpConfig(config, &options)
+		if err != nil {
 			return nil, err
 		}
-		return entry.options.ResumeSession(entry.ctx, AhpSessionResumeRequest{Authentication: authentication, SessionID: entry.sessionID, Config: &options})
+		ctx := context.WithValue(entry.ctx, ahpSessionLifecycleModeKey{}, mode)
+		return entry.options.ResumeSession(ctx, AhpSessionResumeRequest{Authentication: authentication, SessionID: entry.sessionID, Config: &options})
 	}
-	var options SessionConfig
-	if err := decodeAhpConfig(config, &options); err != nil {
+	var options CreateSessionOptions
+	mode, err := decodeAhpConfig(config, &options)
+	if err != nil {
 		return nil, err
 	}
-	return entry.options.CreateSession(entry.ctx, AhpSessionCreateRequest{Authentication: authentication, Config: &options})
+	ctx := context.WithValue(entry.ctx, ahpSessionLifecycleModeKey{}, mode)
+	return entry.options.CreateSession(ctx, AhpSessionCreateRequest{Authentication: authentication, Config: &options})
 }
 
 func (c *Client) cancelAhpAuthentication(params *rpc.HostAuthenticationCancelledNotification) {

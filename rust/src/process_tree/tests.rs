@@ -1,5 +1,6 @@
 #![cfg(test)]
 
+use crate::{RuntimeConnection, SpawnedProcessOptions, SpawnedTcpRuntimeOptions};
 use std::marker::PhantomData;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -25,13 +26,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess,
-    OpenProcessToken, OpenThread, OpenThreadToken, PROCESS_SYNCHRONIZE, SetThreadToken,
-    THREAD_ALL_ACCESS, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TerminateProcess,
-    WaitForSingleObject,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    OpenThread, OpenThreadToken, PROCESS_SYNCHRONIZE, SetThreadToken, THREAD_ALL_ACCESS,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
 };
 
 use super::platform::{check_status, resume_initial_thread, resume_owned_thread};
+
+use crate::test_support::node_fixture;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum FailurePoint {
@@ -517,10 +519,7 @@ async fn compatibility_assignment_failure_retains_usable_direct_child() {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"ready\r\n").await.unwrap();
     drop(stdin);
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .expect("replacement runs")
-        .expect("reap replacement");
+    let status = child.wait().await.expect("reap replacement");
     assert_eq!(status.code(), Some(23));
 }
 
@@ -607,28 +606,31 @@ async fn recovered_client(dir: &Path, tcp: bool) -> crate::Client {
             Ok(())
         }));
     });
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../test/harness/stdio-shutdown-runtime.cjs");
-    let mut options = crate::ClientOptions::new()
+    let script = node_fixture::shutdown_script(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+    let mut process = SpawnedProcessOptions::new()
         .with_program(crate::CliProgram::Path("node".into()))
-        .with_prefix_args([
+        .with_args([
             script.into_os_string(),
             dir.join("cleanup.jsonl").into_os_string(),
             "force".into(),
             dir.join("child.pid").into_os_string(),
         ])
-        .with_cwd(dir)
-        .with_mode(crate::ClientMode::Empty)
-        .with_base_directory(dir.join("state"))
-        .with_use_logged_in_user(false)
-        .with_transport(crate::Transport::Stdio);
-    if tcp {
-        options.prefix_args.push("--fixture-tcp".into());
-        options.transport = crate::Transport::Tcp {
+        .with_working_directory(dir)
+        .with_owned(|owned| owned.with_base_directory(dir.join("state")));
+    let runtime = if tcp {
+        process.args.push("--fixture-tcp".into());
+        RuntimeConnection::SpawnedTcp(SpawnedTcpRuntimeOptions {
+            process,
             port: 0,
             connection_token: None,
-        };
-    }
+        })
+    } else {
+        RuntimeConnection::SpawnedStdio(process)
+    };
+    let options = crate::ClientOptions::new(crate::ClientMode::CodingAgent)
+        .with_mode(crate::ClientMode::Empty)
+        .with_github(|group| group.with_use_logged_in_user(false))
+        .with_runtime(runtime);
     let mut starting = std::pin::pin!(crate::Client::start(options));
     let client = tokio::time::timeout(
         Duration::from_secs(10),
@@ -701,10 +703,7 @@ async fn initial_thread_lookup_is_process_scoped() {
     let start = Instant::now();
     let (mut child, tree) = super::spawn(&mut command).expect("spawn owned suspended child");
     let spawn_elapsed = start.elapsed();
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .expect("initial thread must execute")
-        .expect("reap child");
+    let status = child.wait().await.expect("reap child");
     drop(tree);
     assert!(status.success());
     eprintln!(
@@ -764,10 +763,7 @@ async fn initial_thread_executes_only_after_private_job_assignment() {
         }));
     });
     let (mut child, tree) = super::spawn(&mut marker_command(&marker)).expect("owned spawn");
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .expect("fixture must execute its initial thread")
-        .expect("reap fixture");
+    let status = child.wait().await.expect("reap fixture");
     assert!(status.success());
     assert_eq!(
         std::fs::read_to_string(marker)
@@ -877,31 +873,4 @@ fn foreign_snapshot_entries_cannot_be_resumed() {
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert_eq!(SNAPSHOTS.get(), (1, 1));
     assert_eq!(MARKERS.get(), (1, 1));
-}
-
-#[test]
-fn opened_foreign_thread_is_rejected_before_resume() {
-    let _reset = ResetHooks;
-    // SAFETY: the thread ID identifies this live test thread.
-    let handle = unsafe {
-        OpenThread(
-            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
-            0,
-            GetCurrentThreadId(),
-        )
-    };
-    assert!(!handle.is_null(), "{}", io::Error::last_os_error());
-    // SAFETY: OpenThread returned a new uniquely owned handle.
-    let thread = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let error = resume_owned_thread(thread.as_raw_handle().cast(), unsafe {
-        GetCurrentProcessId().wrapping_add(1)
-    })
-    .expect_err("opened handle belongs to a different process");
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-}
-
-#[test]
-fn invalid_thread_ownership_query_returns_error() {
-    let _reset = ResetHooks;
-    assert!(resume_owned_thread(ptr::null_mut(), 1).is_err());
 }

@@ -2,8 +2,9 @@
 //!
 //! Each callback the CLI may dispatch (permission requests, elicitation
 //! prompts, user-input questions, exit-plan-mode prompts,
-//! auto-mode-switch prompts) has its own focused trait. Recovery-aware Auto
-//! handlers also implement `handle_auto_mode_recovery`, leaving legacy `handle` unchanged.
+//! auto-mode-switch prompts, shell password prompts) has its own focused
+//! trait. Recovery-aware Auto handlers also implement
+//! `handle_auto_mode_recovery`, leaving legacy `handle` unchanged.
 //!
 //! Handlers are **optional**: install only the ones the application cares
 //! about. The SDK derives the corresponding wire flag on
@@ -13,10 +14,11 @@
 //!
 //! Tool dispatch uses its own per-tool registry built from
 //! [`Tool::with_handler`](crate::types::Tool::with_handler) on entries passed to
-//! [`SessionConfig::with_tools`](crate::types::SessionConfig::with_tools).
+//! [`SessionToolOptions::with_definitions`](crate::types::SessionToolOptions::with_definitions).
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::generated::api_types::{
     McpOauthPendingRequestResponse, McpOauthPendingRequestResponseCancelled,
@@ -25,12 +27,16 @@ use crate::generated::api_types::{
     McpOauthPendingRequestResponseTokenKind, PermissionDecision, PermissionDecisionApproveOnce,
     PermissionDecisionContext, PermissionDecisionReject, PermissionDecisionUserNotAvailable,
 };
+pub use crate::generated::api_types::{
+    UIUserInputResponseWithImages as ImageUserInputResponse, UserInputImageAttachment,
+};
+pub use crate::session_events::UserInputImageAttachmentConstraints;
 use crate::session_events::{
     McpOauthRequestReason, McpOauthRequiredStaticClientConfig, McpOauthWWWAuthenticateParams,
 };
 use crate::types::{
-    AutoModeRecoveryContext, ElicitationRequest, ElicitationResult, ExitPlanModeData,
-    PermissionRequestData, RequestId, SessionId,
+    AutoModeRecoveryContext, ElicitationRequest, ElicitationRequestWithMetadata, ElicitationResult,
+    ElicitationResultWithMetadata, ExitPlanModeData, PermissionRequestData, RequestId, SessionId,
 };
 
 /// Decision returned by a [`PermissionHandler`].
@@ -42,7 +48,7 @@ use crate::types::{
 /// instead.
 ///
 /// ```
-/// use github_copilot_sdk::handler::PermissionResult;
+/// use copilot_sdk::handler::PermissionResult;
 ///
 /// fn is_decision(result: PermissionResult) -> bool {
 ///     match result {
@@ -107,8 +113,8 @@ impl PermissionResult {
     /// It is a no-op on [`PermissionResult::NoResult`].
     ///
     /// ```rust,no_run
-    /// # use github_copilot_sdk::handler::PermissionResult;
-    /// # use github_copilot_sdk::{
+    /// # use copilot_sdk::handler::PermissionResult;
+    /// # use copilot_sdk::{
     /// #     PermissionDecisionContext, PermissionDecisionOutcome, PermissionDecisionSource,
     /// #     PermissionDecisionSurface,
     /// # };
@@ -146,13 +152,31 @@ pub(crate) fn permission_handler_failure(message: &str) -> PermissionResult {
     PermissionResult::user_not_available()
 }
 
-/// Response to a user input request.
+/// Text-only response to a user input request.
+///
+/// For image answers, return [`ImageUserInputResponse`] from
+/// [`UserInputHandler::handle_with_images`].
 #[derive(Debug, Clone)]
 pub struct UserInputResponse {
     /// The user's answer text.
     pub answer: String,
     /// Whether the answer was free-form (not a preset choice).
     pub was_freeform: bool,
+}
+
+/// A legacy ask_user request, including optional runtime-advertised image support.
+#[derive(Debug, Clone)]
+pub struct UserInputRequest {
+    /// Runtime ID of the pending request, if advertised.
+    pub request_id: Option<RequestId>,
+    /// Question to present to the user.
+    pub question: String,
+    /// Optional predefined choices.
+    pub choices: Option<Vec<String>>,
+    /// Whether freeform input is permitted.
+    pub allow_freeform: Option<bool>,
+    /// Image constraints, absent when the request cannot accept images.
+    pub image_attachment_constraints: Option<UserInputImageAttachmentConstraints>,
 }
 
 /// Result of an exit-plan-mode request.
@@ -179,6 +203,44 @@ impl Default for ExitPlanModeResult {
     }
 }
 
+/// A prompt answer paired with who answered and how.
+///
+/// When `decision_context` says a person answered interactively
+/// (`source: HumanResponse`, `response_capability: Some(Interactive)`), the
+/// runtime counts the answer as the person's own authority for Assisted
+/// Permissions, but only from the session's owning connection; an answer from
+/// any other connection still settles, without that authority. The runtime
+/// decides which answers carry authority, so label a person's refusals too.
+/// Leave automated answers unlabeled.
+///
+/// Return one from a handler's `handle_attributed` method, such as
+/// [`UserInputHandler::handle_attributed`].
+#[derive(Debug, Clone)]
+pub struct AttributedResult<T> {
+    /// The answer.
+    pub result: T,
+    /// Who answered and how, if known.
+    pub decision_context: Option<PermissionDecisionContext>,
+}
+
+impl<T> AttributedResult<T> {
+    /// Label `result` with who answered and how.
+    pub fn new(result: T, decision_context: PermissionDecisionContext) -> Self {
+        Self {
+            result,
+            decision_context: Some(decision_context),
+        }
+    }
+
+    /// An answer without a label.
+    pub fn unattributed(result: T) -> Self {
+        Self {
+            result,
+            decision_context: None,
+        }
+    }
+}
+
 /// Response to an auto-mode-switch request.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -197,8 +259,8 @@ pub enum AutoModeSwitchResponse {
 /// Handler for `permission.requested` broadcasts.
 ///
 /// Install via
-/// [`SessionConfig::with_permission_handler`](crate::types::SessionConfig::with_permission_handler)
-/// (or the matching method on [`ResumeSessionConfig`](crate::types::ResumeSessionConfig)).
+/// [`SessionPermissionOptions::with_on_request`](crate::types::SessionPermissionOptions::with_on_request)
+/// (or the matching method on [`ResumeSessionOptions`](crate::types::ResumeSessionOptions)).
 /// When no permission handler is supplied, the SDK sends
 /// `requestPermission: false` on the wire and the runtime short-circuits
 /// permission prompts for this client.
@@ -218,6 +280,29 @@ pub trait PermissionHandler: Send + Sync + 'static {
 /// When unset, `requestElicitation: false` goes on the wire.
 #[async_trait]
 pub trait ElicitationHandler: Send + Sync + 'static {
+    /// Handle negotiated request/response metadata without breaking existing handlers.
+    ///
+    /// Built-in ask_user image answers use the private
+    /// `github.com/copilot/ask-user-images` metadata key; external MCP requests cannot opt in.
+    /// The default preserves existing text-only dispatch and attribution.
+    async fn handle_with_metadata(
+        &self,
+        session_id: SessionId,
+        request_id: RequestId,
+        request: ElicitationRequestWithMetadata,
+    ) -> AttributedResult<ElicitationResultWithMetadata> {
+        let response = self
+            .handle_attributed(session_id, request_id, request.request)
+            .await;
+        AttributedResult {
+            result: ElicitationResultWithMetadata {
+                result: response.result,
+                meta: None,
+            },
+            decision_context: response.decision_context,
+        }
+    }
+
     /// Respond to an elicitation prompt (form, URL confirm, etc.).
     async fn handle(
         &self,
@@ -225,6 +310,18 @@ pub trait ElicitationHandler: Send + Sync + 'static {
         request_id: RequestId,
         request: ElicitationRequest,
     ) -> ElicitationResult;
+
+    /// Respond and say who answered. Override it to label a person's answer
+    /// (see [`AttributedResult`]); the SDK calls this method, and the default
+    /// returns [`handle`](Self::handle)'s answer without a label.
+    async fn handle_attributed(
+        &self,
+        session_id: SessionId,
+        request_id: RequestId,
+        request: ElicitationRequest,
+    ) -> AttributedResult<ElicitationResult> {
+        AttributedResult::unattributed(self.handle(session_id, request_id, request).await)
+    }
 }
 
 /// MCP OAuth request that the SDK host can satisfy with a host-acquired token.
@@ -349,6 +446,34 @@ pub trait McpAuthHandler: Send + Sync + 'static {
 /// cannot handle legacy user-input requests.
 #[async_trait]
 pub trait UserInputHandler: Send + Sync + 'static {
+    /// Answer a request with optional images and an optional attribution label.
+    ///
+    /// Override this method to inspect image constraints and return attachments.
+    /// Image-only responses use an empty answer and `was_freeform: true`.
+    /// The default preserves existing text-only handlers and attribution.
+    async fn handle_with_images(
+        &self,
+        session_id: SessionId,
+        request: UserInputRequest,
+    ) -> Option<AttributedResult<ImageUserInputResponse>> {
+        self.handle_attributed(
+            session_id,
+            request.request_id,
+            request.question,
+            request.choices,
+            request.allow_freeform,
+        )
+        .await
+        .map(|response| AttributedResult {
+            result: ImageUserInputResponse {
+                answer: response.result.answer,
+                was_freeform: response.result.was_freeform,
+                attachments: None,
+            },
+            decision_context: response.decision_context,
+        })
+    }
+
     /// Answer a question on behalf of the user. Return `None` to signal
     /// "no answer available".
     ///
@@ -363,6 +488,22 @@ pub trait UserInputHandler: Send + Sync + 'static {
         choices: Option<Vec<String>>,
         allow_freeform: Option<bool>,
     ) -> Option<UserInputResponse>;
+
+    /// Answer and say who answered. Override it to label a person's answer
+    /// (see [`AttributedResult`]); the SDK calls this method, and the default
+    /// returns [`handle`](Self::handle)'s answer without a label.
+    async fn handle_attributed(
+        &self,
+        session_id: SessionId,
+        request_id: Option<RequestId>,
+        question: String,
+        choices: Option<Vec<String>>,
+        allow_freeform: Option<bool>,
+    ) -> Option<AttributedResult<UserInputResponse>> {
+        self.handle(session_id, request_id, question, choices, allow_freeform)
+            .await
+            .map(AttributedResult::unattributed)
+    }
 }
 
 /// Handler for `exit_plan_mode.requested` events. When unset,
@@ -380,6 +521,18 @@ pub trait ExitPlanModeHandler: Send + Sync + 'static {
         request_id: Option<RequestId>,
         data: ExitPlanModeData,
     ) -> ExitPlanModeResult;
+
+    /// Decide and say who decided. Override it to label a person's review
+    /// (see [`AttributedResult`]); the SDK calls this method, and the default
+    /// returns [`handle`](Self::handle)'s result without a label.
+    async fn handle_attributed(
+        &self,
+        session_id: SessionId,
+        request_id: Option<RequestId>,
+        data: ExitPlanModeData,
+    ) -> AttributedResult<ExitPlanModeResult> {
+        AttributedResult::unattributed(self.handle(session_id, request_id, data).await)
+    }
 }
 
 /// Handler for `autoModeSwitch.request` callbacks. When unset,
@@ -409,6 +562,86 @@ pub trait AutoModeSwitchHandler: Send + Sync + 'static {
     ) -> AutoModeSwitchResponse {
         AutoModeSwitchResponse::No
     }
+}
+
+/// What a [`ShellAuthenticationRequest`] asks for.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellAuthenticationInputKind {
+    /// A password or passphrase. Mask the input.
+    Secret,
+    /// A visible answer, such as a user name.
+    Text,
+    /// A yes/no question, such as an ssh host-key check. Accept with `"yes"`,
+    /// or cancel to decline.
+    Confirm,
+}
+
+/// A password or other answer that a shell command run by the agent asks
+/// for, for example `sudo -A`, `ssh`, or `git` over HTTPS. The answer goes
+/// only to the program that asked: it is not shown to the model and is not
+/// recorded in session events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellAuthenticationRequest {
+    /// Identifies the request. A cancellation for it carries the same ID.
+    pub request_id: RequestId,
+    /// The program that asked: `sudo`, `ssh`, or `git`.
+    pub program: String,
+    /// The prompt text the program supplied.
+    pub prompt: String,
+    /// Whether to mask the input, show it, or ask yes/no.
+    pub input_kind: ShellAuthenticationInputKind,
+    /// The shell command that triggered the prompt.
+    pub command: String,
+    /// The command's working directory.
+    pub cwd: String,
+}
+
+/// Answer to a [`ShellAuthenticationRequest`].
+///
+/// `Debug` output never includes an accepted answer.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ShellAuthenticationResponse {
+    /// Give this answer to the program that asked. Answer a
+    /// [`ShellAuthenticationInputKind::Confirm`] request with `"yes"`.
+    Accept(String),
+    /// Decline. The program fails as if its prompt were dismissed.
+    Cancel,
+}
+
+impl std::fmt::Debug for ShellAuthenticationResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accept(_) => f.write_str("Accept(<redacted>)"),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
+}
+
+/// Handler for passwords and other answers that shell commands run by the
+/// agent ask for.
+///
+/// When unset, the SDK doesn't send `requestShellAuthentication` on the wire, the
+/// runtime never asks this client, and such commands fail as they would
+/// without a terminal.
+///
+/// `cancellation` is cancelled when the answer is no longer needed, for
+/// example because the command ended, the prompt timed out, or the session or
+/// connection closed. The SDK then drops the handler future and answers
+/// [`ShellAuthenticationResponse::Cancel`], so any separately spawned UI must observe
+/// the token and close its prompt. A panic in the handler also cancels, but the
+/// process's panic hook still reports it, by default by printing its message to
+/// stderr, so never put the answer in a panic message.
+#[async_trait]
+pub trait ShellAuthenticationHandler: Send + Sync + 'static {
+    /// Ask the user for the answer.
+    async fn handle(
+        &self,
+        session_id: SessionId,
+        request: ShellAuthenticationRequest,
+        cancellation: CancellationToken,
+    ) -> ShellAuthenticationResponse;
 }
 
 /// A [`PermissionHandler`] that approves ordinary requests when managed settings are disabled.

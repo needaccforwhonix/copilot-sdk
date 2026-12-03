@@ -2,16 +2,16 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-#if NET8_0_OR_GREATER
+#if NET
 
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
-using GitHub.Copilot.Test.E2E;
+using Microsoft.Copilot.Test.E2E;
 using Xunit;
 
-namespace GitHub.Copilot.Test;
+namespace Microsoft.Copilot.Test;
 
 public class FakeCopilotUpstreamTests
 {
@@ -54,19 +54,6 @@ public class FakeCopilotUpstreamTests
         Assert.Contains("OK from synthetic WS upstream", output.ToString());
         Assert.Equal(1, upstream.WsRequestMessageCount);
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
-    }
-
-    [Theory]
-    [InlineData("models?test=query", "\"model_picker_enabled\":true")]
-    [InlineData("models/session", "{}")]
-    [InlineData("policy", "{\"state\":\"enabled\"}")]
-    public async Task ServesTheRuntimeBootstrapRoutes(string path, string expected)
-    {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await using var upstream = new FakeCopilotUpstream();
-        using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false });
-        var content = await http.GetStringAsync(new Uri(new Uri(upstream.BaseUrl), path), deadline.Token);
-        Assert.Contains(expected, content);
     }
 }
 

@@ -5,7 +5,7 @@
 //! [tool definition](crate::types::Tool) via
 //! [`Tool::with_handler`](crate::types::Tool::with_handler), then install
 //! the resulting tools on a session via
-//! [`SessionConfig::with_tools`](crate::types::SessionConfig::with_tools).
+//! [`SessionToolOptions::with_definitions`](crate::types::SessionToolOptions::with_definitions).
 //! The SDK builds an internal name-keyed registry from the handlers and
 //! dispatches to the matching handler when the CLI broadcasts
 //! `external_tool.requested`.
@@ -32,7 +32,7 @@ use crate::types::{ToolBinaryResult, ToolInvocation, ToolResult, ToolResultExpan
 /// # Example
 ///
 /// ```rust
-/// use github_copilot_sdk::tool::{schema_for, JsonSchema};
+/// use copilot_sdk::tool::{schema_for, JsonSchema};
 ///
 /// #[derive(JsonSchema)]
 /// struct Params {
@@ -73,8 +73,8 @@ pub fn schema_for<T: schemars::JsonSchema>() -> serde_json::Value {
 /// # Example
 ///
 /// ```rust
-/// use github_copilot_sdk::tool::tool_parameters;
-/// use github_copilot_sdk::Tool;
+/// use copilot_sdk::tool::tool_parameters;
+/// use copilot_sdk::Tool;
 ///
 /// let mut tool = Tool::default();
 /// tool.name = "ping".to_string();
@@ -88,33 +88,10 @@ pub fn tool_parameters(schema: serde_json::Value) -> IndexMap<String, serde_json
 
 /// Fallible variant of [`tool_parameters`] for callers handling dynamic schema input.
 pub fn try_tool_parameters(
-    schema: serde_json::Value,
+    mut schema: serde_json::Value,
 ) -> Result<IndexMap<String, serde_json::Value>, serde_json::Error> {
-    serde_json::from_value(sort_object_keys(schema))
-}
-
-/// Sort object keys at every depth so a schema serializes identically however
-/// it was built. With `serde_json/preserve_order` enabled anywhere in the
-/// dependency graph, a schema converted from a `HashMap` would otherwise keep
-/// that map's per-process iteration order and change the tool definitions the
-/// model sees between sessions, defeating prompt caching.
-fn sort_object_keys(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<_> = map.into_iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            serde_json::Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, sort_object_keys(value)))
-                    .collect(),
-            )
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(sort_object_keys).collect())
-        }
-        other => other,
-    }
+    schema.sort_all_objects();
+    serde_json::from_value(schema)
 }
 
 /// Convert an MCP `CallToolResult` JSON value into a Copilot tool result.
@@ -129,7 +106,7 @@ pub fn convert_mcp_call_tool_result(value: &serde_json::Value) -> Option<ToolRes
         match block.get("type").and_then(serde_json::Value::as_str) {
             Some("text") => {
                 if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
-                    text_parts.push(text.to_string());
+                    text_parts.push(text);
                 }
             }
             Some("image") => {
@@ -160,7 +137,7 @@ pub fn convert_mcp_call_tool_result(value: &serde_json::Value) -> Option<ToolRes
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    text_parts.push(text.to_string());
+                    text_parts.push(text);
                 }
                 if let Some(blob) = resource
                     .get("blob")
@@ -201,6 +178,7 @@ pub fn convert_mcp_call_tool_result(value: &serde_json::Value) -> Option<ToolRes
         error: None,
         tool_telemetry: None,
         tool_references: None,
+        skip_large_output_processing: None,
     }))
 }
 
@@ -221,9 +199,9 @@ pub fn convert_mcp_call_tool_result(value: &serde_json::Value) -> Option<ToolRes
 /// # Example
 ///
 /// ```rust,ignore
-/// use github_copilot_sdk::tool::{schema_for, JsonSchema, ToolHandler};
-/// use github_copilot_sdk::types::{Tool, ToolInvocation};
-/// use github_copilot_sdk::{Error, ToolResult};
+/// use copilot_sdk::tool::{schema_for, JsonSchema, ToolHandler};
+/// use copilot_sdk::types::{Tool, ToolInvocation};
+/// use copilot_sdk::{Error, ToolResult};
 /// use serde::Deserialize;
 /// use async_trait::async_trait;
 /// use std::sync::Arc;
@@ -268,7 +246,7 @@ pub trait ToolHandler: Send + Sync + 'static {
 /// `JsonSchema`-derived parameter struct.
 ///
 /// The returned [`Tool`] carries an attached handler ready to install on a
-/// session via [`SessionConfig::with_tools`](crate::types::SessionConfig::with_tools).
+/// session via [`SessionToolOptions::with_definitions`](crate::types::SessionToolOptions::with_definitions).
 /// JSON Schema for the parameter type is generated via [`schema_for`] at
 /// construction time.
 ///
@@ -286,9 +264,9 @@ pub trait ToolHandler: Send + Sync + 'static {
 /// # Example
 ///
 /// ```rust,no_run
-/// use github_copilot_sdk::tool::{define_tool, JsonSchema};
-/// use github_copilot_sdk::types::ToolInvocation;
-/// use github_copilot_sdk::{Error, ToolResult};
+/// use copilot_sdk::tool::{define_tool, JsonSchema};
+/// use copilot_sdk::types::ToolInvocation;
+/// use copilot_sdk::{Error, ToolResult};
 /// use serde::Deserialize;
 ///
 /// #[derive(Deserialize, JsonSchema)]
@@ -372,7 +350,7 @@ where
 /// # Example
 ///
 /// ```rust,no_run
-/// use github_copilot_sdk::tool::{define_tool_declaration, JsonSchema};
+/// use copilot_sdk::tool::{define_tool_declaration, JsonSchema};
 /// use serde::Deserialize;
 ///
 /// #[derive(Deserialize, JsonSchema)]

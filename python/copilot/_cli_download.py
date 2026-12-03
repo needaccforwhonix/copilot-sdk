@@ -7,9 +7,9 @@ bundle is materialized directly into the SDK's existing cache layout. ``download
 preserves the historical CLI filename by creating a compatibility alias from the
 runtime wrapper inside the complete materialized bundle:
 
-- Linux:   ~/.cache/github-copilot-sdk/cli/{version}/prebuilds/{platform}/copilot
-- macOS:   ~/Library/Caches/github-copilot-sdk/cli/{version}/prebuilds/{platform}/copilot
-- Windows: %LOCALAPPDATA%/github-copilot-sdk/cli/{version}/prebuilds/{platform}/copilot.exe
+- Linux:   ~/.cache/copilot-sdk/cli/{version}/prebuilds/{platform}/copilot
+- macOS:   ~/Library/Caches/copilot-sdk/cli/{version}/prebuilds/{platform}/copilot
+- Windows: %LOCALAPPDATA%/copilot-sdk/cli/{version}/prebuilds/{platform}/copilot.exe
 
 Environment variables:
 - COPILOT_CLI_EXTRACT_DIR: Override the runtime bundle cache root.
@@ -45,7 +45,7 @@ from ._cli_version import (
     get_runtime_platform,
 )
 
-_CACHE_DIR_NAME = "github-copilot-sdk"
+_CACHE_DIR_NAME = "copilot-sdk"
 _MAX_RETRIES = 3
 _RETRIABLE_DOWNLOAD_ERRORS = (HTTPError, URLError, IncompleteRead)
 _HOSTLESS_ASSETS_MARKER = ".hostless-runtime-assets-v2"
@@ -231,18 +231,18 @@ def _runtime_bundle_lock(pair_dir: Path) -> Generator[None, None, None]:
     # Keep the Windows lock outside the replaceable tree, and never unlink its inode.
     lock_path = pair_dir.parent / f".runtime-bundle.{pair_dir.name}.lock"
     try:
-        lock = lock_path.open("a+b")
+        # Unbuffered writes keep initialization contention inside the retry loop.
+        lock = lock_path.open("a+b", buffering=0)
     except OSError:
         yield
         return
     with lock:
-        if lock.tell() == 0:
-            lock.write(b"\0")
-            lock.flush()
-        lock.seek(0)
         # LK_LOCK gives up after ten attempts; repairs can take longer.
         while True:
             try:
+                if lock.seek(0, os.SEEK_END) == 0:
+                    lock.write(b"\0")
+                lock.seek(0)
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 break
             except OSError as exc:
@@ -351,6 +351,16 @@ _HOSTLESS_EXCLUDED_TOP_LEVEL = {
 }
 
 
+def _is_cli_voice_artifact(part: str) -> bool:
+    # The CLI voice service, its .path references, and its native asset
+    # generations. SDK clients have no voice API.
+    return (
+        part == "copilot-voice"
+        or part.startswith("copilot-voice.")
+        or part.startswith("copilot-voice-assets.")
+    )
+
+
 def _hostless_runtime_path(member_name: str, runtime_platform: str) -> Path | None:
     if "\\" in member_name:
         raise RuntimeError(f"Unsafe runtime package path: {member_name}")
@@ -366,6 +376,7 @@ def _hostless_runtime_path(member_name: str, runtime_platform: str) -> Path | No
         or (top_level.startswith("voice-") and top_level.endswith(".js"))
         or file_name == "cli-native.node"
         or "mediaremote-adapter" in relative
+        or any(_is_cli_voice_artifact(part) for part in relative)
         or file_name.startswith("copilot-runtime-bin")
     ):
         return None
@@ -475,9 +486,8 @@ def ensure_runtime_library(cli_path: str, version: str | None = None) -> str | N
     under its natural platform name (``libcopilot_runtime.so`` / ``.dylib`` /
     ``copilot_runtime.dll``).
 
-    Copying the library next to an external CLI is opt-in — this is only invoked when
-    the in-process transport is selected (lazy) or via
-    ``python -m copilot download-runtime --in-process`` (explicit). The default stdio
+    The default in-process transport invokes this lazily; it also runs via
+    ``python -m copilot download-runtime --in-process`` (explicit). An explicit stdio
     path leaves the library in the canonical staged bundle.
 
     Returns the absolute path to the library, or None if it could not be provisioned
@@ -602,7 +612,7 @@ def main() -> None:
         help=(
             "Also download the native in-process (FFI) runtime library "
             "(prebuilds/<platform>/runtime.node) and place it next to the CLI. "
-            "Only needed for the experimental in-process transport."
+            "Required by the default in-process transport."
         ),
     )
 

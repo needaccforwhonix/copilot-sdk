@@ -2,13 +2,10 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const SDK_CACHE_DIR: &str = "github-copilot-sdk";
-#[cfg(test)]
-const CLI_CACHE_DIR: &str = "cli";
+const SDK_CACHE_DIR: &str = "copilot-sdk";
 const RUNTIME_CACHE_DIR: &str = "runtime";
 
 #[cfg(unix)]
-#[path = "cache_paths/unix.rs"]
 mod unix;
 
 // Shared by build.rs and the extracted-runtime resolver; unused by bundled builds and unit tests.
@@ -48,7 +45,7 @@ pub(crate) fn platform_cache_root() -> io::Result<PathBuf> {
             error.kind(),
             format!(
                 "user cache unavailable; configure the platform user cache or an explicit \
-                 extraction directory (`bundled_cli_extract_dir` for bundled artifacts, \
+                 extraction directory (`bundled_cli_extract_directory` for bundled artifacts, \
                  `COPILOT_CLI_EXTRACT_DIR` for non-bundled artifacts): {error}"
             ),
         )
@@ -82,5 +79,4 @@ fn version_component(version: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "cache_paths/tests.rs"]
 mod tests;

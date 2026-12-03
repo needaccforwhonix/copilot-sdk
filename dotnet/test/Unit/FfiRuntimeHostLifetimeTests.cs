@@ -2,7 +2,7 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Test.Harness;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Reflection;
@@ -10,7 +10,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Xunit;
 
-namespace GitHub.Copilot.Test.Unit;
+namespace Microsoft.Copilot.Test.Unit;
 
 public sealed class FfiRuntimeHostLifetimeTests
 {
@@ -62,10 +62,10 @@ public sealed class FfiRuntimeHostLifetimeTests
         var logger = new FailingStartupLogger(checkpoint);
         await using var client = new CopilotClient(new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForInProcess(),
-            UseLoggedInUser = false,
-            BaseDirectory = homeDirectory,
-            Logger = logger,
+            Mode = CopilotClientMode.CodingAgent,
+            GitHub = new ClientGitHubOptions { UseLoggedInUser = false },
+            Runtime = RuntimeConnection.ForInProcess(baseDirectory: homeDirectory),
+            Observability = new ClientObservabilityOptions { Logger = logger }
         });
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => client.StartAsync());
         Assert.Same(logger.Failure, error);
@@ -130,6 +130,7 @@ public sealed class FfiRuntimeHostLifetimeTests
     [Fact]
     public async Task Dispose_Retains_Callback_Until_Connection_Close_Succeeds()
     {
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var allowClose = false;
         var closeCalls = 0;
         var shutdownCalls = 0;
@@ -148,7 +149,7 @@ public sealed class FfiRuntimeHostLifetimeTests
         };
         Action releaseCallback = () => Interlocked.Increment(ref callbackReleaseCalls);
 
-        var hostType = typeof(CopilotClient).Assembly.GetType("GitHub.Copilot.FfiRuntimeHost", throwOnError: true)!;
+        var hostType = typeof(CopilotClient).Assembly.GetType("Microsoft.Copilot.FfiRuntimeHost", throwOnError: true)!;
         var constructor = hostType.GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic)
             .Single(candidate => candidate.GetParameters().Length == 8);
         using var host = (IDisposable)constructor.Invoke(
@@ -170,18 +171,35 @@ public sealed class FfiRuntimeHostLifetimeTests
 
         host.Dispose();
 
-        Assert.Equal(0, Volatile.Read(ref callbackReleaseCalls));
-        Assert.Equal(0, Volatile.Read(ref shutdownCalls));
+        var failure = Record.Exception(() =>
+        {
+            Assert.Equal(0, Volatile.Read(ref callbackReleaseCalls));
+            Assert.Equal(0, Volatile.Read(ref shutdownCalls));
+        });
 
         Volatile.Write(ref allowClose, true);
-        await cleanupCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            // Observe the automatic retry, not thread-pool scheduling latency.
+            // One watchdog bounds the test, including cleanup after assertion failure.
+            await cleanupCompleted.Task.WaitAsync(Timeout.InfiniteTimeSpan, watchdog.Token);
+            AssertNoCleanupRetryScheduled(hostType, host);
+        }
+        catch (Exception ex) when (failure is not null)
+        {
+            throw new AggregateException(failure, ex);
+        }
+        if (failure is not null)
+        {
+            ExceptionDispatchInfo.Capture(failure).Throw();
+        }
         Assert.Equal(1, Volatile.Read(ref callbackReleaseCalls));
         Assert.Equal(1, Volatile.Read(ref shutdownCalls));
 
         var closeCallsAfterCleanup = Volatile.Read(ref closeCalls);
         host.Dispose();
-        await Task.Delay(50);
 
+        AssertNoCleanupRetryScheduled(hostType, host);
         Assert.Equal(closeCallsAfterCleanup, Volatile.Read(ref closeCalls));
         Assert.Equal(1, Volatile.Read(ref callbackReleaseCalls));
         Assert.Equal(1, Volatile.Read(ref shutdownCalls));
@@ -194,7 +212,7 @@ public sealed class FfiRuntimeHostLifetimeTests
         var shutdownCalls = 0;
         var callbackReleaseCalls = 0;
 
-        var hostType = typeof(CopilotClient).Assembly.GetType("GitHub.Copilot.FfiRuntimeHost", throwOnError: true)!;
+        var hostType = typeof(CopilotClient).Assembly.GetType("Microsoft.Copilot.FfiRuntimeHost", throwOnError: true)!;
         var constructor = hostType.GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic)
             .Single(candidate => candidate.GetParameters().Length == 8);
         using var host = (IDisposable)constructor.Invoke(
@@ -223,11 +241,26 @@ public sealed class FfiRuntimeHostLifetimeTests
             .SetValue(host, (uint)11);
 
         host.Dispose();
-        Thread.Sleep(250);
+        AssertNoCleanupRetryScheduled(hostType, host);
+        host.Dispose();
+        AssertNoCleanupRetryScheduled(hostType, host);
 
         Assert.Equal(1, Volatile.Read(ref closeCalls));
         Assert.Equal(1, Volatile.Read(ref callbackReleaseCalls));
         Assert.Equal(1, Volatile.Read(ref shutdownCalls));
+    }
+
+    private static void AssertNoCleanupRetryScheduled(Type hostType, IDisposable host)
+    {
+        var lifecycleLock = hostType.GetField("_lifecycleLock", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(host)!;
+        // The callback signals inside the lifecycle lock. Join that iteration before
+        // checking that no delayed cleanup remains, rather than waiting a quiet window.
+        lock (lifecycleLock)
+        {
+            Assert.False((bool)hostType.GetField("_cleanupRetryScheduled", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(host)!);
+        }
     }
 
     // Starts a real native host and returns only a weak reference, so nothing in managed
@@ -236,7 +269,7 @@ public sealed class FfiRuntimeHostLifetimeTests
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference StartUnreferencedHost(string homeDirectory)
     {
-        var hostType = typeof(CopilotClient).Assembly.GetType("GitHub.Copilot.FfiRuntimeHost", throwOnError: true)!;
+        var hostType = typeof(CopilotClient).Assembly.GetType("Microsoft.Copilot.FfiRuntimeHost", throwOnError: true)!;
         var explicitCliPath = Environment.GetEnvironmentVariable("COPILOT_CLI_PATH");
         if (string.IsNullOrEmpty(explicitCliPath))
         {

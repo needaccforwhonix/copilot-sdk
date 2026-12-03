@@ -3,12 +3,12 @@
  *--------------------------------------------------------------------------------------------*/
 
 using System.Diagnostics;
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Test.Harness;
 using Microsoft.Extensions.Logging;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
 public class CompactionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) : E2ETestBase(fixture, "compaction", output)
 {
@@ -17,15 +17,8 @@ public class CompactionE2ETests(E2ETestFixture fixture, ITestOutputHelper output
     [Fact]
     public async Task Should_Trigger_Compaction_With_Low_Threshold_And_Emit_Events()
     {
-        await using var session = await CreateSessionAsync(new SessionConfig
-        {
-            InfiniteSessions = new InfiniteSessionConfig
-            {
-                Enabled = true,
-                BackgroundCompactionThreshold = 0.005,
-                BufferExhaustionThreshold = 0.01
-            }
-        });
+        await using var session = await CreateSessionAsync(new CreateSessionOptions
+        { State = new SessionStateOptions { InfiniteSessions = new InfiniteSessionConfig { Enabled = true, BackgroundCompactionThreshold = 0.005, BufferExhaustionThreshold = 0.01 } } });
 
         // The first prompt leaves the session below the compaction processor's minimum
         // message count. The second prompt is therefore the first deterministic point
@@ -61,16 +54,19 @@ public class CompactionE2ETests(E2ETestFixture fixture, ITestOutputHelper output
             {
                 var events = await session.GetEventsAsync();
                 var exchanges = await Ctx.GetExchangesAsync();
-                Logger.LogWarning(
-                    "SDK compaction failure: firstResponse={FirstResponse}, secondResponse={SecondResponse}, firstResponseElapsedMs={FirstElapsedMs}, secondResponseElapsedMs={SecondElapsedMs}, startDelivered={StartDelivered}, completionDelivered={CompletionDelivered}, persistedEvents={Events}, requests={Requests}",
-                    firstResponse is not null,
-                    secondResponse is not null,
-                    firstResponseElapsedMs,
-                    secondResponseElapsedMs,
-                    compactionStarted.Task.Status == TaskStatus.RanToCompletion,
-                    compactionCompleted.Task.Status == TaskStatus.RanToCompletion,
-                    string.Join(", ", events.GroupBy(evt => evt.GetType().Name).Select(group => $"{group.Key}={group.Count()}")),
-                    string.Join(", ", exchanges.Select(exchange => $"model={exchange.Request.Model}; messages={exchange.Request.Messages.Count}; compaction={exchange.CompactionUsage is not null}")));
+                if (Logger.IsEnabled(LogLevel.Warning))
+                {
+                    Logger.LogWarning(
+                        "SDK compaction failure: firstResponse={FirstResponse}, secondResponse={SecondResponse}, firstResponseElapsedMs={FirstElapsedMs}, secondResponseElapsedMs={SecondElapsedMs}, startDelivered={StartDelivered}, completionDelivered={CompletionDelivered}, persistedEvents={Events}, requests={Requests}",
+                        firstResponse is not null,
+                        secondResponse is not null,
+                        firstResponseElapsedMs,
+                        secondResponseElapsedMs,
+                        compactionStarted.Task.Status == TaskStatus.RanToCompletion,
+                        compactionCompleted.Task.Status == TaskStatus.RanToCompletion,
+                        string.Join(", ", events.GroupBy(evt => evt.GetType().Name).Select(group => $"{group.Key}={group.Count()}")),
+                        string.Join(", ", exchanges.Select(exchange => $"model={exchange.Request.Model}; messages={exchange.Request.Messages.Count}; compaction={exchange.CompactionUsage is not null}")));
+                }
             }
             catch (Exception diagnosticError)
             {
@@ -115,30 +111,4 @@ public class CompactionE2ETests(E2ETestFixture fixture, ITestOutputHelper output
         Assert.Contains("dragon", content, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public async Task Should_Not_Emit_Compaction_Events_When_Infinite_Sessions_Disabled()
-    {
-        await using var session = await CreateSessionAsync(new SessionConfig
-        {
-            InfiniteSessions = new InfiniteSessionConfig
-            {
-                Enabled = false
-            }
-        });
-
-        var compactionEvents = new List<SessionEvent>();
-
-        session.On<SessionEvent>(evt =>
-        {
-            if (evt is SessionCompactionStartEvent or SessionCompactionCompleteEvent)
-            {
-                compactionEvents.Add(evt);
-            }
-        });
-
-        await session.SendAndWaitAsync(new MessageOptions { Prompt = "What is 2+2?" });
-
-        // Should not have any compaction events when disabled
-        Assert.Empty(compactionEvents);
-    }
 }

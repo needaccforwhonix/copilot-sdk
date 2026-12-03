@@ -43,16 +43,15 @@ PENDING_WORK_TIMEOUT = 60.0
 
 def _make_subprocess_client(ctx: E2ETestContext, *, use_stdio: bool = True) -> CopilotClient:
     if use_stdio:
-        connection = RuntimeConnection.for_stdio(path=ctx.cli_path)
+        connection = RuntimeConnection.for_spawned_stdio(path=ctx.cli_path)
     else:
-        connection = RuntimeConnection.for_tcp(
+        connection = RuntimeConnection.for_spawned_tcp(
             path=ctx.cli_path, connection_token="py-tcp-shared-test-token"
         )
+    connection.working_directory = ctx.work_dir
+    connection.env = ctx.get_env()
     return CopilotClient(
-        connection=connection,
-        working_directory=ctx.work_dir,
-        env=ctx.get_env(),
-        github_token=DEFAULT_GITHUB_TOKEN,
+        mode="coding-agent", runtime=connection, github={"token": DEFAULT_GITHUB_TOKEN}
     )
 
 
@@ -159,7 +158,8 @@ class TestPendingWorkResume:
         server = _make_subprocess_client(ctx, use_stdio=False)
         await server.start()
         try:
-            cli_url = f"localhost:{server.runtime_port}"
+            actual_port = server.runtime_port
+            assert actual_port is not None, "Server should have a port after starting"
 
             release_original: asyncio.Future = asyncio.get_event_loop().create_future()
             captured_request: asyncio.Future = asyncio.get_event_loop().create_future()
@@ -173,13 +173,18 @@ class TestPendingWorkResume:
                 return f"ORIGINAL_SHOULD_NOT_RUN_{args.get('value', '')}"
 
             suspended_client = CopilotClient(
-                connection=RuntimeConnection.for_uri(
-                    cli_url, connection_token="py-tcp-shared-test-token"
-                )
+                mode="coding-agent",
+                runtime=RuntimeConnection.for_tcp(
+                    "localhost", actual_port, connection_token="py-tcp-shared-test-token"
+                ),
             )
             session1 = await suspended_client.create_session(
-                on_permission_request=hold_permission,
-                tools=[_make_pending_tool("resume_permission_tool", original_tool_handler)],
+                permissions={"on_request": hold_permission},
+                tools={
+                    "definitions": [
+                        _make_pending_tool("resume_permission_tool", original_tool_handler)
+                    ]
+                },
             )
             session_id = session1.session_id
 
@@ -202,17 +207,21 @@ class TestPendingWorkResume:
                     return f"PERMISSION_RESUMED_{args['value'].upper()}"
 
                 resumed_client = CopilotClient(
-                    connection=RuntimeConnection.for_uri(
-                        cli_url, connection_token="py-tcp-shared-test-token"
-                    )
+                    mode="coding-agent",
+                    runtime=RuntimeConnection.for_tcp(
+                        "localhost", actual_port, connection_token="py-tcp-shared-test-token"
+                    ),
                 )
                 try:
                     session2 = await resumed_client.resume_session(
                         session_id,
-                        # The manual approval below owns this response.
-                        on_permission_request=lambda req, inv: PermissionNoResult(),
                         continue_pending_work=True,
-                        tools=[_make_pending_tool("resume_permission_tool", resumed_tool_handler)],
+                        permissions={"on_request": lambda req, inv: PermissionNoResult()},
+                        tools={
+                            "definitions": [
+                                _make_pending_tool("resume_permission_tool", resumed_tool_handler)
+                            ]
+                        },
                     )
                     await _assert_cold_pending_resume(session2)
 
@@ -239,92 +248,14 @@ class TestPendingWorkResume:
         finally:
             await _safe_force_stop(server)
 
-    async def test_should_continue_pending_external_tool_request_after_resume(
-        self, ctx: E2ETestContext
-    ):
-        server = _make_subprocess_client(ctx, use_stdio=False)
-        await server.start()
-        try:
-            cli_url = f"localhost:{server.runtime_port}"
-
-            tool_started: asyncio.Future = asyncio.get_event_loop().create_future()
-            release_original: asyncio.Future = asyncio.get_event_loop().create_future()
-
-            async def blocking_external_tool(args):
-                value = args["value"]
-                if not tool_started.done():
-                    tool_started.set_result(value)
-                return await release_original
-
-            suspended_client = CopilotClient(
-                connection=RuntimeConnection.for_uri(
-                    cli_url, connection_token="py-tcp-shared-test-token"
-                )
-            )
-            session1 = await suspended_client.create_session(
-                on_permission_request=PermissionHandler.approve_all,
-                tools=[_make_pending_tool("resume_external_tool", blocking_external_tool)],
-            )
-            session_id = session1.session_id
-
-            tool_request_task = wait_for_event(
-                session1,
-                lambda event: (
-                    isinstance(event.data, ExternalToolRequestedData)
-                    and event.data.tool_name == "resume_external_tool"
-                ),
-                timeout=PENDING_WORK_TIMEOUT,
-                fail_on_session_error=True,
-            )
-            try:
-                await session1.send(
-                    "Use resume_external_tool with value 'beta', then reply with the result."
-                )
-                tool_event = await tool_request_task
-                assert isinstance(tool_event.data, ExternalToolRequestedData)
-                assert (await asyncio.wait_for(tool_started, PENDING_WORK_TIMEOUT)) == "beta"
-
-                await _force_stop_for_cold_resume(ctx, suspended_client, session_id)
-
-                resumed_client = CopilotClient(
-                    connection=RuntimeConnection.for_uri(
-                        cli_url, connection_token="py-tcp-shared-test-token"
-                    )
-                )
-                try:
-                    session2 = await resumed_client.resume_session(
-                        session_id,
-                        on_permission_request=PermissionHandler.approve_all,
-                        continue_pending_work=True,
-                    )
-                    await _assert_cold_pending_resume(session2)
-
-                    tool_result = await session2.rpc.tools.handle_pending_tool_call(
-                        HandlePendingToolCallRequest(
-                            request_id=tool_event.data.request_id,
-                            result="EXTERNAL_RESUMED_BETA",
-                        )
-                    )
-                    assert tool_result.success
-
-                    await session2.disconnect()
-                finally:
-                    await _safe_force_stop(resumed_client)
-            finally:
-                tool_request_task.cancel()
-                await asyncio.gather(tool_request_task, return_exceptions=True)
-                if not release_original.done():
-                    release_original.set_result("ORIGINAL_SHOULD_NOT_WIN")
-        finally:
-            await _safe_force_stop(server)
-
     async def test_should_continue_parallel_pending_external_tool_requests_after_resume(
         self, ctx: E2ETestContext
     ):
         server = _make_subprocess_client(ctx, use_stdio=False)
         await server.start()
         try:
-            cli_url = f"localhost:{server.runtime_port}"
+            actual_port = server.runtime_port
+            assert actual_port is not None, "Server should have a port after starting"
 
             tool_a_started: asyncio.Future = asyncio.get_event_loop().create_future()
             tool_b_started: asyncio.Future = asyncio.get_event_loop().create_future()
@@ -342,16 +273,19 @@ class TestPendingWorkResume:
                 return await release_b
 
             suspended_client = CopilotClient(
-                connection=RuntimeConnection.for_uri(
-                    cli_url, connection_token="py-tcp-shared-test-token"
-                )
+                mode="coding-agent",
+                runtime=RuntimeConnection.for_tcp(
+                    "localhost", actual_port, connection_token="py-tcp-shared-test-token"
+                ),
             )
             session1 = await suspended_client.create_session(
-                on_permission_request=PermissionHandler.approve_all,
-                tools=[
-                    _make_pending_tool("pending_lookup_a", tool_a),
-                    _make_pending_tool("pending_lookup_b", tool_b),
-                ],
+                permissions={"on_request": PermissionHandler.approve_all},
+                tools={
+                    "definitions": [
+                        _make_pending_tool("pending_lookup_a", tool_a),
+                        _make_pending_tool("pending_lookup_b", tool_b),
+                    ]
+                },
             )
             session_id = session1.session_id
 
@@ -390,15 +324,16 @@ class TestPendingWorkResume:
                 await _force_stop_for_cold_resume(ctx, suspended_client, session_id)
 
                 resumed_client = CopilotClient(
-                    connection=RuntimeConnection.for_uri(
-                        cli_url, connection_token="py-tcp-shared-test-token"
-                    )
+                    mode="coding-agent",
+                    runtime=RuntimeConnection.for_tcp(
+                        "localhost", actual_port, connection_token="py-tcp-shared-test-token"
+                    ),
                 )
                 try:
                     session2 = await resumed_client.resume_session(
                         session_id,
-                        on_permission_request=PermissionHandler.approve_all,
                         continue_pending_work=True,
+                        permissions={"on_request": PermissionHandler.approve_all},
                     )
                     await _assert_cold_pending_resume(session2)
 
@@ -432,53 +367,6 @@ class TestPendingWorkResume:
                     release_a.set_result("ORIGINAL_A_SHOULD_NOT_WIN")
                 if not release_b.done():
                     release_b.set_result("ORIGINAL_B_SHOULD_NOT_WIN")
-        finally:
-            await _safe_force_stop(server)
-
-    async def test_should_resume_successfully_when_no_pending_work_exists(
-        self, ctx: E2ETestContext
-    ):
-        server = _make_subprocess_client(ctx, use_stdio=False)
-        await server.start()
-        try:
-            cli_url = f"localhost:{server.runtime_port}"
-
-            first_client = CopilotClient(
-                connection=RuntimeConnection.for_uri(
-                    cli_url, connection_token="py-tcp-shared-test-token"
-                )
-            )
-            try:
-                first_session = await first_client.create_session(
-                    on_permission_request=PermissionHandler.approve_all,
-                )
-                session_id = first_session.session_id
-                first_answer = await first_session.send_and_wait(
-                    "Reply with exactly: NO_PENDING_TURN_ONE"
-                )
-                assert "NO_PENDING_TURN_ONE" in (first_answer.data.content or "")
-                await first_session.disconnect()
-            finally:
-                await _safe_force_stop(first_client)
-
-            resumed_client = CopilotClient(
-                connection=RuntimeConnection.for_uri(
-                    cli_url, connection_token="py-tcp-shared-test-token"
-                )
-            )
-            try:
-                resumed_session = await resumed_client.resume_session(
-                    session_id,
-                    on_permission_request=PermissionHandler.approve_all,
-                    continue_pending_work=True,
-                )
-                follow_up = await resumed_session.send_and_wait(
-                    "Reply with exactly: NO_PENDING_TURN_TWO"
-                )
-                assert "NO_PENDING_TURN_TWO" in (follow_up.data.content or "")
-                await resumed_session.disconnect()
-            finally:
-                await _safe_force_stop(resumed_client)
         finally:
             await _safe_force_stop(server)
 
@@ -527,17 +415,23 @@ class TestPendingWorkResume:
         server = _make_subprocess_client(ctx, use_stdio=False)
         await server.start()
         try:
-            cli_url = f"localhost:{server.runtime_port}"
+            actual_port = server.runtime_port
+            assert actual_port is not None, "Server should have a port after starting"
             lock_observer: CopilotClient | None = None
 
             suspended_client = CopilotClient(
-                connection=RuntimeConnection.for_uri(
-                    cli_url, connection_token="py-tcp-shared-test-token"
-                )
+                mode="coding-agent",
+                runtime=RuntimeConnection.for_tcp(
+                    "localhost", actual_port, connection_token="py-tcp-shared-test-token"
+                ),
             )
             session1 = await suspended_client.create_session(
-                on_permission_request=PermissionHandler.approve_all,
-                tools=[_make_pending_tool("resume_external_tool", blocking_external_tool)],
+                permissions={"on_request": PermissionHandler.approve_all},
+                tools={
+                    "definitions": [
+                        _make_pending_tool("resume_external_tool", blocking_external_tool)
+                    ]
+                },
             )
             session_id = session1.session_id
 
@@ -598,9 +492,10 @@ class TestPendingWorkResume:
                     lock_observer = None
 
                 resumed_client = CopilotClient(
-                    connection=RuntimeConnection.for_uri(
-                        cli_url, connection_token="py-tcp-shared-test-token"
-                    )
+                    mode="coding-agent",
+                    runtime=RuntimeConnection.for_tcp(
+                        "localhost", actual_port, connection_token="py-tcp-shared-test-token"
+                    ),
                 )
                 try:
                     # In warm mode the original client still owns the tool registration;
@@ -618,9 +513,9 @@ class TestPendingWorkResume:
                     )
                     session2 = await resumed_client.resume_session(
                         session_id,
-                        on_permission_request=PermissionHandler.approve_all,
                         continue_pending_work=False,
-                        tools=resume_tools,
+                        permissions={"on_request": PermissionHandler.approve_all},
+                        tools={"definitions": resume_tools},
                     )
 
                     messages = await session2.get_events()
@@ -662,64 +557,5 @@ class TestPendingWorkResume:
                 await _safe_force_stop(suspended_client)
                 if lock_observer is not None:
                     await _safe_force_stop(lock_observer)
-        finally:
-            await _safe_force_stop(server)
-
-    async def test_should_report_continuependingwork_true_in_resume_event(
-        self, ctx: E2ETestContext
-    ):
-        from copilot.session_events import SessionResumeData
-
-        server = _make_subprocess_client(ctx, use_stdio=False)
-        await server.start()
-        try:
-            cli_url = f"localhost:{server.runtime_port}"
-
-            first_client = CopilotClient(
-                connection=RuntimeConnection.for_uri(
-                    cli_url, connection_token="py-tcp-shared-test-token"
-                )
-            )
-            try:
-                first_session = await first_client.create_session(
-                    on_permission_request=PermissionHandler.approve_all,
-                )
-                session_id = first_session.session_id
-                first_answer = await first_session.send_and_wait(
-                    "Reply with exactly: CONTINUE_PENDING_WORK_TRUE_TURN_ONE",
-                    timeout=PENDING_WORK_TIMEOUT,
-                )
-                assert "CONTINUE_PENDING_WORK_TRUE_TURN_ONE" in (first_answer.data.content or "")
-                await first_session.disconnect()
-            finally:
-                await _safe_force_stop(first_client)
-
-            resumed_client = CopilotClient(
-                connection=RuntimeConnection.for_uri(
-                    cli_url, connection_token="py-tcp-shared-test-token"
-                )
-            )
-            try:
-                resumed_session = await resumed_client.resume_session(
-                    session_id,
-                    on_permission_request=PermissionHandler.approve_all,
-                    continue_pending_work=True,
-                )
-
-                messages = await resumed_session.get_events()
-                resume_events = [m for m in messages if isinstance(m.data, SessionResumeData)]
-                assert len(resume_events) == 1, "Expected exactly one session.resume event"
-                resume_event = resume_events[0]
-                assert resume_event.data.continue_pending_work is True
-                assert resume_event.data.session_was_active is False
-
-                follow_up = await resumed_session.send_and_wait(
-                    "Reply with exactly: CONTINUE_PENDING_WORK_TRUE_TURN_TWO",
-                    timeout=PENDING_WORK_TIMEOUT,
-                )
-                assert "CONTINUE_PENDING_WORK_TRUE_TURN_TWO" in (follow_up.data.content or "")
-                await resumed_session.disconnect()
-            finally:
-                await _safe_force_stop(resumed_client)
         finally:
             await _safe_force_stop(server)

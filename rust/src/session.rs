@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex as ParkingLotMutex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,18 +17,19 @@ use tracing::{Instrument, error, warn};
 
 use crate::canvas::CanvasHandler;
 use crate::generated::api_types::{
-    LogRequest, ModelSwitchAutoTierRequest, ModelSwitchAutoTierResult, ModelSwitchToRequest,
-    OpenCanvasInstance, PermissionDecisionRequest, RegisterEventInterestParams,
-    ToolsGetCurrentMetadataResult, rpc_methods,
+    LogRequest, ModelSwitchAutoTierRequest, ModelSwitchAutoTierResult,
+    ModelSwitchFusionTierRequest, ModelSwitchToRequest, OpenCanvasInstance,
+    PermissionDecisionRequest, RegisterEventInterestParams, ToolsGetCurrentMetadataResult,
+    rpc_methods,
 };
 use crate::generated::session_events::{
     CommandExecuteData, ElicitationRequestedData, ExternalToolRequestedData, McpOauthRequiredData,
     SessionCanvasClosedData, SessionErrorData, SessionEventType, SessionIdleData, SessionMode,
 };
 use crate::handler::{
-    AutoModeSwitchHandler, AutoModeSwitchResponse, ElicitationHandler, ExitPlanModeHandler,
-    McpAuthHandler, McpAuthRequest, McpAuthResponse, McpAuthResult, PermissionHandler,
-    PermissionResult, UserInputHandler, UserInputResponse,
+    AttributedResult, AutoModeSwitchHandler, AutoModeSwitchResponse, ElicitationHandler,
+    ExitPlanModeHandler, McpAuthHandler, McpAuthRequest, McpAuthResponse, McpAuthResult,
+    PermissionHandler, PermissionResult, ShellAuthenticationHandler, UserInputHandler,
 };
 use crate::hooks::SessionHooks;
 use crate::memory_store::{MemoryStore, StoredMemory};
@@ -41,15 +43,18 @@ use crate::trace_context::inject_trace_context;
 use crate::transforms::SystemMessageTransform;
 use crate::types::{
     AutoTier, AutoTierPreference, CommandContext, CommandDefinition, CommandHandler,
-    CreateSessionResult, ElicitationRequest, ElicitationResult, ExitPlanModeData,
-    GetMessagesResponse, MessageOptions, PermissionRequestData, PermissionsSetModeResult,
-    RequestId, ResumeSessionConfig, ResumeSessionResult, SectionOverride, SessionCapabilities,
-    SessionConfig, SessionEvent, SessionId, SetModelOptions, SystemMessageConfig, Tool,
-    ToolHandlerMap, ToolInvocation, TraceContext, TranscriptRecovery, UiInputOptions,
-    ensure_attachment_display_names, take_tool_handlers,
+    CreateSessionOptions, CreateSessionResult, ElicitationRequest, ElicitationResult,
+    ExitPlanModeData, FusionTier, GetMessagesResponse, MessageOptions, PermissionRequestData,
+    PermissionsSetModeResult, RequestId, ResumeSessionOptions, ResumeSessionResult,
+    SectionOverride, SessionAgentOptions, SessionCapabilities, SessionEvent,
+    SessionExperimentOptions, SessionGitHubOptions, SessionGitOptions, SessionHookOptions,
+    SessionId, SessionMcpOptions, SessionOptionsRuntime, SessionSkillOptions, SessionStateOptions,
+    SessionToolOptions, SetModelOptions, SystemMessageConfig, Tool, ToolHandlerMap, ToolInvocation,
+    ToolProgressReporter, TraceContext, TranscriptRecovery, UiInputOptions, collect_tool_handlers,
+    ensure_attachment_display_names,
 };
 use crate::{
-    Client, Error, ErrorKind, JsonRpcResponse, ProtocolErrorKind, SessionErrorKind,
+    Client, ClientMode, Error, ErrorKind, JsonRpcResponse, ProtocolErrorKind, SessionErrorKind,
     SessionEventNotification, error_codes,
 };
 
@@ -72,9 +77,9 @@ struct SessionCapabilityState {
 /// [`Session::subscribe`] and [`PreparedSession::subscribe`].
 ///
 /// Override per session with
-/// [`SessionConfig::event_buffer_capacity`](crate::types::SessionConfig::event_buffer_capacity)
+/// [`SessionEventOptions::buffer_capacity`](crate::types::SessionEventOptions::buffer_capacity)
 /// or
-/// [`ResumeSessionConfig::event_buffer_capacity`](crate::types::ResumeSessionConfig::event_buffer_capacity).
+/// [`SessionEventOptions::buffer_capacity`](crate::types::SessionEventOptions::buffer_capacity).
 pub const DEFAULT_EVENT_BUFFER_CAPACITY: usize = 512;
 
 /// Validate a caller-supplied event buffer capacity and resolve the default.
@@ -94,7 +99,7 @@ fn resolve_event_buffer_capacity(capacity: Option<usize>) -> Result<usize, Error
 }
 
 /// Bundle of the per-session callbacks the SDK dispatches to. Built from a
-/// [`SessionConfig`] / [`ResumeSessionConfig`] at
+/// [`CreateSessionOptions`] / [`ResumeSessionOptions`] at
 /// [`Client::create_session`] / [`Client::resume_session`] time. Each
 /// field is `None` (or an empty map for tools) when the caller didn't
 /// install a handler -- in that case the SDK skips dispatch for that
@@ -109,12 +114,39 @@ pub(crate) struct SessionHandlers {
     pub user_input: Option<Arc<dyn UserInputHandler>>,
     pub exit_plan_mode: Option<Arc<dyn ExitPlanModeHandler>>,
     pub auto_mode_switch: Option<Arc<dyn AutoModeSwitchHandler>>,
+    pub shell_authentication: Option<Arc<dyn ShellAuthenticationHandler>>,
     pub skill_provider: Option<Arc<dyn SkillProvider>>,
     pub memory_store: Option<Arc<dyn MemoryStore>>,
     pub session_creation: Arc<parking_lot::RwLock<Option<Arc<dyn crate::SessionCreationHandler>>>>,
     /// Shared with the owning [`Session`], which replaces the map when the
     /// runtime accepts a [`Session::set_tools`] call.
     pub tools: Arc<parking_lot::RwLock<ToolHandlerMap>>,
+}
+
+impl SessionHandlers {
+    fn take_from(runtime: &mut SessionOptionsRuntime, managed_settings_enabled: bool) -> Self {
+        let permission = crate::permission::resolve_handler(
+            runtime.permission_handler.take(),
+            runtime.permission_policy.take(),
+        );
+        let tools = Arc::new(parking_lot::RwLock::new(std::mem::take(
+            &mut runtime.tool_handlers,
+        )));
+        Self {
+            permission,
+            managed_settings_enabled,
+            elicitation: runtime.elicitation_handler.take(),
+            mcp_auth: runtime.mcp_auth_handler.take(),
+            user_input: runtime.user_input_handler.take(),
+            exit_plan_mode: runtime.exit_plan_mode_handler.take(),
+            auto_mode_switch: runtime.auto_mode_switch_handler.take(),
+            shell_authentication: runtime.shell_authentication_handler.take(),
+            skill_provider: runtime.skill_provider.take(),
+            memory_store: runtime.memory_store.take(),
+            session_creation: Arc::default(),
+            tools,
+        }
+    }
 }
 
 struct ToolHandlerRetirement {
@@ -454,12 +486,12 @@ impl StructuredOutputState {
 /// Without this, an outer cancellation between "install waiter" and
 /// "drain channel" would retain the cancelled request's state until a later
 /// terminal event.
-struct WaiterGuard {
-    slot: IdleWaiters,
+struct WaiterGuard<'a> {
+    slot: &'a IdleWaiters,
     waiter_id: IdleWaiterId,
 }
 
-impl Drop for WaiterGuard {
+impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.slot.lock().remove(&self.waiter_id);
     }
@@ -509,23 +541,32 @@ type DeferredSessionRegistration = Arc<
     >,
 >;
 
-enum SessionInitialization {
+struct SessionInitialization {
+    // Rust drops fields in declaration order: release the guard before pruning
+    // its entry, including when a waiting acquisition is cancelled.
+    guard: SessionInitializationGuard,
+    _entry: crate::router::SessionInitializationEntry,
+}
+
+enum SessionInitializationGuard {
     Ordinary(tokio::sync::OwnedRwLockReadGuard<bool>),
     Recovery(tokio::sync::OwnedRwLockWriteGuard<bool>),
 }
 
 impl SessionInitialization {
     fn cleanup_fenced(&self) -> bool {
-        match self {
-            Self::Ordinary(guard) => **guard,
-            Self::Recovery(guard) => **guard,
+        match &self.guard {
+            SessionInitializationGuard::Ordinary(guard) => **guard,
+            SessionInitializationGuard::Recovery(guard) => **guard,
         }
     }
 
     fn set_cleanup_fenced(&mut self, fenced: bool) {
-        match self {
-            Self::Recovery(guard) => **guard = fenced,
-            Self::Ordinary(_) => unreachable!("recovery cleanup requires exclusive ownership"),
+        match &mut self.guard {
+            SessionInitializationGuard::Recovery(guard) => **guard = fenced,
+            SessionInitializationGuard::Ordinary(_) => {
+                unreachable!("recovery cleanup requires exclusive ownership")
+            }
         }
     }
 }
@@ -570,15 +611,16 @@ async fn acquire_session_initialization(
     session_id: &SessionId,
     recovery: bool,
 ) -> Result<SessionInitialization, Error> {
-    let lock = client.inner.router.initialization(session_id);
+    let entry = client.inner.router.initialization(session_id);
+    let lock = entry.lock();
     let initialization = if recovery {
         lock.clone()
             .try_write_owned()
-            .map(SessionInitialization::Recovery)
+            .map(SessionInitializationGuard::Recovery)
     } else {
         lock.clone()
             .try_read_owned()
-            .map(SessionInitialization::Ordinary)
+            .map(SessionInitializationGuard::Ordinary)
     };
     let initialization = match initialization {
         Ok(initialization) => initialization,
@@ -596,11 +638,15 @@ async fn acquire_session_initialization(
                 ));
             }
             if recovery {
-                SessionInitialization::Recovery(lock.write_owned().await)
+                SessionInitializationGuard::Recovery(lock.clone().write_owned().await)
             } else {
-                SessionInitialization::Ordinary(lock.read_owned().await)
+                SessionInitializationGuard::Ordinary(lock.clone().read_owned().await)
             }
         }
+    };
+    let initialization = SessionInitialization {
+        guard: initialization,
+        _entry: entry,
     };
     check_session_initialization(&initialization)?;
     Ok(initialization)
@@ -635,7 +681,6 @@ impl PendingSessionRegistration {
         initialization: Option<SessionInitialization>,
         failure: Error,
     ) -> Error {
-        let kind = failure.kind().clone();
         if self
             .replaced
             .as_ref()
@@ -656,7 +701,10 @@ impl PendingSessionRegistration {
                 Ok(initialization) => initialization,
                 Err(error) => {
                     self.cleanup_after_loop(event_loop).await;
-                    return Error::new(kind, AutoModeRecoveryCleanupErrors(vec![failure, error]));
+                    return Error::new(
+                        failure.kind().clone(),
+                        AutoModeRecoveryCleanupErrors(vec![failure, error]),
+                    );
                 }
             },
         };
@@ -670,11 +718,12 @@ impl PendingSessionRegistration {
         // The ID-only detach must finish before this connection can reuse the ID.
         // Keep a failed/ambiguous cleanup fenced, and let cleanup outlive its caller.
         initialization.set_cleanup_fenced(true);
+        let kind = failure.kind().clone();
         let delete_cloud_session = self.delete_cloud_session_on_rejection;
         match tokio::spawn(async move {
             let detached = match tokio::time::timeout(
                 Duration::from_secs(10),
-                self.client.detach_session(&id),
+                self.client.detach_session(&id, Some(token)),
             )
             .await
             {
@@ -789,11 +838,19 @@ impl PendingSessionRegistration {
                 return Err(ErrorKind::Session(SessionErrorKind::EventLoopClosed).into());
             }
             // Inline response dispatch cannot wait for an in-flight same-ID detach.
-            let lock = client.inner.router.initialization(&parsed.session_id);
-            let initialization = if recovery {
-                lock.try_write_owned().map(SessionInitialization::Recovery)
+            let entry = client.inner.router.initialization(&parsed.session_id);
+            let guard = if recovery {
+                entry
+                    .lock()
+                    .clone()
+                    .try_write_owned()
+                    .map(SessionInitializationGuard::Recovery)
             } else {
-                lock.try_read_owned().map(SessionInitialization::Ordinary)
+                entry
+                    .lock()
+                    .clone()
+                    .try_read_owned()
+                    .map(SessionInitializationGuard::Ordinary)
             }
             .map_err(|_| {
                 Error::with_message(
@@ -801,6 +858,10 @@ impl PendingSessionRegistration {
                     "Session initialization or cleanup is still in progress",
                 )
             })?;
+            let initialization = SessionInitialization {
+                guard,
+                _entry: entry,
+            };
             check_session_initialization(&initialization)?;
             let registration = client.register_session(&parsed.session_id);
             *stashed = Some((parsed.session_id, registration, initialization));
@@ -885,7 +946,7 @@ impl Drop for PendingSessionRegistration {
                             (
                                 id.clone(),
                                 *token,
-                                self.state.clone().expect("resolved registration has state"),
+                                self.state.take().expect("resolved registration has state"),
                                 initialization,
                             )
                         })
@@ -1046,8 +1107,8 @@ impl CreateEventLoop {
 /// Protocol methods (`send`, `get_events`, `abort`, etc.) automatically
 /// inject the session ID into RPC params.
 ///
-/// Call [`destroy`](Self::destroy) for graceful cleanup (RPC + local). If dropped
-/// without calling `destroy`, the `Drop` impl aborts the event loop and
+/// Call [`disconnect`](Self::disconnect) for graceful cleanup (RPC + local). If dropped
+/// without calling `disconnect`, the `Drop` impl aborts the event loop and
 /// unregisters from the router as a best-effort safety net.
 pub struct Session {
     ahp_creation_config: ParkingLotMutex<Option<serde_json::Value>>,
@@ -1214,7 +1275,7 @@ impl Session {
     }
 
     /// Returns a [`CancellationToken`] that fires when this session shuts
-    /// down (via [`Session::stop_event_loop`], [`Session::destroy`], or
+    /// down (via [`Session::stop_event_loop`], [`Session::disconnect`], or
     /// [`Drop`]), loses its router registration, or its owner connection closes.
     ///
     /// Use this to bind an external task's lifetime to the session — when
@@ -1229,7 +1290,7 @@ impl Session {
     /// # Example
     ///
     /// ```no_run
-    /// # async fn example(session: github_copilot_sdk::session::Session) {
+    /// # async fn example(session: copilot_sdk::session::Session) {
     /// let token = session.cancellation_token();
     /// tokio::select! {
     ///     _ = token.cancelled() => println!("session shut down"),
@@ -1254,7 +1315,7 @@ impl Session {
     /// [`SessionEvent`] but cannot influence permission decisions, tool
     /// results, or anything else that requires returning a value. Those
     /// remain the responsibility of the per-callback handlers passed via
-    /// [`SessionConfig`]'s `with_*_handler`
+    /// [`CreateSessionOptions`]'s `with_*_handler`
     /// builder methods.
     ///
     /// The returned handle implements both an inherent
@@ -1283,8 +1344,6 @@ impl Session {
     /// its unread backlog; stopping the event loop releases an unclaimed
     /// backlog. A claimed backlog can still be drained after ordinary shutdown,
     /// but client force-stop discards it.
-    /// This guarantee covers events routed to this session, not events lost
-    /// to overflow in the bounded client-global notification router.
     ///
     /// After the atomic bootstrap handoff, each subscriber maintains its own
     /// finite queue. If a consumer cannot keep up, the oldest live events are
@@ -1296,7 +1355,7 @@ impl Session {
     /// # Example
     ///
     /// ```no_run
-    /// # async fn example(session: github_copilot_sdk::session::Session) {
+    /// # async fn example(session: copilot_sdk::session::Session) {
     /// let mut events = session.subscribe();
     /// tokio::spawn(async move {
     ///     while let Ok(event) = events.recv().await {
@@ -1318,15 +1377,6 @@ impl Session {
             None => crate::subscription::EventSubscription::new(event_tx.subscribe()),
         }
         .with_force_stop(self.client.inner.force_stop_requested.clone())
-    }
-
-    /// Count the resume events retained for a subscriber that has not claimed
-    /// them yet, or `None` once nothing is retained for one. This is
-    /// test-harness plumbing, not part of the supported SDK API.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn unclaimed_resume_backlog_len_for_test(&self) -> Option<usize> {
-        self.resume_bootstrap.as_ref()?.unclaimed_len()
     }
 
     /// The underlying Client (for advanced use cases).
@@ -1379,7 +1429,7 @@ impl Session {
         result
     }
 
-    /// Stop the internal event loop. Called automatically on [`destroy`](Self::destroy).
+    /// Stop the internal event loop. Called automatically on [`disconnect`](Self::disconnect).
     ///
     /// Cooperative: signals shutdown via the session's [`CancellationToken`]
     /// and awaits the loop's natural exit rather than aborting the task, so
@@ -1475,6 +1525,12 @@ impl Session {
         }
         if let Some(client_turn_id) = opts.client_turn_id {
             params["clientTurnId"] = serde_json::to_value(client_turn_id)?;
+        }
+        if opts.agent_authored == Some(true) {
+            params["agentAuthored"] = Value::Bool(true);
+        }
+        if let Some(limit) = opts.max_tool_turns {
+            params["maxToolTurns"] = Value::from(limit);
         }
         if let Some(schema) = opts.response_schema {
             params["responseFormat"] = serde_json::json!({
@@ -1582,7 +1638,7 @@ impl Session {
         // dropped future). Without this, an outer cancellation would leak
         // state and block subsequent plain sends.
         let _waiter_guard = WaiterGuard {
-            slot: self.idle_waiter.clone(),
+            slot: &self.idle_waiter,
             waiter_id,
         };
 
@@ -1684,8 +1740,8 @@ impl Session {
                 let response = completed.response.ok_or_else(|| {
                     structured_output_error("run completed without a structured assistant response")
                 })?;
-                let data: crate::session_events::AssistantMessageData =
-                    serde_json::from_value(response.data.clone())?;
+                let data =
+                    crate::session_events::AssistantMessageData::deserialize(&response.data)?;
                 if data
                     .tool_requests
                     .is_some_and(|requests| !requests.is_empty())
@@ -1733,22 +1789,21 @@ impl Session {
                 .store(true, Ordering::Release);
             return Ok(None);
         }
-        let completed = result
-            .as_ref()
-            .ok()
-            .map(|value| {
-                serde_json::from_value::<crate::generated::api_types::SendAndWaitResult>(
-                    value.clone(),
-                )
-            })
-            .transpose()?;
+        let (completed, error) = match result {
+            Ok(value) => (
+                Some(serde_json::from_value::<
+                    crate::generated::api_types::SendAndWaitResult,
+                >(value)?),
+                None,
+            ),
+            Err(error) => (None, Some(error)),
+        };
         let boundary = completed
             .as_ref()
             .and_then(|result| result.completion_event_id.as_deref())
             .or_else(|| {
-                result
+                error
                     .as_ref()
-                    .err()
                     .and_then(|error| error.rpc_data())
                     .and_then(|data| data.get("completionEventId"))
                     .and_then(serde_json::Value::as_str)
@@ -1768,17 +1823,19 @@ impl Session {
                 }
             }
         }
-        result.map_err(|error| {
-            if error
-                .rpc_data()
-                .and_then(|data| data.get("completionEventId"))
-                .is_some()
-            {
-                structured_output_error(error.message().unwrap_or("message execution failed"))
-            } else {
-                error
-            }
-        })?;
+        if let Some(error) = error {
+            return Err(
+                if error
+                    .rpc_data()
+                    .and_then(|data| data.get("completionEventId"))
+                    .is_some()
+                {
+                    error.into_agent_error()
+                } else {
+                    error
+                },
+            );
+        }
         if completed
             .as_ref()
             .and_then(|result| result.response.as_ref())
@@ -1854,22 +1911,39 @@ impl Session {
     }
 
     /// Retrieve the session's timeline events.
+    ///
+    /// Use [`Self::get_raw_events`] for lossless JSON, including task-analytics retries.
     pub async fn get_events(&self) -> Result<Vec<SessionEvent>, Error> {
-        let result = self
+        let response: GetMessagesResponse = self
             .client
-            .call(
+            .call_typed(
                 "session.getMessages",
                 Some(serde_json::json!({ "sessionId": self.id })),
             )
             .await?;
-        let response: GetMessagesResponse = serde_json::from_value(result)?;
         Ok(response.events)
     }
 
-    /// Deprecated alias for [`get_events`](Self::get_events).
-    #[deprecated(since = "0.1.0", note = "Use `get_events()` instead")]
-    pub async fn get_messages(&self) -> Result<Vec<SessionEvent>, Error> {
-        self.get_events().await
+    /// Retrieve session history without projecting it into typed events.
+    ///
+    /// Preserves timestamp strings, explicit nulls, and unknown fields. The result
+    /// can be assigned directly to
+    /// [`crate::rpc::TaskAnalyticsClassifyTrajectoryRequest::events`] for exact
+    /// archive identity across retries.
+    pub async fn get_raw_events(&self) -> Result<Vec<Value>, Error> {
+        #[derive(Deserialize)]
+        struct RawMessagesResponse {
+            events: Vec<Value>,
+        }
+
+        let response: RawMessagesResponse = self
+            .client
+            .call_typed(
+                "session.getMessages",
+                Some(serde_json::json!({ "sessionId": self.id })),
+            )
+            .await?;
+        Ok(response.events)
     }
 
     /// Abort the current agent turn.
@@ -1894,29 +1968,27 @@ impl Session {
     /// Pass `None` for `opts` if no extra configuration is needed.
     pub async fn set_model(&self, model: &str, opts: Option<SetModelOptions>) -> Result<(), Error> {
         let opts = opts.unwrap_or_default();
-        let auto_tier = opts.auto_tier.clone();
+        let mut auto_tier = None;
+        let mut fusion_tier = None;
+        let mut reset_auto_tier = false;
+        match opts.auto_tier {
+            Some(AutoTierPreference::Tier(tier)) => auto_tier = Some(tier),
+            Some(AutoTierPreference::Fusion(tier)) => fusion_tier = Some(tier),
+            Some(AutoTierPreference::Reset) => reset_auto_tier = true,
+            None => {}
+        }
         let request = ModelSwitchToRequest {
-            auto_tier: match &auto_tier {
-                Some(AutoTierPreference::Tier(tier)) => Some(tier.clone()),
-                _ => None,
-            },
-            compaction_decision: None,
-            context_tier: opts.context_tier,
-            defer_if_model_change_queued: None,
-            model_capabilities: opts.model_capabilities,
-            model_change_scope: None,
-            model_id: model.to_string(),
-            picker_persistence: None,
+            model_id: model.to_owned(),
+            auto_tier,
+            fusion_tier,
             reasoning_effort: opts.reasoning_effort,
             reasoning_summary: opts.reasoning_summary,
-            repo_scope: None,
-            require_available: None,
-            run_compaction_preflight: None,
-            source: None,
-            verbosity: None,
+            context_tier: opts.context_tier,
+            model_capabilities: opts.model_capabilities,
+            ..Default::default()
         };
 
-        if matches!(auto_tier, Some(AutoTierPreference::Reset)) {
+        if reset_auto_tier {
             // The generated request skips a `None` tier, which the runtime reads
             // as "leave the preference alone" rather than "use provider-default
             // routing", so send an explicit null instead.
@@ -1951,6 +2023,10 @@ impl Session {
     ///
     /// Pass `None` to return to the provider's default Auto routing.
     ///
+    /// For Copilot Fusion, prefer [`set_fusion_tier`](Self::set_fusion_tier).
+    /// The `balance`, `hydrafusion` and `hydrafusion-max` identifiers it
+    /// replaces remain accepted but are deprecated.
+    ///
     /// **Experimental.** Part of an experimental Auto routing surface and may
     /// change or be removed in a future release.
     ///
@@ -1974,11 +2050,41 @@ impl Session {
             .await
     }
 
+    /// Change the Copilot Fusion tier without changing the selected model,
+    /// naming the tier as the CLI's `--fusion-tier` does.
+    ///
+    /// The runtime resolves the tier to the Auto routing preference it stands
+    /// for and then handles the request exactly like
+    /// [`set_auto_tier`](Self::set_auto_tier): it takes effect on a later user
+    /// turn that uses the `fusion` or `auto` model. To return to the
+    /// provider's default routing, call `set_auto_tier(None)`.
+    ///
+    /// **Experimental.** Part of an experimental Auto routing surface and may
+    /// change or be removed in a future release.
+    ///
+    /// # Cancel safety
+    ///
+    /// **Cancel-safe.** Single `session.model.switchFusionTier` RPC; the
+    /// underlying [`Client::call`](crate::Client::call) is cancel-safe via the
+    /// writer-actor.
+    pub async fn set_fusion_tier(
+        &self,
+        fusion_tier: FusionTier,
+    ) -> Result<ModelSwitchAutoTierResult, Error> {
+        self.rpc()
+            .model()
+            .switch_fusion_tier(ModelSwitchFusionTierRequest {
+                fusion_tier,
+                source: None,
+            })
+            .await
+    }
+
     /// Replace the tools this client supplies to the session.
     ///
     /// `tools` becomes the complete set of externally implemented tools this
-    /// client supplies, replacing the set from [`SessionConfig::with_tools`],
-    /// [`ResumeSessionConfig::with_tools`], or a previous call. Built-in, MCP,
+    /// client supplies, replacing the set from [`crate::SessionToolOptions::with_definitions`],
+    /// or a previous call. Built-in, MCP,
     /// plugin, and extension tools, and tools that other clients connected to
     /// the session supply, are unaffected. Pass an empty collection to remove
     /// all of this client's tools.
@@ -2001,9 +2107,10 @@ impl Session {
     /// The runtime offers the new tools from the agent's next model request,
     /// which can fall within a turn in progress. A model request already in
     /// flight was made with the previous tools, so the agent can still call a
-    /// tool you removed. This session doesn't answer that call, and it can stay
-    /// pending until the turn is aborted. If a running turn might still call a
-    /// tool you remove, replace tools while the session is idle.
+    /// tool you removed. If no connected client supplies a tool with that name
+    /// any more, the call fails with an error that tells the agent the tool is
+    /// no longer available, and the turn continues. If you don't want the agent
+    /// to see that failure, replace tools while the session is idle.
     ///
     /// **Experimental.** Wraps the experimental `session.tools.set` RPC, which
     /// requires a runtime that supports it.
@@ -2026,12 +2133,12 @@ impl Session {
     ///
     /// ```no_run
     /// # use std::sync::Arc;
-    /// # use github_copilot_sdk::Tool;
-    /// # use github_copilot_sdk::tool::ToolHandler;
+    /// # use copilot_sdk::Tool;
+    /// # use copilot_sdk::tool::ToolHandler;
     /// # async fn example(
-    /// #     session: github_copilot_sdk::session::Session,
+    /// #     session: copilot_sdk::session::Session,
     /// #     search_issues: Arc<dyn ToolHandler>,
-    /// # ) -> Result<(), github_copilot_sdk::Error> {
+    /// # ) -> Result<(), copilot_sdk::Error> {
     /// session
     ///     .set_tools([Tool::new("search_issues")
     ///         .with_description("Search the issues shown on the current page")
@@ -2041,13 +2148,14 @@ impl Session {
     /// # }
     /// ```
     pub async fn set_tools<I: IntoIterator<Item = Tool>>(&self, tools: I) -> Result<(), Error> {
-        let mut tools: Vec<Tool> = tools.into_iter().collect();
-        let handlers = take_tool_handlers(&mut tools)?;
+        let tools: Vec<Tool> = tools.into_iter().collect();
+        let handlers = collect_tool_handlers(&tools)?;
         if self.shutdown.is_cancelled() || self.external_tools_shutdown.is_cancelled() {
             return Err(ErrorKind::Session(SessionErrorKind::EventLoopClosed).into());
         }
         let mut params = serde_json::json!({ "sessionId": self.id });
         params["tools"] = serde_json::to_value(&tools)?;
+        drop(tools);
 
         let mut set_tools_lock = self.set_tools_lock.clone().lock_owned().await;
         if self.shutdown.is_cancelled() || self.external_tools_shutdown.is_cancelled() {
@@ -2131,20 +2239,15 @@ impl Session {
     /// [`Client::delete_session`]: crate::Client::delete_session
     /// [`send_and_wait`]: Self::send_and_wait
     pub async fn disconnect(&self) -> Result<(), Error> {
-        self.client.detach_session(&self.id).await?;
+        self.client
+            .detach_session(&self.id, Some(self.registration_token))
+            .await?;
         self.external_tools_shutdown.cancel();
         self.stop_event_loop().await;
         self.github_token_registration.lock().take();
         self.client
-            .unregister_session_owned(&self.id, self.registration_token);
+            .unregister_session_detached(&self.id, self.registration_token);
         Ok(())
-    }
-
-    /// Deprecated alias for [`disconnect`](Self::disconnect).
-    /// Prefer `disconnect` in new code.
-    #[deprecated(since = "0.1.0", note = "Use `disconnect()` instead")]
-    pub async fn destroy(&self) -> Result<(), Error> {
-        self.disconnect().await
     }
 
     /// Write a log message to the session.
@@ -2243,10 +2346,9 @@ impl<'a> SessionUi<'a> {
         schema: Value,
     ) -> Result<ElicitationResult, Error> {
         self.session.assert_elicitation()?;
-        let result = self
-            .session
+        self.session
             .client
-            .call(
+            .call_typed(
                 "session.ui.elicitation",
                 Some(serde_json::json!({
                     "sessionId": self.session.id,
@@ -2254,9 +2356,7 @@ impl<'a> SessionUi<'a> {
                     "requestedSchema": schema,
                 })),
             )
-            .await?;
-        let elicitation: ElicitationResult = serde_json::from_value(result)?;
-        Ok(elicitation)
+            .await
     }
 
     /// Ask the user a yes/no confirmation question.
@@ -2356,6 +2456,68 @@ impl<'a> SessionUi<'a> {
     }
 }
 
+// SDK preparation also reads these settings before it serializes the request.
+// Keep those checks and the post-create patch aligned with the CLI wire options.
+#[cfg(feature = "local-runtime")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliPreparationOptions {
+    session_id: Option<SessionId>,
+    tools: Option<crate::rpc::SessionOpenToolOptions>,
+    hooks: Option<crate::rpc::SessionOpenHookOptions>,
+    github: Option<CliPreparationGitHub>,
+    instructions: Option<crate::rpc::SessionOpenInstructionOptions>,
+    skills: Option<crate::rpc::SessionOpenSkillOptions>,
+    agents: Option<crate::rpc::SessionOpenAgentOptions>,
+    git: Option<crate::rpc::SessionOpenGitOptions>,
+    state: Option<CliPreparationState>,
+    policy: Option<CliPreparationPolicy>,
+}
+
+#[cfg(feature = "local-runtime")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliPreparationGitHub {
+    fetch_managed_settings: Option<bool>,
+}
+
+#[cfg(feature = "local-runtime")]
+#[derive(serde::Deserialize)]
+struct CliPreparationState {
+    memory: Option<crate::types::MemoryConfiguration>,
+}
+
+#[cfg(feature = "local-runtime")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliPreparationPolicy {
+    managed_settings: Option<crate::types::ManagedSettings>,
+}
+
+#[cfg(feature = "local-runtime")]
+macro_rules! apply_cli_preparation_options {
+    ($config:ident, $options:ident) => {
+        apply_cli_preparation_options!(@fields $config, $options, tools, available_tools, excluded_tools);
+        apply_cli_preparation_options!(@fields $config, $options, hooks, enable_repository_hooks, enable_host_hooks);
+        apply_cli_preparation_options!(@fields $config, $options, github, fetch_managed_settings);
+        apply_cli_preparation_options!(@fields $config, $options, instructions, on_demand_discovery, skip_custom_instructions);
+        apply_cli_preparation_options!(@fields $config, $options, skills, enabled, included_builtin_skills);
+        apply_cli_preparation_options!(@fields $config, $options, agents, local_discovery_only);
+        apply_cli_preparation_options!(@fields $config, $options, git, coauthor_enabled);
+        apply_cli_preparation_options!(@fields $config, $options, state, memory);
+        apply_cli_preparation_options!(@fields $config, $options, policy, managed_settings);
+    };
+    (@fields $config:ident, $options:ident, $group:ident, $($field:ident),+) => {
+        if let Some(group) = &$options.$group {
+            $(
+                if let Some(value) = &group.$field {
+                    $config.$group.$field = Some(value.clone());
+                }
+            )+
+        }
+    };
+}
+
 impl Client {
     /// Prepare a new session without touching the transport.
     ///
@@ -2369,24 +2531,22 @@ impl Client {
     /// every *routed* event a session emits, including events the CLI emits
     /// while `session.create` is still in flight and ephemeral events (such
     /// as `session.idle`) that cannot be recovered from
-    /// [`Session::get_messages`]. [`create_session`](Self::create_session)
+    /// [`Session::get_events`]. [`create_session`](Self::create_session)
     /// is a thin wrapper over `prepare_session(...)?.start()` and cannot
     /// offer the same guarantee, because the subscription can only be
     /// installed after the returned `Session` exists.
     ///
     /// Routing requires a known session ID. When the server assigns the ID,
-    /// the SDK cannot register the session on its notification router until
-    /// the `session.create` response arrives, so notifications emitted
-    /// before that point are not routable and stay unobservable. Pin
-    /// [`SessionConfig::session_id`](crate::types::SessionConfig::session_id)
-    /// for complete pre-response coverage — see the "Server-assigned session
-    /// IDs" section on [`PreparedSession`].
+    /// the SDK registers the session when the `session.create` response
+    /// arrives and then delivers, in order, any events the server emitted
+    /// for it before that point — see the "Server-assigned session IDs"
+    /// section on [`PreparedSession`].
     ///
     /// # Inertness
     ///
     /// `prepare_session` performs no router registration, spawns no task,
     /// and writes nothing to the wire. It only validates
-    /// [`event_buffer_capacity`](SessionConfig::event_buffer_capacity),
+    /// [`buffer_capacity`](crate::SessionEventOptions::buffer_capacity),
     /// allocates a local broadcast channel and cancellation token, and
     /// stores the config. Dropping the returned handle without starting it
     /// leaves no client-side or server-side state behind and closes every
@@ -2395,7 +2555,7 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidConfig`] if
-    /// [`event_buffer_capacity`](SessionConfig::event_buffer_capacity) is
+    /// [`buffer_capacity`](crate::SessionEventOptions::buffer_capacity) is
     /// `Some(0)`. All other configuration and protocol errors surface from
     /// [`PreparedSession::start`], with the same
     /// [`ErrorKind`]s [`create_session`](Self::create_session) has always
@@ -2404,9 +2564,9 @@ impl Client {
     /// # Example
     ///
     /// ```no_run
-    /// # use github_copilot_sdk::{Client, SessionConfig};
-    /// # async fn example(client: Client) -> Result<(), github_copilot_sdk::Error> {
-    /// let prepared = client.prepare_session(SessionConfig::default())?;
+    /// # use copilot_sdk::{Client, CreateSessionOptions};
+    /// # async fn example(client: Client) -> Result<(), copilot_sdk::Error> {
+    /// let prepared = client.prepare_session(CreateSessionOptions::default())?;
     /// let mut events = prepared.subscribe();
     /// let drain = tokio::spawn(async move {
     ///     while let Ok(event) = events.recv().await {
@@ -2418,11 +2578,83 @@ impl Client {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prepare_session(&self, config: SessionConfig) -> Result<PreparedSession, Error> {
-        let capacity = resolve_event_buffer_capacity(config.event_buffer_capacity)?;
+    pub fn prepare_session(&self, config: CreateSessionOptions) -> Result<PreparedSession, Error> {
+        let capacity = resolve_event_buffer_capacity(config.events.buffer_capacity)?;
         Ok(PreparedSession::new(
             self.clone(),
             PreparedKind::Create(Box::new(config)),
+            capacity,
+        ))
+    }
+
+    #[cfg(feature = "local-runtime")]
+    pub(crate) fn prepare_cli_session(
+        &self,
+        options: Value,
+        mut config: CreateSessionOptions,
+        emit_start: bool,
+    ) -> Result<PreparedSession, Error> {
+        let shared: CliPreparationOptions = serde_json::from_value(options.clone())?;
+        apply_cli_preparation_options!(config, shared);
+        if let Some(id) = shared.session_id {
+            if let Some(configured) = &config.session_id
+                && configured != id
+            {
+                return Err(SessionErrorKind::SessionIdMismatch {
+                    requested: configured.clone(),
+                    returned: id,
+                }
+                .into());
+            }
+            config.session_id = Some(id);
+        }
+        let capacity = resolve_event_buffer_capacity(config.events.buffer_capacity)?;
+        Ok(PreparedSession::new(
+            self.clone(),
+            PreparedKind::CliCreate {
+                config: Box::new(config),
+                options: serde_json::json!({
+                    "kind": "create",
+                    "options": options,
+                    "emitStart": emit_start,
+                }),
+            },
+            capacity,
+        ))
+    }
+
+    #[cfg(feature = "local-runtime")]
+    pub(crate) fn prepare_cli_resume_session(
+        &self,
+        options: Value,
+        mut config: ResumeSessionOptions,
+        emit_resume: bool,
+        suppress_workspace_metadata_writeback: bool,
+    ) -> Result<PreparedSession, Error> {
+        let shared: CliPreparationOptions = serde_json::from_value(options.clone())?;
+        apply_cli_preparation_options!(config, shared);
+        if let Some(id) = &shared.session_id
+            && id != config.session_id
+        {
+            return Err(SessionErrorKind::SessionIdMismatch {
+                requested: config.session_id.clone(),
+                returned: id.clone(),
+            }
+            .into());
+        }
+        let capacity = resolve_event_buffer_capacity(config.events.buffer_capacity)?;
+        Ok(PreparedSession::new(
+            self.clone(),
+            PreparedKind::CliResume {
+                options: serde_json::json!({
+                    "kind": "resume",
+                    "sessionId": config.session_id,
+                    "options": options,
+                    "resume": emit_resume,
+                    "suppressResumeWorkspaceMetadataWriteback": suppress_workspace_metadata_writeback,
+                }),
+                config: Box::new(config),
+            },
             capacity,
         ))
     }
@@ -2432,20 +2664,20 @@ impl Client {
     /// The resume counterpart of [`prepare_session`](Self::prepare_session);
     /// see that method for the inertness guarantee, error semantics, and
     /// rationale. Particularly relevant on resume with
-    /// [`continue_pending_work`](ResumeSessionConfig::continue_pending_work),
+    /// [`continue_pending_work`](ResumeSessionOptions::continue_pending_work),
     /// where the runtime can start emitting events (and reach
     /// `session.idle`) while `session.resume` is still in flight.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidConfig`] if
-    /// [`event_buffer_capacity`](ResumeSessionConfig::event_buffer_capacity)
+    /// [`buffer_capacity`](crate::SessionEventOptions::buffer_capacity)
     /// is `Some(0)`.
     pub fn prepare_resume_session(
         &self,
-        config: ResumeSessionConfig,
+        config: ResumeSessionOptions,
     ) -> Result<PreparedSession, Error> {
-        let capacity = resolve_event_buffer_capacity(config.event_buffer_capacity)?;
+        let capacity = resolve_event_buffer_capacity(config.events.buffer_capacity)?;
         Ok(PreparedSession::new(
             self.clone(),
             PreparedKind::Resume(Box::new(config)),
@@ -2459,14 +2691,14 @@ impl Client {
     /// and spawns an internal event loop that dispatches to the handler.
     ///
     /// All callbacks (per-event handlers, tool handlers, hooks, transform)
-    /// are configured via [`SessionConfig`] using its `with_*_handler` /
+    /// are configured via [`CreateSessionOptions`] using its `with_*_handler` /
     /// `with_tools` / `with_hooks` / `with_system_message_transform` builder
     /// methods.
     ///
-    /// If [`hooks_handler`](SessionConfig::hooks_handler) is set, the
+    /// If [`handlers`](crate::SessionHookOptions::handlers) is set, the
     /// wire-level `hooks` flag is automatically enabled.
     ///
-    /// If [`system_message_transform`](SessionConfig::system_message_transform) is set, the SDK injects
+    /// If [`system_message_transform`](CreateSessionOptions::system_message_transform) is set, the SDK injects
     /// `action: "transform"` sections into the [`SystemMessageConfig`] wire
     /// format and handles `systemMessage.transform` RPC callbacks during
     /// the session.
@@ -2484,7 +2716,7 @@ impl Client {
     /// [`Session::subscribe`]. Use
     /// [`prepare_session`](Self::prepare_session) when startup events
     /// matter.
-    pub async fn create_session(&self, config: SessionConfig) -> Result<Session, Error> {
+    pub async fn create_session(&self, config: CreateSessionOptions) -> Result<Session, Error> {
         self.prepare_session(config)?.start().await
     }
 
@@ -2494,7 +2726,7 @@ impl Client {
     /// session on the router, and spawns the event loop.
     ///
     /// All callbacks (event handler, hooks, transform) are configured
-    /// via [`ResumeSessionConfig`] using its `with_*` builder methods.
+    /// via [`ResumeSessionOptions`] using its `with_*` builder methods.
     ///
     /// See [`Self::create_session`] for the defaults applied when callback
     /// fields are unset.
@@ -2511,39 +2743,72 @@ impl Client {
     /// Use [`prepare_resume_session`](Self::prepare_resume_session) when the
     /// consumer must be installed before protocol activity begins or when
     /// multiple startup observers are required.
-    pub async fn resume_session(&self, config: ResumeSessionConfig) -> Result<Session, Error> {
+    pub async fn resume_session(&self, config: ResumeSessionOptions) -> Result<Session, Error> {
         self.prepare_resume_session(config)?.start().await
+    }
+
+    // Keep the large startup futures' poll/drop code in the SDK rather than
+    // instantiating their concrete types again in every downstream host.
+    #[inline(never)]
+    fn start_prepared(
+        &self,
+        kind: PreparedKind,
+        event_tx: tokio::sync::broadcast::Sender<SessionEvent>,
+        shutdown: CancellationToken,
+    ) -> BoxFuture<'_, Result<Session, Error>> {
+        match kind {
+            PreparedKind::Create(config) => {
+                Box::pin(self.start_prepared_create(*config, event_tx, shutdown, None))
+            }
+            PreparedKind::Resume(config) => {
+                Box::pin(self.start_prepared_resume(*config, event_tx, shutdown, None))
+            }
+            #[cfg(feature = "local-runtime")]
+            PreparedKind::CliCreate { config, options } => {
+                Box::pin(self.start_prepared_create(*config, event_tx, shutdown, Some(options)))
+            }
+            #[cfg(feature = "local-runtime")]
+            PreparedKind::CliResume { config, options } => {
+                Box::pin(self.start_prepared_resume(*config, event_tx, shutdown, Some(options)))
+            }
+        }
     }
 
     async fn start_prepared_create(
         &self,
-        mut config: SessionConfig,
+        mut config: CreateSessionOptions,
         event_tx: tokio::sync::broadcast::Sender<SessionEvent>,
         shutdown: CancellationToken,
+        cli_options: Option<Value>,
     ) -> Result<Session, Error> {
         let total_start = Instant::now();
-        if config.cloud.is_some() && config.skill_provider.is_some() {
+        if config.cloud.is_some() && config.skills.provider.is_some() {
             return Err(Error::with_message(
                 ErrorKind::InvalidConfig,
                 "Skill providers are not supported for cloud sessions.",
             ));
         }
-        if config.cloud.is_some() && config.memory_store.is_some() {
+        if config.cloud.is_some() && config.state.memory_store.is_some() {
             return Err(Error::with_message(
                 ErrorKind::InvalidConfig,
                 "Memory stores are not supported for cloud sessions.",
             ));
         }
-        let ahp_creation_config = if self
-            .inner
-            .ahp_host_sessions
-            .upgrade()
-            .is_some_and(|sessions| sessions.expects_session(config.session_id.as_ref()))
-        {
-            Some(crate::ahp_host::config_for_host(&config)?)
-        } else {
-            None
-        };
+        let ahp_creation_config =
+            if self
+                .inner
+                .ahp_host_sessions
+                .upgrade()
+                .is_some_and(|sessions| {
+                    sessions
+                        .into_sessions()
+                        .expects_session(config.session_id.as_ref())
+                })
+            {
+                Some(crate::ahp_host::config_for_host(&config)?)
+            } else {
+                None
+            };
         // Non-cloud IDs are generated locally when omitted by the caller.
         // Start the loop before the RPC: session.create may issue
         // sessionFs.writeFile for workspace metadata before its response.
@@ -2555,103 +2820,50 @@ impl Client {
         } else {
             Some(
                 caller_session_id
-                    .clone()
                     .unwrap_or_else(|| SessionId::new(uuid::Uuid::new_v4().to_string())),
             )
         };
-        if config.hooks_handler.is_some() && config.hooks.is_none() {
-            config.hooks = Some(true);
+        if config.hooks.handlers.is_some() && config.hooks.has_handlers.is_none() {
+            config.hooks.has_handlers = Some(true);
         }
         if let Some(transforms) = config.system_message_transform.clone() {
-            inject_transform_sections(&mut config, transforms.as_ref());
+            inject_transform_sections(&mut config.system_message, transforms.as_ref());
         }
         let mode = self.inner.mode;
-        if mode == crate::ClientMode::Empty && config.available_tools.is_none() {
-            return Err(Error::with_message(
-                ErrorKind::InvalidConfig,
-                "ClientMode::Empty requires available_tools to be set on the session config. \
-                 Use ToolSet to specify which tools the session may use (e.g. \
-                 ToolSet::new().add_builtin_many(BUILTIN_TOOLS_ISOLATED)).",
-            ));
-        }
-        crate::mode::validate_tool_filter_list(
-            "available_tools",
-            config.available_tools.as_deref(),
+        apply_session_mode(
+            mode,
+            &config.tools,
+            &mut config.system_message,
+            &mut config.state,
+            &mut config.experiments,
+            &mut config.github,
+            &mut config.instructions.on_demand_discovery,
+            &mut config.hooks,
+            &mut config.git,
+            &mut config.skills,
+            &mut config.mcp,
+            &mut config.agents,
         )?;
-        crate::mode::validate_tool_filter_list("excluded_tools", config.excluded_tools.as_deref())?;
-        config.system_message =
-            crate::mode::system_message_for_mode(mode, config.system_message.take());
-        config.memory = crate::mode::memory_for_mode(mode, config.memory.take());
-        validate_memory_store(config.memory_store.is_some(), config.memory.as_ref())?;
-        config.enable_experimental_mode =
-            crate::mode::experimental_mode_for_mode(mode, config.enable_experimental_mode);
-        if mode == crate::ClientMode::Empty {
-            if config.enable_session_telemetry.is_none() {
-                config.enable_session_telemetry = Some(false);
-            }
-            if config.skip_embedding_retrieval.is_none() {
-                config.skip_embedding_retrieval = Some(true);
-            }
-            if config.enable_on_demand_instruction_discovery.is_none() {
-                config.enable_on_demand_instruction_discovery = Some(false);
-            }
-            if config.enable_file_hooks.is_none() {
-                config.enable_file_hooks = Some(false);
-            }
-            if config.enable_host_git_operations.is_none() {
-                config.enable_host_git_operations = Some(false);
-            }
-            if config.enable_session_store.is_none() {
-                config.enable_session_store = Some(false);
-            }
-            if config.enable_skills.is_none() {
-                config.enable_skills = Some(false);
-            }
-        }
-        if mode == crate::ClientMode::Empty && config.mcp_oauth_token_storage.is_none() {
-            config.mcp_oauth_token_storage = Some("in-memory".into());
-        }
-        if mode == crate::ClientMode::Empty && config.embedding_cache_storage.is_none() {
-            config.embedding_cache_storage = Some("in-memory".into());
-        }
-        config.custom_agents_local_only =
-            crate::mode::resolve_custom_agents_local_only(mode, config.custom_agents_local_only);
-        let opt_skip_custom_instructions = config.skip_custom_instructions;
-        let opt_custom_agents_local_only = config.custom_agents_local_only;
-        let opt_coauthor_enabled = config.coauthor_enabled;
-        let opt_manage_schedule_enabled = config.manage_schedule_enabled;
-        let opt_included_builtin_skills = config.included_builtin_skills.take();
-        let (mut wire, mut runtime) = config.into_wire(local_session_id.clone())?;
-        wire.enable_github_telemetry_forwarding =
-            self.inner.on_github_telemetry.is_some().then_some(true);
+        let opt_skip_custom_instructions = config.instructions.skip_custom_instructions;
+        let opt_custom_agents_local_only = config.agents.local_discovery_only;
+        let opt_coauthor_enabled = config.git.coauthor_enabled;
+        let opt_manage_schedule_enabled = config.tools.manage_schedule_enabled;
+        let opt_included_builtin_skills = config.skills.included_builtin_skills.take();
+        let (mut wire, mut runtime) = config.into_wire(local_session_id)?;
+        wire.github.telemetry_forwarding = self.inner.on_github_telemetry.is_some().then_some(true);
 
-        let permission_handler = crate::permission::resolve_handler(
-            runtime.permission_handler.take(),
-            runtime.permission_policy.take(),
-        );
-        let tool_handlers = Arc::new(parking_lot::RwLock::new(std::mem::take(
-            &mut runtime.tool_handlers,
-        )));
-        let handlers = SessionHandlers {
-            permission: permission_handler,
-            managed_settings_enabled: has_managed_settings(
-                wire.enable_managed_settings,
-                wire.managed_settings.as_ref(),
+        let handlers = SessionHandlers::take_from(
+            &mut runtime,
+            has_managed_settings(
+                wire.github.fetch_managed_settings,
+                wire.policy.managed_settings.as_ref(),
             ),
-            elicitation: runtime.elicitation_handler.take(),
-            mcp_auth: runtime.mcp_auth_handler.take(),
-            user_input: runtime.user_input_handler.take(),
-            exit_plan_mode: runtime.exit_plan_mode_handler.take(),
-            auto_mode_switch: runtime.auto_mode_switch_handler.take(),
-            skill_provider: runtime.skill_provider.take(),
-            memory_store: runtime.memory_store.take(),
-            session_creation: Arc::default(),
-            tools: tool_handlers.clone(),
-        };
+        );
+        let tool_handlers = handlers.tools.clone();
         let session_creation = handlers.session_creation.clone();
         let hooks = runtime.hooks_handler.take();
         let transforms = runtime.system_message_transform.take();
-        let tools_count = wire.tools.as_ref().map_or(0, Vec::len);
+        let tools_count = wire.tools.definitions.as_ref().map_or(0, Vec::len);
         let commands_count = runtime.commands.as_ref().map_or(0, Vec::len);
         let has_hooks = hooks.is_some();
         let command_handlers = build_command_handler_map(runtime.commands.as_deref());
@@ -2662,44 +2874,45 @@ impl Client {
             .github_token_provider
             .take()
             .map(|provider| self.register_github_token_provider(provider));
-        wire.github_token_provider_registration_id = github_token_registration
+        wire.github.token_provider_registration_id = github_token_registration
             .as_ref()
             .map(|registration| registration.id().to_string());
         let has_mcp_auth_handler = handlers.mcp_auth.is_some();
-        if self.inner.session_fs_configured && session_fs_provider.is_none() {
-            return Err(ErrorKind::Session(SessionErrorKind::SessionFsProviderRequired).into());
-        }
-        if self.inner.session_fs_sqlite_declared
-            && let Some(ref provider) = session_fs_provider
-            && provider.sqlite().is_none()
-        {
-            return Err(Error::with_message(
-                ErrorKind::InvalidConfig,
-                "SessionFs capabilities declare SQLite support but the provider \
-                 does not implement SessionFsSqliteProvider",
-            ));
-        }
-        if self.inner.session_fs_binary_declared
-            && let Some(ref provider) = session_fs_provider
-            && provider.binary().is_none()
-        {
-            return Err(Error::with_message(
-                ErrorKind::InvalidConfig,
-                "SessionFs capabilities declare binary support but the provider does not implement SessionFsBinaryProvider",
-            ));
-        }
-
-        if self.inner.session_fs_read_file_range_declared
-            && let Some(ref provider) = session_fs_provider
-            && provider.byte_ranges().is_none()
-        {
-            return Err(Error::with_message(
-                ErrorKind::InvalidConfig,
-                "SessionFs capabilities declare byte-range reads but the provider does not implement SessionFsReadFileRangeProvider",
-            ));
-        }
+        self.validate_session_fs_provider(session_fs_provider.as_deref())?;
 
         let mut params = serde_json::to_value(&wire)?;
+        if let Some(options) = &cli_options {
+            merge_cli_session_options(&mut params, options["options"].clone())?;
+            params["emitStart"] = options["emitStart"].clone();
+        }
+        #[cfg(feature = "local-runtime")]
+        let _handoff_construction = if cli_options.is_some()
+            && let Some(handoff) = params
+                .as_object_mut()
+                .and_then(|params| params.remove("__cliRemoteHandoff"))
+        {
+            let library = self.in_process_library_path().ok_or_else(|| {
+                Error::with_message(
+                    ErrorKind::InvalidConfig,
+                    "CLI handoff requires in-process transport",
+                )
+            })?;
+            let connection_id = self.in_process_connection_id().ok_or_else(|| {
+                Error::with_message(
+                    ErrorKind::InvalidConfig,
+                    "The CLI connection is no longer active",
+                )
+            })?;
+            let construction = crate::ffi::prepare_host_session_construction(
+                &library,
+                connection_id,
+                &serde_json::json!({ "remoteHandoff": handoff }).to_string(),
+            )?;
+            params["hostConstructionToken"] = construction.token.into();
+            Some(construction)
+        } else {
+            None
+        };
         let trace_ctx = self.resolve_trace_context().await;
         inject_trace_context(&mut params, &trace_ctx);
 
@@ -2711,7 +2924,7 @@ impl Client {
         let external_tools_shutdown = self.inner.rpc.connection_closed_token();
 
         let spawn_loop: EventLoopSpawner = {
-            let client = Client::from_inner(self.inner.clone());
+            let client = self.clone_for_session();
             let idle_waiter = idle_waiter.clone();
             let completion_observers = completion_observers.clone();
             let capabilities = capabilities.clone();
@@ -2750,12 +2963,12 @@ impl Client {
 
         // The guard owns the registration through every error and caller
         // cancellation path, including the deferred cloud callback.
-        let mut initialization = if let Some(ref sid) = local_session_id {
+        let mut initialization = if let Some(ref sid) = wire.session_id {
             Some(
                 acquire_session_initialization(
                     self,
                     sid,
-                    wire.request_auto_mode_recovery == Some(true),
+                    wire.interaction.request_auto_mode_recovery == Some(true),
                 )
                 .await?,
             )
@@ -2763,7 +2976,7 @@ impl Client {
             None
         };
         let (inline_callback, mut pending_registration, event_loop, inline_stash) =
-            if let Some(ref sid) = local_session_id {
+            if let Some(ref sid) = wire.session_id {
                 let registration = self.register_session(sid);
                 let token = registration.token;
                 let guard = PendingSessionRegistration::new(
@@ -2792,7 +3005,7 @@ impl Client {
                     inline_stash.clone(),
                     shutdown.clone(),
                     external_tools_shutdown.clone(),
-                    wire.request_auto_mode_recovery == Some(true),
+                    wire.interaction.request_auto_mode_recovery == Some(true),
                 );
                 (
                     Some(callback),
@@ -2828,7 +3041,7 @@ impl Client {
             }
         };
 
-        if let Some(ref requested) = local_session_id
+        if let Some(ref requested) = wire.session_id
             && create_result.session_id != *requested
         {
             event_loop.cleanup(pending_registration).await;
@@ -2879,7 +3092,7 @@ impl Client {
             snapshot: create_result.capabilities.unwrap_or_default(),
             auto_mode_recovery,
         };
-        if wire.request_auto_mode_recovery == Some(true)
+        if wire.interaction.request_auto_mode_recovery == Some(true)
             && capabilities.read().auto_mode_recovery != Some(true)
         {
             return Err(pending_registration
@@ -2911,7 +3124,7 @@ impl Client {
             cwd: self.cwd().clone(),
             workspace_path: create_result.workspace_path,
             remote_url: create_result.remote_url,
-            client: Client::from_inner(self.inner.clone()),
+            client: self.clone_for_session(),
             event_loop: ParkingLotMutex::new(Some(event_loop)),
             shutdown,
             external_tools_shutdown,
@@ -2946,40 +3159,41 @@ impl Client {
     /// session on the router, and spawns the event loop.
     ///
     /// All callbacks (event handler, hooks, transform) are configured
-    /// via [`ResumeSessionConfig`] using its `with_*` builder methods.
+    /// via [`ResumeSessionOptions`] using its `with_*` builder methods.
     ///
     /// See [`Self::create_session`] for the defaults applied when callback
     /// fields are unset.
     async fn start_prepared_resume(
         &self,
-        mut config: ResumeSessionConfig,
+        mut config: ResumeSessionOptions,
         event_tx: tokio::sync::broadcast::Sender<SessionEvent>,
         shutdown: CancellationToken,
+        mut cli_options: Option<Value>,
     ) -> Result<Session, Error> {
         let total_start = Instant::now();
         let mode = self.inner.mode;
         config.validate_auto_mode_recovery()?;
-        if config.auto_mode_recovery
+        if (config.interaction.auto_mode_recovery || cli_options.is_some())
             && !self.inner.session_fs_configured
             && is_abbreviated_uuid_prefix(config.session_id.as_str())
         {
-            let mut lookup =
-                crate::rpc::SessionsFindByPrefixOptions::new(config.session_id.to_string());
-            if let Some(dir) = &config.config_directory {
-                lookup = lookup.config_dir(dir.to_string_lossy());
-            }
-            let resolved = self
-                .rpc()
-                .sessions()
-                .find_by_prefix_with_options(lookup)
-                .await?;
+            let lookup = crate::rpc::SessionsFindByPrefixRequest {
+                prefix: config.session_id.to_string(),
+                config_dir: config
+                    .config_directory
+                    .as_ref()
+                    .map(|dir| dir.to_string_lossy().into_owned()),
+            };
+            let resolved = self.rpc().sessions().find_by_prefix(lookup).await?;
             let canonical = resolved.session_id.ok_or_else(|| {
                 Error::from(SessionErrorKind::NotFound(config.session_id.clone()))
             })?;
-            if !canonical
+            let prefix = config.session_id.as_str().as_bytes();
+            if canonical
                 .as_str()
-                .to_ascii_lowercase()
-                .starts_with(&config.session_id.as_str().to_ascii_lowercase())
+                .as_bytes()
+                .get(..prefix.len())
+                .is_none_or(|head| !head.eq_ignore_ascii_case(prefix))
             {
                 return Err(SessionErrorKind::SessionIdMismatch {
                     requested: config.session_id,
@@ -2987,111 +3201,70 @@ impl Client {
                 }
                 .into());
             }
+            if let Some(request) = &mut cli_options {
+                request["sessionId"] = serde_json::to_value(&canonical)?;
+                if request["options"].get("sessionId").is_some() {
+                    request["options"]["sessionId"] = serde_json::to_value(&canonical)?;
+                }
+            }
             config.session_id = canonical;
         }
-        let ahp_creation_config = if self
-            .inner
-            .ahp_host_sessions
-            .upgrade()
-            .is_some_and(|sessions| sessions.expects_session(Some(&config.session_id)))
-        {
-            Some(crate::ahp_host::resume_config_for_host(&config)?)
-        } else {
-            None
-        };
+        let ahp_creation_config =
+            if self
+                .inner
+                .ahp_host_sessions
+                .upgrade()
+                .is_some_and(|sessions| {
+                    sessions
+                        .into_sessions()
+                        .expects_session(Some(&config.session_id))
+                })
+            {
+                Some(crate::ahp_host::resume_config_for_host(&config)?)
+            } else {
+                None
+            };
         let session_id = config.session_id.clone();
-        if config.hooks_handler.is_some() && config.hooks.is_none() {
-            config.hooks = Some(true);
+        if config.hooks.handlers.is_some() && config.hooks.has_handlers.is_none() {
+            config.hooks.has_handlers = Some(true);
         }
         if let Some(transforms) = config.system_message_transform.clone() {
-            inject_transform_sections_resume(&mut config, transforms.as_ref());
+            inject_transform_sections(&mut config.system_message, transforms.as_ref());
         }
-        if mode == crate::ClientMode::Empty && config.available_tools.is_none() {
-            return Err(Error::with_message(
-                ErrorKind::InvalidConfig,
-                "ClientMode::Empty requires available_tools to be set on the session config. \
-                 Use ToolSet to specify which tools the session may use (e.g. \
-                 ToolSet::new().add_builtin_many(BUILTIN_TOOLS_ISOLATED)).",
-            ));
-        }
-        crate::mode::validate_tool_filter_list(
-            "available_tools",
-            config.available_tools.as_deref(),
+        apply_session_mode(
+            mode,
+            &config.tools,
+            &mut config.system_message,
+            &mut config.state,
+            &mut config.experiments,
+            &mut config.github,
+            &mut config.instructions.on_demand_discovery,
+            &mut config.hooks,
+            &mut config.git,
+            &mut config.skills,
+            &mut config.mcp,
+            &mut config.agents,
         )?;
-        crate::mode::validate_tool_filter_list("excluded_tools", config.excluded_tools.as_deref())?;
-        config.system_message =
-            crate::mode::system_message_for_mode(mode, config.system_message.take());
-        config.memory = crate::mode::memory_for_mode(mode, config.memory.take());
-        validate_memory_store(config.memory_store.is_some(), config.memory.as_ref())?;
-        config.enable_experimental_mode =
-            crate::mode::experimental_mode_for_mode(mode, config.enable_experimental_mode);
-        if mode == crate::ClientMode::Empty {
-            if config.enable_session_telemetry.is_none() {
-                config.enable_session_telemetry = Some(false);
-            }
-            if config.skip_embedding_retrieval.is_none() {
-                config.skip_embedding_retrieval = Some(true);
-            }
-            if config.enable_on_demand_instruction_discovery.is_none() {
-                config.enable_on_demand_instruction_discovery = Some(false);
-            }
-            if config.enable_file_hooks.is_none() {
-                config.enable_file_hooks = Some(false);
-            }
-            if config.enable_host_git_operations.is_none() {
-                config.enable_host_git_operations = Some(false);
-            }
-            if config.enable_session_store.is_none() {
-                config.enable_session_store = Some(false);
-            }
-            if config.enable_skills.is_none() {
-                config.enable_skills = Some(false);
-            }
-        }
-        if mode == crate::ClientMode::Empty && config.mcp_oauth_token_storage.is_none() {
-            config.mcp_oauth_token_storage = Some("in-memory".into());
-        }
-        if mode == crate::ClientMode::Empty && config.embedding_cache_storage.is_none() {
-            config.embedding_cache_storage = Some("in-memory".into());
-        }
-        config.custom_agents_local_only =
-            crate::mode::resolve_custom_agents_local_only(mode, config.custom_agents_local_only);
-        let opt_skip_custom_instructions = config.skip_custom_instructions;
-        let opt_custom_agents_local_only = config.custom_agents_local_only;
-        let opt_coauthor_enabled = config.coauthor_enabled;
-        let opt_manage_schedule_enabled = config.manage_schedule_enabled;
-        let opt_included_builtin_skills = config.included_builtin_skills.take();
+        let opt_skip_custom_instructions = config.instructions.skip_custom_instructions;
+        let opt_custom_agents_local_only = config.agents.local_discovery_only;
+        let opt_coauthor_enabled = config.git.coauthor_enabled;
+        let opt_manage_schedule_enabled = config.tools.manage_schedule_enabled;
+        let opt_included_builtin_skills = config.skills.included_builtin_skills.take();
         let (mut wire, mut runtime) = config.into_wire()?;
-        wire.enable_github_telemetry_forwarding =
-            self.inner.on_github_telemetry.is_some().then_some(true);
+        wire.github.telemetry_forwarding = self.inner.on_github_telemetry.is_some().then_some(true);
 
-        let permission_handler = crate::permission::resolve_handler(
-            runtime.permission_handler.take(),
-            runtime.permission_policy.take(),
-        );
-        let tool_handlers = Arc::new(parking_lot::RwLock::new(std::mem::take(
-            &mut runtime.tool_handlers,
-        )));
-        let handlers = SessionHandlers {
-            permission: permission_handler,
-            managed_settings_enabled: has_managed_settings(
-                wire.enable_managed_settings,
-                wire.managed_settings.as_ref(),
+        let handlers = SessionHandlers::take_from(
+            &mut runtime,
+            has_managed_settings(
+                wire.github.fetch_managed_settings,
+                wire.policy.managed_settings.as_ref(),
             ),
-            elicitation: runtime.elicitation_handler.take(),
-            mcp_auth: runtime.mcp_auth_handler.take(),
-            user_input: runtime.user_input_handler.take(),
-            exit_plan_mode: runtime.exit_plan_mode_handler.take(),
-            auto_mode_switch: runtime.auto_mode_switch_handler.take(),
-            skill_provider: runtime.skill_provider.take(),
-            memory_store: runtime.memory_store.take(),
-            session_creation: Arc::default(),
-            tools: tool_handlers.clone(),
-        };
+        );
+        let tool_handlers = handlers.tools.clone();
         let session_creation = handlers.session_creation.clone();
         let hooks = runtime.hooks_handler.take();
         let transforms = runtime.system_message_transform.take();
-        let tools_count = wire.tools.as_ref().map_or(0, Vec::len);
+        let tools_count = wire.tools.definitions.as_ref().map_or(0, Vec::len);
         let commands_count = runtime.commands.as_ref().map_or(0, Vec::len);
         let has_hooks = hooks.is_some();
         let command_handlers = build_command_handler_map(runtime.commands.as_deref());
@@ -3102,44 +3275,21 @@ impl Client {
             .github_token_provider
             .take()
             .map(|provider| self.register_github_token_provider(provider));
-        wire.github_token_provider_registration_id = github_token_registration
+        wire.github.token_provider_registration_id = github_token_registration
             .as_ref()
             .map(|registration| registration.id().to_string());
         let has_mcp_auth_handler = handlers.mcp_auth.is_some();
-        if self.inner.session_fs_configured && session_fs_provider.is_none() {
-            return Err(ErrorKind::Session(SessionErrorKind::SessionFsProviderRequired).into());
-        }
-        if self.inner.session_fs_sqlite_declared
-            && let Some(ref provider) = session_fs_provider
-            && provider.sqlite().is_none()
-        {
-            return Err(Error::with_message(
-                ErrorKind::InvalidConfig,
-                "SessionFs capabilities declare SQLite support but the provider \
-                 does not implement SessionFsSqliteProvider",
-            ));
-        }
-        if self.inner.session_fs_binary_declared
-            && let Some(ref provider) = session_fs_provider
-            && provider.binary().is_none()
-        {
-            return Err(Error::with_message(
-                ErrorKind::InvalidConfig,
-                "SessionFs capabilities declare binary support but the provider does not implement SessionFsBinaryProvider",
-            ));
-        }
-
-        if self.inner.session_fs_read_file_range_declared
-            && let Some(ref provider) = session_fs_provider
-            && provider.byte_ranges().is_none()
-        {
-            return Err(Error::with_message(
-                ErrorKind::InvalidConfig,
-                "SessionFs capabilities declare byte-range reads but the provider does not implement SessionFsReadFileRangeProvider",
-            ));
-        }
+        self.validate_session_fs_provider(session_fs_provider.as_deref())?;
 
         let mut params = serde_json::to_value(&wire)?;
+        if let Some(options) = &cli_options {
+            merge_cli_session_options(&mut params, options["options"].clone())?;
+            if options["resume"] == false {
+                params["suppressResumeEvent"] = Value::Bool(true);
+            }
+            params["suppressResumeWorkspaceMetadataWriteback"] =
+                options["suppressResumeWorkspaceMetadataWriteback"].clone();
+        }
         let trace_ctx = self.resolve_trace_context().await;
         inject_trace_context(&mut params, &trace_ctx);
 
@@ -3152,7 +3302,7 @@ impl Client {
             acquire_session_initialization(
                 self,
                 &session_id,
-                wire.request_auto_mode_recovery == Some(true),
+                wire.interaction.request_auto_mode_recovery == Some(true),
             )
             .await?,
         );
@@ -3174,7 +3324,7 @@ impl Client {
         .restoring_on_failure(replaced);
         let event_loop = spawn_event_loop(
             session_id.clone(),
-            Client::from_inner(self.inner.clone()),
+            self.clone_for_session(),
             handlers,
             hooks,
             transforms,
@@ -3226,19 +3376,19 @@ impl Client {
                 return Err(error.into());
             }
         };
-        let cli_session_id = resume_result
-            .session_id
-            .clone()
-            .unwrap_or_else(|| session_id.clone());
-        if cli_session_id != session_id {
+        if let Some(cli_session_id) = resume_result.session_id
+            && cli_session_id != session_id
+        {
             registration.cleanup(event_loop).await;
             return Err(ErrorKind::Session(SessionErrorKind::SessionIdMismatch {
                 requested: session_id,
-                returned: cli_session_id,
+                returned: cli_session_id.clone(),
             })
             .into());
         }
-        if wire.request_auto_mode_recovery == Some(true) && auto_mode_recovery != Some(true) {
+        if wire.interaction.request_auto_mode_recovery == Some(true)
+            && auto_mode_recovery != Some(true)
+        {
             return Err(registration
                 .reject_auto_mode_recovery(event_loop, initialization)
                 .await);
@@ -3300,7 +3450,7 @@ impl Client {
             cwd: self.cwd().clone(),
             workspace_path: resume_result.workspace_path,
             remote_url: resume_result.remote_url,
-            client: Client::from_inner(self.inner.clone()),
+            client: self.clone_for_session(),
             event_loop: ParkingLotMutex::new(Some(event_loop)),
             shutdown,
             external_tools_shutdown,
@@ -3327,6 +3477,19 @@ impl Client {
             opt_included_builtin_skills,
         );
         finish_session_setup(session, registration, patch, initialization).await
+    }
+
+    fn validate_session_fs_provider(
+        &self,
+        provider: Option<&dyn SessionFsProvider>,
+    ) -> Result<(), Error> {
+        if self.inner.session_fs_configured && provider.is_none() {
+            return Err(ErrorKind::Session(SessionErrorKind::SessionFsProviderRequired).into());
+        }
+        if let Some(provider) = provider {
+            crate::session_fs_dispatch::validate_provider(&self.inner, provider)?;
+        }
+        Ok(())
     }
 }
 
@@ -3370,8 +3533,7 @@ impl Client {
 ///
 /// Subscriptions taken directly from this prepared handle use the finite
 /// broadcast buffer — [`DEFAULT_EVENT_BUFFER_CAPACITY`] unless
-/// [`SessionConfig::event_buffer_capacity`] /
-/// [`ResumeSessionConfig::event_buffer_capacity`] overrides it. Subscribers
+/// [`crate::SessionEventOptions::buffer_capacity`] overrides it. Subscribers
 /// that fall behind observe
 /// [`Lagged`](crate::subscription::Lagged) instead of applying backpressure
 /// to the event loop. Consumers that need a lossless view of a large
@@ -3386,13 +3548,14 @@ impl Client {
 ///
 /// For cloud sessions without a caller-supplied session ID, the CLI assigns
 /// the ID and the SDK can only register the session on its notification
-/// router once the `session.create` response arrives. Notifications the
-/// server emits before that point are not routable to any session and are
-/// therefore not observable. The guarantee this type provides is narrower
-/// and precise: **routed** events are never dropped for lack of an
-/// installed receiver. Pin
-/// [`SessionConfig::session_id`](crate::types::SessionConfig::session_id)
-/// to get registration before the RPC and full pre-response coverage.
+/// router once the `session.create` response arrives. The router holds
+/// events for a session ID it has not seen registered yet and delivers them,
+/// in order, ahead of later events when the session registers. A held
+/// request whose completion was held too (another client answered it) reaches
+/// subscribers but not this session's handlers. Routed events are never
+/// dropped for lack of an installed receiver. Pin
+/// [`CreateSessionOptions::session_id`](crate::types::CreateSessionOptions::session_id)
+/// to register the session before the RPC is sent.
 #[must_use = "a PreparedSession does nothing until started"]
 pub struct PreparedSession {
     client: Client,
@@ -3404,8 +3567,18 @@ pub struct PreparedSession {
 /// Which startup path a [`PreparedSession`] runs when started. Boxed
 /// because the two config types are large and differently sized.
 enum PreparedKind {
-    Create(Box<SessionConfig>),
-    Resume(Box<ResumeSessionConfig>),
+    Create(Box<CreateSessionOptions>),
+    Resume(Box<ResumeSessionOptions>),
+    #[cfg(feature = "local-runtime")]
+    CliCreate {
+        config: Box<CreateSessionOptions>,
+        options: Value,
+    },
+    #[cfg(feature = "local-runtime")]
+    CliResume {
+        config: Box<ResumeSessionOptions>,
+        options: Value,
+    },
 }
 
 impl PreparedSession {
@@ -3427,7 +3600,7 @@ impl PreparedSession {
     /// succeeds, so a subscription taken here observes the full event
     /// stream from the session's first routed event onward — including
     /// ephemeral events such as `session.idle` that
-    /// [`Session::get_messages`] cannot recover.
+    /// [`Session::get_events`] cannot recover.
     ///
     /// May be called any number of times, and each subscriber receives its
     /// own copy of the stream — subject to the buffering contract above. A
@@ -3465,21 +3638,178 @@ impl PreparedSession {
             event_tx,
             shutdown,
         } = self;
-        // The startup state machines exceed 16 KiB; boxing them keeps this
-        // future, and every public caller awaiting it, small enough for
-        // 2 MiB worker stacks and `clippy::large_futures`.
-        match kind {
-            PreparedKind::Create(config) => {
-                Box::pin(client.start_prepared_create(*config, event_tx, shutdown)).await
-            }
-            PreparedKind::Resume(config) => {
-                Box::pin(client.start_prepared_resume(*config, event_tx, shutdown)).await
-            }
-        }
+        client.start_prepared(kind, event_tx, shutdown).await
     }
 }
 
+fn merge_cli_session_options(params: &mut Value, options: Value) -> Result<(), Error> {
+    let options = options.as_object().ok_or_else(|| {
+        Error::with_message(
+            ErrorKind::InvalidConfig,
+            "CLI session options must be an object",
+        )
+    })?;
+    let params = params.as_object_mut().ok_or_else(|| {
+        Error::with_message(
+            ErrorKind::InvalidConfig,
+            "SDK session parameters must be an object",
+        )
+    })?;
+    for (key, value) in options {
+        if matches!(
+            key.as_str(),
+            "tools"
+                | "inference"
+                | "experiments"
+                | "github"
+                | "agents"
+                | "permissions"
+                | "mcp"
+                | "skills"
+                | "instructions"
+                | "hooks"
+                | "plugins"
+                | "extensions"
+                | "filesystem"
+                | "git"
+                | "state"
+                | "events"
+                | "interaction"
+                | "execution"
+                | "policy"
+                | "canvases"
+                | "installations"
+                | "telemetry"
+        ) {
+            if value.is_null() {
+                continue;
+            }
+            let group = value.as_object().ok_or_else(|| {
+                Error::with_message(
+                    ErrorKind::InvalidConfig,
+                    format!("CLI session option {key} must be an object"),
+                )
+            })?;
+            let target = params
+                .entry(key.clone())
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    Error::with_message(
+                        ErrorKind::InvalidConfig,
+                        format!("SDK session option {key} must be an object"),
+                    )
+                })?;
+            merge_cli_session_option_group(key, target, group)?;
+            continue;
+        }
+        // These declarations describe live registrations, not caller policy.
+        // Letting serialized options replace them would leave the runtime
+        // waiting for callbacks that the SDK never registered.
+        // Native optional fields use null for absent registrations.
+        if matches!(
+            key.as_str(),
+            "sessionId"
+                | "commands"
+                | "hasSkillProvider"
+                | "hasMemoryStore"
+                | "githubTokenProviderRegistrationId"
+        ) || key.starts_with("request")
+        {
+            if !value.is_null() && params.get(key) != Some(value) {
+                return Err(Error::with_message(
+                    ErrorKind::InvalidConfig,
+                    format!("CLI session option {key} must use SDK callback configuration"),
+                ));
+            }
+            continue;
+        }
+        params.insert(key.clone(), value.clone());
+    }
+    Ok(())
+}
+
+fn merge_cli_session_option_group(
+    group: &str,
+    params: &mut serde_json::Map<String, Value>,
+    options: &serde_json::Map<String, Value>,
+) -> Result<(), Error> {
+    for (key, value) in options {
+        let registration = key.starts_with("request")
+            || matches!(
+                (group, key.as_str()),
+                ("tools" | "canvases", "definitions")
+                    | ("canvases", "provider")
+                    | ("interaction", "commands")
+                    | ("hooks", "hasHandlers")
+                    | ("skills", "hasProvider")
+                    | ("state", "hasMemoryStore")
+                    | ("github", "tokenProviderRegistrationId")
+            );
+        if registration {
+            if !value.is_null() && params.get(key) != Some(value) {
+                return Err(Error::with_message(
+                    ErrorKind::InvalidConfig,
+                    format!("CLI session option {group}.{key} must use SDK callback configuration"),
+                ));
+            }
+        } else {
+            params.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(())
+}
+
 type CommandHandlerMap = HashMap<String, Arc<dyn CommandHandler>>;
+
+#[allow(clippy::too_many_arguments)]
+fn apply_session_mode(
+    mode: ClientMode,
+    tools: &SessionToolOptions,
+    system_message: &mut Option<SystemMessageConfig>,
+    state: &mut SessionStateOptions,
+    experiments: &mut SessionExperimentOptions,
+    github: &mut SessionGitHubOptions,
+    on_demand_discovery: &mut Option<bool>,
+    hooks: &mut SessionHookOptions,
+    git: &mut SessionGitOptions,
+    skills: &mut SessionSkillOptions,
+    mcp: &mut SessionMcpOptions,
+    agents: &mut SessionAgentOptions,
+) -> Result<(), Error> {
+    if mode == ClientMode::Empty && tools.available_tools.is_none() {
+        return Err(Error::with_message(
+            ErrorKind::InvalidConfig,
+            "ClientMode::Empty requires available_tools to be set on the session config. \
+             Use ToolSet to specify which tools the session may use (e.g. \
+             ToolSet::new().add_builtin_many(BUILTIN_TOOLS_ISOLATED)).",
+        ));
+    }
+    crate::mode::validate_tool_filter_list("available_tools", tools.available_tools.as_deref())?;
+    crate::mode::validate_tool_filter_list("excluded_tools", tools.excluded_tools.as_deref())?;
+    *system_message = crate::mode::system_message_for_mode(mode, system_message.take());
+    state.memory = crate::mode::memory_for_mode(mode, state.memory.take());
+    validate_memory_store(state.memory_store.is_some(), state.memory.as_ref())?;
+    experiments.enable_experimental_mode =
+        crate::mode::experimental_mode_for_mode(mode, experiments.enable_experimental_mode);
+    if mode == ClientMode::Empty {
+        github.telemetry_enabled.get_or_insert(false);
+        state.skip_embedding_retrieval.get_or_insert(true);
+        on_demand_discovery.get_or_insert(false);
+        hooks.enable_repository_hooks.get_or_insert(false);
+        git.enable_host_git_operations.get_or_insert(false);
+        state.enable_cross_session_store.get_or_insert(false);
+        skills.enabled.get_or_insert(false);
+        mcp.oauth_token_storage
+            .get_or_insert_with(|| "in-memory".into());
+        state
+            .embedding_cache_storage
+            .get_or_insert_with(|| "in-memory".into());
+    }
+    agents.local_discovery_only =
+        crate::mode::resolve_custom_agents_local_only(mode, agents.local_discovery_only);
+    Ok(())
+}
 
 fn validate_memory_store(
     has_memory_store: bool,
@@ -3539,7 +3869,7 @@ async fn finish_session_setup(
 ///
 /// Under [`ClientMode::Empty`](crate::ClientMode::Empty) the overridable feature
 /// flags fall back to safe defaults (caller values win), while
-/// `installed_plugins` is unconditionally empty. `included_builtin_skills`
+/// `plugins.installed` is unconditionally empty. `skills.included_builtin_skills`
 /// defaults to an empty list, but callers can explicitly allow selected
 /// runtime-bundled skills. Under other modes only explicitly-set fields are
 /// forwarded.
@@ -3554,33 +3884,43 @@ fn build_mode_post_create_patch(
     use crate::generated::api_types::SessionUpdateOptionsParams;
     let mut patch = SessionUpdateOptionsParams::default();
     let should_send = if mode == crate::ClientMode::Empty {
-        patch.skip_custom_instructions = Some(opt_skip_custom_instructions.unwrap_or(true));
-        patch.custom_agents_local_only = Some(opt_custom_agents_local_only.unwrap_or(true));
-        patch.coauthor_enabled = Some(opt_coauthor_enabled.unwrap_or(false));
-        patch.manage_schedule_enabled = Some(opt_manage_schedule_enabled.unwrap_or(false));
-        patch.installed_plugins = Some(Vec::new());
-        patch.included_builtin_skills = Some(opt_included_builtin_skills.unwrap_or_default());
+        patch
+            .instructions
+            .get_or_insert_default()
+            .skip_custom_instructions = Some(opt_skip_custom_instructions.unwrap_or(true));
+        patch.agents.get_or_insert_default().local_discovery_only =
+            Some(opt_custom_agents_local_only.unwrap_or(true));
+        patch.git.get_or_insert_default().coauthor_enabled =
+            Some(opt_coauthor_enabled.unwrap_or(false));
+        patch.tools.get_or_insert_default().manage_schedule_enabled =
+            Some(opt_manage_schedule_enabled.unwrap_or(false));
+        patch.plugins.get_or_insert_default().installed = Some(Vec::new());
+        patch.skills.get_or_insert_default().included_builtin_skills =
+            Some(opt_included_builtin_skills.unwrap_or_default());
         true
     } else {
         let mut any = false;
         if let Some(v) = opt_skip_custom_instructions {
-            patch.skip_custom_instructions = Some(v);
+            patch
+                .instructions
+                .get_or_insert_default()
+                .skip_custom_instructions = Some(v);
             any = true;
         }
         if let Some(v) = opt_custom_agents_local_only {
-            patch.custom_agents_local_only = Some(v);
+            patch.agents.get_or_insert_default().local_discovery_only = Some(v);
             any = true;
         }
         if let Some(v) = opt_coauthor_enabled {
-            patch.coauthor_enabled = Some(v);
+            patch.git.get_or_insert_default().coauthor_enabled = Some(v);
             any = true;
         }
         if let Some(v) = opt_manage_schedule_enabled {
-            patch.manage_schedule_enabled = Some(v);
+            patch.tools.get_or_insert_default().manage_schedule_enabled = Some(v);
             any = true;
         }
         if let Some(v) = opt_included_builtin_skills {
-            patch.included_builtin_skills = Some(v);
+            patch.skills.get_or_insert_default().included_builtin_skills = Some(v);
             any = true;
         }
         any
@@ -3672,8 +4012,10 @@ fn spawn_event_loop(
         shutdown: shutdown.clone(),
     };
     let connection_closed = client.inner.rpc.connection_closed_token();
-
-    let span = tracing::error_span!("session_event_loop", session_id = %session_id);
+    // A root span: the loop and every callback span nested under it outlive
+    // the create or resume call, so they must not be attributed to whatever
+    // span the caller had current at that moment.
+    let span = tracing::error_span!(parent: None, "session_event_loop", session_id = %session_id);
     tokio::spawn(
         async move {
             let _bootstrap_cleanup = bootstrap_cleanup;
@@ -3681,10 +4023,13 @@ fn spawn_event_loop(
             let mut notifications_open = true;
             let mut requests_open = true;
             loop {
-                if shutdown.is_cancelled()
-                    || connection_closed.is_cancelled()
-                    || (!notifications_open && !requests_open)
-                {
+                // After the connection closes, keep draining: the dispatcher
+                // still routes events read before the close, then closes the
+                // channel. Requests can no longer be answered.
+                if connection_closed.is_cancelled() {
+                    requests_open = false;
+                }
+                if shutdown.is_cancelled() || (!notifications_open && !requests_open) {
                     break;
                 }
                 // `mpsc::UnboundedReceiver::recv` and
@@ -3712,14 +4057,18 @@ fn spawn_event_loop(
                 // background tasks to perform cancel-unsafe operations" pattern.
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = connection_closed.cancelled() => break,
+                    _ = connection_closed.cancelled(), if requests_open => {
+                        requests_open = false;
+                    }
                     notification = notifications.recv(), if notifications_open => {
-                        let Some(notification) = notification else {
+                        let Some(crate::router::RoutedEvent { notification, settled }) = notification else {
                             notifications_open = false;
                             continue;
                         };
+                        // No handler can answer once the connection has closed.
+                        let settled = settled || connection_closed.is_cancelled();
                         handle_notification(
-                            &session_id, &client, &handlers, &command_handlers, notification, &idle_waiter, &completion_observers, &capabilities, &open_canvases, &event_tx, resume_bootstrap.as_ref(), &shutdown, &external_tools_shutdown, &pending_external_tools, startup_tasks.as_ref(),
+                            &session_id, &client, &handlers, &command_handlers, notification, settled, &idle_waiter, &completion_observers, &capabilities, &open_canvases, &event_tx, resume_bootstrap.as_ref(), &shutdown, &external_tools_shutdown, &pending_external_tools, startup_tasks.as_ref(),
                         ).await;
                     }
                     request = requests.recv(), if requests_open => {
@@ -3727,6 +4076,12 @@ fn spawn_event_loop(
                             requests_open = false;
                             continue;
                         };
+                        // The close can land while this select is polled; a
+                        // handler started now could never send its answer.
+                        if connection_closed.is_cancelled() {
+                            requests_open = false;
+                            continue;
+                        }
                         // Clone the Arc-backed dispatch context into the task so
                         // the spawned `handle_request` future is `'static`. All
                         // clones are cheap (Arc refcount bumps / small maps).
@@ -3741,6 +4096,12 @@ fn spawn_event_loop(
                         let bearer_token_providers = bearer_token_providers.clone();
                         let request_id = request.id;
                         let method = request.method.clone();
+                        // Inline, so a cancellation can't overtake its prompt.
+                        let shell_authentication = client.inner.shell_authentication_requests.before_dispatch(
+                            &session_id,
+                            &request,
+                            &shutdown,
+                        );
                         let _ = spawn_startup_tracked(
                             async move {
                                 let _callback = client.inner.router.track_rpc_callback(&session_id);
@@ -3752,6 +4113,7 @@ fn spawn_event_loop(
                                     canvas_handler: canvas_handler.as_ref(),
                                     session_fs_provider: session_fs_provider.as_ref(),
                                     bearer_token_providers: &bearer_token_providers,
+                                    shell_authentication,
                                 };
                                 let dispatch = ACTIVE_SESSION_RPC_CALLBACK_SESSION_ID
                                     .scope(session_id.clone(), handle_request(&session_id, ctx, request));
@@ -3793,16 +4155,13 @@ fn permission_request_data(
     event_data: &Value,
     managed_settings_enabled: bool,
 ) -> PermissionRequestData {
-    let request_data = event_data
-        .get("permissionRequest")
-        .cloned()
-        .unwrap_or_else(|| event_data.clone());
+    let request_data = event_data.get("permissionRequest").unwrap_or(event_data);
     let managed_approval_required = match request_data.get("managedApprovalRequired") {
         None => None,
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => Some(true),
     };
-    match serde_json::from_value::<PermissionRequestData>(request_data) {
+    match PermissionRequestData::deserialize(request_data) {
         Ok(mut data) => {
             data.extra = event_data.clone();
             data.managed_settings_enabled = managed_settings_enabled;
@@ -3862,7 +4221,7 @@ fn is_autopilot_continuation_idle(event: &SessionEvent) -> bool {
         .is_some_and(|data| data.mode == Some(SessionMode::Autopilot))
 }
 
-/// Process a notification from the CLI's broadcast channel.
+/// Process a `session.event` notification routed to this session.
 #[allow(clippy::too_many_arguments)]
 async fn handle_notification(
     session_id: &SessionId,
@@ -3870,6 +4229,7 @@ async fn handle_notification(
     handlers: &SessionHandlers,
     command_handlers: &Arc<CommandHandlerMap>,
     notification: SessionEventNotification,
+    settled: bool,
     idle_waiter: &IdleWaiters,
     completion_observers: &CompletionObservers,
     capabilities: &Arc<parking_lot::RwLock<SessionCapabilityState>>,
@@ -3958,8 +4318,8 @@ async fn handle_notification(
 
     if let Some(bootstrap) = resume_bootstrap {
         bootstrap.publish(event_tx, event.clone());
-    } else {
-        // No receivers is normal before any consumer subscribes.
+    } else if event_tx.receiver_count() != 0 {
+        // Avoid cloning the payload for an event with no live subscribers.
         let _ = event_tx.send(event.clone());
     }
     if is_root_agent_event(event)
@@ -3989,6 +4349,11 @@ async fn handle_notification(
         event_type = %notification.event.event_type,
         "Session::handle_notification dispatch"
     );
+
+    // Another client already answered this request; see `RoutedEvent::settled`.
+    if settled {
+        return;
+    }
 
     // Notification-based permission/tool/elicitation requests require a
     // separate RPC callback. Spawn concurrently since the CLI doesn't block.
@@ -4093,6 +4458,15 @@ async fn handle_notification(
             );
         }
         SessionEventType::ExternalToolRequested => {
+            if notification
+                .event
+                .data
+                .get("hasHandler")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                return;
+            }
             let Some(request_id) = extract_request_id(&notification.event.data) else {
                 return;
             };
@@ -4148,21 +4522,23 @@ async fn handle_notification(
             let agent_id = notification
                 .event
                 .agent_id
-                .clone()
                 .filter(|agent_id| !agent_id.is_empty());
             let cancellation = Arc::new(external_tools_shutdown.child_token());
             {
                 let mut pending = pending_external_tools.lock();
-                if external_tools_shutdown.is_cancelled() || pending.contains_key(&request_id) {
+                if external_tools_shutdown.is_cancelled() {
                     return;
                 }
-                pending.insert(request_id.clone(), cancellation.clone());
+                let std::collections::hash_map::Entry::Vacant(entry) =
+                    pending.entry(data.request_id)
+                else {
+                    return;
+                };
+                entry.insert(cancellation.clone());
             }
             let client = client.clone();
             let sid = session_id.clone();
             let pending_external_tools = pending_external_tools.clone();
-            let guard_request_id = request_id.clone();
-            let guard_cancellation = cancellation.clone();
             let span = tracing::error_span!(
                 "external_tool_handler",
                 session_id = %sid,
@@ -4171,10 +4547,12 @@ async fn handle_notification(
             let _ = spawn_startup_tracked(
                 async move {
                     let guard = PendingExternalToolGuard {
-                        request_id: guard_request_id,
-                        token: guard_cancellation,
+                        request_id,
+                        token: cancellation,
                         pending: pending_external_tools,
                     };
+                    let request_id = &guard.request_id;
+                    let cancellation = &guard.token;
                     if cancellation.is_cancelled() {
                         return;
                     }
@@ -4218,22 +4596,17 @@ async fn handle_notification(
                         let metadata_result = tokio::select! {
                             biased;
                             _ = cancellation.cancelled() => return,
-                            result = client.call(
+                            result = client.call_typed::<ToolsGetCurrentMetadataResult>(
                                 rpc_methods::SESSION_TOOLS_GETCURRENTMETADATA,
                                 Some(serde_json::json!({ "sessionId": sid })),
                             ) => result,
                         };
-                        match metadata_result {
-                            Ok(value) => {
-                                serde_json::from_value::<ToolsGetCurrentMetadataResult>(value)
-                                    .ok()
-                                    .and_then(|result| result.tools)
-                            }
-                            Err(_) => None,
-                        }
+                        metadata_result.ok().and_then(|result| result.tools)
                     } else {
                         None
                     };
+                    // Retained invocation clones stop reporting once the handler finishes.
+                    let progress_active = Arc::new(cancellation.child_token());
                     let invocation = ToolInvocation {
                         session_id: sid.clone(),
                         tool_call_id: data.tool_call_id,
@@ -4246,6 +4619,12 @@ async fn handle_notification(
                         tracestate: data.tracestate,
                         agent_id,
                         request_id: Some(request_id.clone()),
+                        progress: Some(ToolProgressReporter {
+                            client: Arc::downgrade(&client.inner),
+                            cancellation: progress_active.clone(),
+                            session_id: sid.clone(),
+                            request_id: request_id.clone(),
+                        }),
                     };
                     let handler_start = Instant::now();
                     // Keep callback construction, polling and drop inside the unwind
@@ -4257,6 +4636,7 @@ async fn handle_notification(
                         _ = cancellation.cancelled() => return,
                         result = call => result,
                     };
+                    progress_active.cancel();
                     tracing::debug!(
                         elapsed_ms = handler_start.elapsed().as_millis(),
                         session_id = %sid,
@@ -4399,6 +4779,20 @@ async fn handle_notification(
                 elicitation_source: elicitation_data.elicitation_source,
                 url: elicitation_data.url,
             };
+            let request = crate::types::ElicitationRequestWithMetadata {
+                request,
+                meta: notification
+                    .event
+                    .data
+                    .get("_meta")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|metadata| {
+                        metadata
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect()
+                    }),
+            };
             let client = client.clone();
             let sid = session_id.clone();
             let span = tracing::error_span!(
@@ -4409,7 +4803,7 @@ async fn handle_notification(
             let nested_startup_tasks = startup_tasks.cloned();
             let _ = spawn_startup_tracked(
                 async move {
-                    let cancel = ElicitationResult {
+                    let cancel = || ElicitationResult {
                         action: "cancel".to_string(),
                         content: None,
                     };
@@ -4417,7 +4811,7 @@ async fn handle_notification(
                     let handler_task = spawn_startup_tracked(
                         {
                             let sid = sid.clone();
-                            let request_id = request_id.clone();
+                            let request_id = elicitation_data.request_id;
                             let span = tracing::error_span!(
                                 "elicitation_callback",
                                 session_id = %sid,
@@ -4426,7 +4820,7 @@ async fn handle_notification(
                             async move {
                                 let handler_start = Instant::now();
                                 let response = elicitation_handler
-                                    .handle(sid.clone(), request_id.clone(), request)
+                                    .handle_with_metadata(sid.clone(), request_id.clone(), request)
                                     .await;
                                 tracing::debug!(
                                     elapsed_ms = handler_start.elapsed().as_millis(),
@@ -4448,18 +4842,25 @@ async fn handle_notification(
                         Ok(r) => r,
                         // Startup abort is not a handler failure: no fallback RPC.
                         Err(error) if error.is_cancelled() => return,
-                        Err(_) => cancel.clone(),
+                        Err(_) => AttributedResult::unattributed(
+                            crate::types::ElicitationResultWithMetadata {
+                                result: cancel(),
+                                meta: None,
+                            },
+                        ),
                     };
+                    let mut params = serde_json::json!({
+                        "sessionId": sid,
+                        "requestId": request_id,
+                        "result": result.result,
+                    });
+                    if let Some(decision_context) = &result.decision_context {
+                        params["decisionContext"] = serde_json::to_value(decision_context)
+                            .expect("PermissionDecisionContext serialization cannot fail");
+                    }
                     let rpc_start = Instant::now();
                     if let Err(e) = client
-                        .call(
-                            "session.ui.handlePendingElicitation",
-                            Some(serde_json::json!({
-                                "sessionId": sid,
-                                "requestId": request_id,
-                                "result": result,
-                            })),
-                        )
+                        .call("session.ui.handlePendingElicitation", Some(params))
                         .await
                     {
                         // RPC failed — attempt cancel as last resort
@@ -4470,7 +4871,7 @@ async fn handle_notification(
                                 Some(serde_json::json!({
                                     "sessionId": sid,
                                     "requestId": request_id,
-                                    "result": cancel,
+                                    "result": cancel(),
                                 })),
                             )
                             .await;
@@ -4509,7 +4910,7 @@ async fn handle_notification(
                 };
             let runtime_refresh_supported = data.runtime_refresh_supported.unwrap_or(false);
             let request = McpAuthRequest {
-                request_id: request_id.clone(),
+                request_id: data.request_id,
                 server_name: data.server_name,
                 server_url: data.server_url,
                 reason: data.reason,
@@ -4688,6 +5089,7 @@ struct RequestDispatchContext<'a> {
     canvas_handler: Option<&'a Arc<dyn CanvasHandler>>,
     session_fs_provider: Option<&'a Arc<dyn SessionFsProvider>>,
     bearer_token_providers: &'a HashMap<String, Arc<dyn BearerTokenProvider>>,
+    shell_authentication: Option<crate::shell_authentication::ShellAuthenticationTicket>,
 }
 
 /// Serve one `skillProvider.*` callback. Provider failures are reported
@@ -4818,11 +5220,7 @@ async fn handle_memory_store_request(
         .await;
         return;
     };
-    let memory = match request
-        .params
-        .clone()
-        .map(serde_json::from_value::<StoredMemory>)
-    {
+    let memory = match request.params.as_ref().map(StoredMemory::deserialize) {
         Some(Ok(memory)) => memory,
         Some(Err(_)) | None => {
             let _ = send_error_response(
@@ -4875,7 +5273,7 @@ async fn handle_memory_store_request(
 async fn handle_request(
     session_id: &SessionId,
     ctx: RequestDispatchContext<'_>,
-    request: crate::JsonRpcRequest,
+    mut request: crate::JsonRpcRequest,
 ) {
     let sid = session_id.clone();
     let client = ctx.client;
@@ -4885,9 +5283,15 @@ async fn handle_request(
     let canvas_handler = ctx.canvas_handler;
     let session_fs_provider = ctx.session_fs_provider;
     let bearer_token_providers = ctx.bearer_token_providers;
+    let shell_authentication = ctx.shell_authentication;
 
     if request.method.starts_with("sessionFs.") {
-        crate::session_fs_dispatch::dispatch(client, session_fs_provider, request).await;
+        crate::session_fs_dispatch::dispatch(
+            &client.inner.rpc.response_writer(),
+            session_fs_provider,
+            request,
+        )
+        .await;
         return;
     }
 
@@ -4919,15 +5323,19 @@ async fn handle_request(
 
     match request.method.as_str() {
         "hooks.invoke" => {
+            // Move the input out instead of deep-cloning it; tool hooks can
+            // carry large arguments and results. Nothing else reads it.
+            let input = request
+                .params
+                .as_mut()
+                .and_then(|p| p.as_object_mut())
+                .and_then(|p| p.remove("input"))
+                .unwrap_or(Value::Object(Default::default()));
             let params = request.params.as_ref();
             let hook_type = params
                 .and_then(|p| p.get("hookType"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let input = params
-                .and_then(|p| p.get("input"))
-                .cloned()
-                .unwrap_or(Value::Object(Default::default()));
 
             let rpc_result = if let Some(hooks) = hooks {
                 match crate::hooks::dispatch_hook(hooks, &sid, hook_type, input).await {
@@ -4988,7 +5396,18 @@ async fn handle_request(
             let handler_start = Instant::now();
             let response = if let Some(user_input_handler) = handlers.user_input.as_ref() {
                 user_input_handler
-                    .handle(sid.clone(), request_id, question, choices, allow_freeform)
+                    .handle_with_images(
+                        sid.clone(),
+                        crate::handler::UserInputRequest {
+                            request_id,
+                            question,
+                            choices,
+                            allow_freeform,
+                            image_attachment_constraints: params
+                                .and_then(|p| p.get("imageAttachmentConstraints"))
+                                .and_then(|value| Deserialize::deserialize(value).ok()),
+                        },
+                    )
                     .await
             } else {
                 None
@@ -5000,13 +5419,29 @@ async fn handle_request(
             );
 
             let rpc_result = match response {
-                Some(UserInputResponse {
-                    answer,
-                    was_freeform,
-                }) => serde_json::json!({
-                    "answer": answer,
-                    "wasFreeform": was_freeform,
-                }),
+                Some(AttributedResult {
+                    result:
+                        crate::handler::ImageUserInputResponse {
+                            answer,
+                            was_freeform,
+                            attachments,
+                        },
+                    decision_context,
+                }) => {
+                    let mut reply = serde_json::json!({
+                        "answer": answer,
+                        "wasFreeform": was_freeform,
+                    });
+                    if let Some(decision_context) = decision_context {
+                        reply["decisionContext"] = serde_json::to_value(decision_context)
+                            .expect("PermissionDecisionContext serialization cannot fail");
+                    }
+                    if let Some(attachments) = attachments {
+                        reply["attachments"] = serde_json::to_value(attachments)
+                            .expect("UserInputImageAttachment serialization cannot fail");
+                    }
+                    reply
+                }
                 None => serde_json::json!({ "noResponse": true }),
             };
             let rpc_response = JsonRpcResponse {
@@ -5018,11 +5453,38 @@ async fn handle_request(
             let _ = client.send_response(&rpc_response).await;
         }
 
+        crate::shell_authentication::REQUEST_METHOD => {
+            let rpc_result = crate::shell_authentication::answer(
+                &sid,
+                handlers.shell_authentication.as_ref(),
+                request.params.as_ref(),
+                shell_authentication,
+                client.inner.rpc.connection_closed_token(),
+            )
+            .await;
+            let rpc_response = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: request.id,
+                result: Some(rpc_result),
+                error: None,
+            };
+            let _ = client.send_response(&rpc_response).await;
+        }
+
+        // The request loop already closed the prompt; only the reply is left.
+        crate::shell_authentication::CANCEL_METHOD => {
+            let rpc_response = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: request.id,
+                result: Some(serde_json::json!({})),
+                error: None,
+            };
+            let _ = client.send_response(&rpc_response).await;
+        }
+
         "exitPlanMode.request" => {
             let params = request
                 .params
-                .as_ref()
-                .cloned()
                 .unwrap_or(Value::Object(serde_json::Map::new()));
             let request_id = extract_request_id(&params);
             let data: ExitPlanModeData = match serde_json::from_value(params) {
@@ -5034,8 +5496,16 @@ async fn handle_request(
             };
 
             let rpc_result = if let Some(exit_plan_handler) = handlers.exit_plan_mode.as_ref() {
-                let result = exit_plan_handler.handle(sid, request_id, data).await;
-                serde_json::to_value(result).expect("ExitPlanModeResult serialization cannot fail")
+                let result = exit_plan_handler
+                    .handle_attributed(sid, request_id, data)
+                    .await;
+                let mut reply = serde_json::to_value(result.result)
+                    .expect("ExitPlanModeResult serialization cannot fail");
+                if let Some(decision_context) = result.decision_context {
+                    reply["decisionContext"] = serde_json::to_value(decision_context)
+                        .expect("PermissionDecisionContext serialization cannot fail");
+                }
+                reply
             } else {
                 serde_json::json!({ "approved": true })
             };
@@ -5213,10 +5683,11 @@ async fn send_error_response(
 /// Inject `action: "transform"` sections into a `SystemMessageConfig`,
 /// forcing `mode: "customize"` (required by the CLI for transforms to fire).
 /// Preserves any existing caller-provided section overrides.
-fn apply_transform_sections(
-    sys_msg: &mut SystemMessageConfig,
+fn inject_transform_sections(
+    system_message: &mut Option<SystemMessageConfig>,
     transforms: &dyn SystemMessageTransform,
 ) {
+    let sys_msg = system_message.get_or_insert_with(Default::default);
     sys_msg.mode = Some("customize".to_string());
     let sections = sys_msg.sections.get_or_insert_with(HashMap::new);
     for id in transforms.section_ids() {
@@ -5227,21 +5698,11 @@ fn apply_transform_sections(
     }
 }
 
-fn inject_transform_sections(config: &mut SessionConfig, transforms: &dyn SystemMessageTransform) {
-    let sys_msg = config.system_message.get_or_insert_with(Default::default);
-    apply_transform_sections(sys_msg, transforms);
-}
-
-fn inject_transform_sections_resume(
-    config: &mut ResumeSessionConfig,
-    transforms: &dyn SystemMessageTransform,
-) {
-    let sys_msg = config.system_message.get_or_insert_with(Default::default);
-    apply_transform_sections(sys_msg, transforms);
-}
-
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 
 #[cfg(test)]
 mod startup_tasks_tests;

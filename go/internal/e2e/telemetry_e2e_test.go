@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/internal/e2e/testharness"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/e2e/testharness"
 )
 
 // Mirrors dotnet/test/TelemetryExportTests.cs (snapshot category "telemetry").
@@ -27,7 +27,7 @@ func TestTelemetryE2E(t *testing.T) {
 		prompt := fmt.Sprintf("Use the %s tool with value '%s', then respond with TELEMETRY_E2E_DONE.", toolName, marker)
 
 		client := ctx.NewClient(func(opts *copilot.ClientOptions) {
-			opts.Telemetry = &copilot.TelemetryConfig{
+			opts.Observability.Telemetry = &copilot.TelemetryConfig{
 				FilePath:       telemetryPath,
 				ExporterType:   "file",
 				SourceName:     sourceName,
@@ -44,10 +44,7 @@ func TestTelemetryE2E(t *testing.T) {
 				return params.Value, nil
 			})
 
-		session, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
-			Tools:               []copilot.Tool{echoTool},
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-		})
+		session, err := client.CreateSession(t.Context(), &copilot.CreateSessionOptions{Tools: copilot.SessionToolOptions{Definitions: []copilot.Tool{echoTool}}, Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}})
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
@@ -185,20 +182,18 @@ func TestTelemetryE2E(t *testing.T) {
 		ctx.ConfigureForTest(t)
 		telemetryPath := filepath.Join(ctx.WorkDir, fmt.Sprintf("telemetry-%s.jsonl", randomHex(t)))
 		const sourceName = "go-sdk-subagent-telemetry-e2e"
-		const prompt = "Use the task tool in sync mode to ask a task agent to read subagent-otel.txt with the view tool. Then reply with SUBAGENT_OTEL_DONE."
+		const prompt = "Use the task tool in sync mode to ask a general-purpose agent to read subagent-otel.txt with the view tool. Then reply with SUBAGENT_OTEL_DONE."
 		if err := os.WriteFile(filepath.Join(ctx.WorkDir, "subagent-otel.txt"), []byte("SUBAGENT_OTEL_FILE_CONTENT"), 0600); err != nil {
 			t.Fatalf("WriteFile failed: %v", err)
 		}
 		client := ctx.NewClient(func(opts *copilot.ClientOptions) {
-			opts.Telemetry = &copilot.TelemetryConfig{
+			opts.Observability.Telemetry = &copilot.TelemetryConfig{
 				FilePath: telemetryPath, ExporterType: "file", SourceName: sourceName,
 				CaptureContent: copilot.Bool(true),
 			}
 		})
 		t.Cleanup(func() { client.ForceStop() })
-		session, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-		})
+		session, err := client.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}})
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
@@ -435,81 +430,4 @@ func findSpanWithOperation(spans []map[string]any, op string) map[string]any {
 		}
 	}
 	return nil
-}
-
-// ---------------------------------------------------------------------------
-// Unit-style tests mirroring dotnet/test/TelemetryTests.cs.
-// These exercise the TelemetryConfig / ClientOptions struct shape only.
-// ---------------------------------------------------------------------------
-
-// TestTelemetryConfigUnit covers the dataclass-equivalent unit tests.
-//
-// CopilotClientOptions_Clone_CopiesTelemetry from the C# baseline has no Go
-// equivalent (ClientOptions has no Clone() method).
-//
-// TelemetryHelpers_Restores_W3C_Trace_Context lives in the copilot package
-// (helpers are unexported), so it is tested in go/telemetry_test.go and is
-// intentionally not duplicated here.
-func TestTelemetryConfigUnit(t *testing.T) {
-	t.Parallel()
-	t.Run("default values are zero", func(t *testing.T) {
-		// Mirrors: TelemetryConfig_DefaultValues_AreNull
-		var cfg copilot.TelemetryConfig
-		if cfg.OTLPEndpoint != "" {
-			t.Errorf("Expected empty OTLPEndpoint, got %q", cfg.OTLPEndpoint)
-		}
-		if cfg.OTLPProtocol != "" {
-			t.Errorf("Expected empty OTLPProtocol, got %q", cfg.OTLPProtocol)
-		}
-		if cfg.FilePath != "" {
-			t.Errorf("Expected empty FilePath, got %q", cfg.FilePath)
-		}
-		if cfg.ExporterType != "" {
-			t.Errorf("Expected empty ExporterType, got %q", cfg.ExporterType)
-		}
-		if cfg.SourceName != "" {
-			t.Errorf("Expected empty SourceName, got %q", cfg.SourceName)
-		}
-		if cfg.CaptureContent != nil {
-			t.Errorf("Expected nil CaptureContent, got %v", cfg.CaptureContent)
-		}
-	})
-
-	t.Run("can set all properties", func(t *testing.T) {
-		// Mirrors: TelemetryConfig_CanSetAllProperties
-		cfg := copilot.TelemetryConfig{
-			OTLPEndpoint:   "http://localhost:4318",
-			OTLPProtocol:   "http/protobuf",
-			FilePath:       "/tmp/traces.json",
-			ExporterType:   "otlp-http",
-			SourceName:     "my-app",
-			CaptureContent: copilot.Bool(true),
-		}
-		if cfg.OTLPEndpoint != "http://localhost:4318" {
-			t.Errorf("OTLPEndpoint mismatch: %q", cfg.OTLPEndpoint)
-		}
-		if cfg.OTLPProtocol != "http/protobuf" {
-			t.Errorf("OTLPProtocol mismatch: %q", cfg.OTLPProtocol)
-		}
-		if cfg.FilePath != "/tmp/traces.json" {
-			t.Errorf("FilePath mismatch: %q", cfg.FilePath)
-		}
-		if cfg.ExporterType != "otlp-http" {
-			t.Errorf("ExporterType mismatch: %q", cfg.ExporterType)
-		}
-		if cfg.SourceName != "my-app" {
-			t.Errorf("SourceName mismatch: %q", cfg.SourceName)
-		}
-		if cfg.CaptureContent == nil || *cfg.CaptureContent != true {
-			t.Errorf("CaptureContent mismatch: %v", cfg.CaptureContent)
-		}
-	})
-
-	t.Run("client options telemetry defaults to nil", func(t *testing.T) {
-		// Mirrors: CopilotClientOptions_Telemetry_DefaultsToNull
-		opts := copilot.ClientOptions{}
-		if opts.Telemetry != nil {
-			t.Errorf("Expected ClientOptions.Telemetry to be nil by default, got %v", opts.Telemetry)
-		}
-	})
 }

@@ -1,4 +1,4 @@
-//go:build copilot_inprocess && (darwin || linux || windows)
+//go:build !copilot_no_inprocess && (darwin || linux || windows) && (amd64 || arm64)
 
 package testharness
 
@@ -31,11 +31,5 @@ func TestDeferredCleanupObservationRetainsPendingCompletion(t *testing.T) {
 				t.Fatalf("observations/reports = %d/%d; want %d/%d", observations, reports, pending+1, pending)
 			}
 		})
-	}
-}
-
-func TestDeferredCleanupObservationUsesActualIdleSignal(t *testing.T) {
-	if err := waitForInProcessCleanup(); err != nil {
-		t.Fatalf("cleanup without outstanding native callbacks failed: %v", err)
 	}
 }

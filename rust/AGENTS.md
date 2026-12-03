@@ -2,10 +2,9 @@
 
 # Rust SDK
 
-This directory contains the independent `github-copilot-sdk` crate. In
-standalone SDK workflows, paths and Cargo commands below are relative to this
-directory, and this crate's own lockfile and toolchain apply. When nested at
-`src/sdk/rust`, the runtime CLI consumes the same checked-out sources through
+This directory contains the independent `copilot-sdk` crate. Paths and
+Cargo commands below are relative to this directory, and this crate's own
+lockfile and toolchain apply. The runtime CLI consumes the same sources through
 the Bazel integration described under Development. The runtime's N-API
 architecture does not otherwise govern this crate.
 
@@ -24,15 +23,15 @@ architecture does not otherwise govern this crate.
 ## Extension points and session lifetime
 
 - Use the per-request traits in [src/handler.rs](src/handler.rs), such as
-  `PermissionHandler` with `SessionConfig::with_permission_handler`, and retain
+  `PermissionHandler` with `SessionPermissionOptions::with_on_request`, and retain
   their declared `Send + Sync + 'static` contracts.
 - Implement `SessionHooks` in [src/hooks.rs](src/hooks.rs) for lifecycle hooks.
-  Prefer its per-hook methods; `with_hooks` enables hooks on the session.
+  Prefer its per-hook methods; `SessionHookOptions::with_handlers` enables hooks.
 - Implement `SystemMessageTransform` in [src/transforms.rs](src/transforms.rs)
   with `section_ids` and `transform_section`, and register it through
   `with_system_message_transform`.
 - Attach a `ToolHandler` to a `Tool` with `with_handler`, then register tools
-  with `with_tools`. The `derive` feature exposes `define_tool` and `schema_for`
+  with `SessionToolOptions::with_definitions`. The `derive` feature exposes `define_tool` and `schema_for`
   for typed tool parameters. Use the current examples in
   [src/tool.rs](src/tool.rs), not hand-built JSON wire payloads.
 - `EventSubscription` and `LifecycleSubscription` are streams; dropping a
@@ -46,8 +45,7 @@ architecture does not otherwise govern this crate.
 
 Do not edit `src/generated/` by hand. The generator is
 `../scripts/codegen/rust.ts`. From `<SDK_ROOT>`, regenerate with the SDK facade
-so the runtime layout selects checked-out schemas and the standalone layout
-selects its pinned release schemas:
+to select checked-out runtime schemas:
 
 ```bash
 npm run generate:rust
@@ -65,7 +63,7 @@ refreshes the selected schemas and Rust projection and requests a current host
 CLI before running the tests. Direct Cargo commands bypass those prerequisites
 and the facade's environment applies only to its child process; it does not
 persist for later shell commands. The CLI consumes this crate through the
-same-checkout `//src/sdk/rust:github-copilot-sdk-local-runtime` Bazel target,
+same-checkout `//src/sdk/rust:copilot-sdk-local-runtime` Bazel target,
 with default features disabled. That `local-runtime` mode enables in-process
 transport without SDK-managed acquisition because the CLI supplies its loaded
 `runtime.node`; `bundled-cli` takes precedence in all-feature builds.
@@ -73,8 +71,8 @@ transport without SDK-managed acquisition because the CLI supplies its loaded
 Use this crate's `rust-toolchain.toml`, `Cargo.toml`, and rustfmt configuration,
 not the runtime workspace's. See [README.md#development](README.md#development)
 for Node and replay-harness prerequisites. Cargo restores Rust dependencies.
-The following direct Cargo commands are standalone SDK repository commands and
-use its published/bundled acquisition semantics:
+The following direct Cargo commands exercise consumer-facing
+published/bundled acquisition semantics:
 
 ```bash
 cargo check --all-features
@@ -111,5 +109,5 @@ use the `test-support` feature because the library is compiled without
 Default features bundle the CLI; disabling them changes what must be provided
 externally. For transport-specific E2E settings, bundled-runtime checks, and
 the full platform matrix, follow the runtime repository's Rust SDK workflow
-(`.github/workflows/sdk-rust.yml`). A local unit test
+(`.github/workflows/ci.yml`). A local unit test
 run does not replace those checks.

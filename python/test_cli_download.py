@@ -10,14 +10,15 @@ import subprocess
 import sys
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.client import IncompleteRead
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from copilot import _cli_download, _cli_version, _ffi_runtime_host
+from copilot import CopilotClient, RuntimeConnection, _cli_download, _cli_version, _ffi_runtime_host
 
 
 @pytest.fixture(autouse=True)
@@ -80,18 +81,6 @@ def _release_fetches(version: str, runtime_platform: str, data: bytes):
     return fetch
 
 
-def test_release_asset_uses_platform_package_name(monkeypatch):
-    monkeypatch.setenv("COPILOT_CLI_DOWNLOAD_BASE_URL", "https://mirror.example/releases/")
-
-    name = _cli_version.get_release_asset_name("1.2.3-4", "linux-x64")
-
-    assert name == "github-copilot-1.2.3-4-linux-x64.tgz"
-    assert (
-        _cli_version.get_download_url("1.2.3-4", name)
-        == "https://mirror.example/releases/v1.2.3-4/github-copilot-1.2.3-4-linux-x64.tgz"
-    )
-
-
 @pytest.mark.parametrize(
     ("version", "repository", "tag"),
     [
@@ -109,6 +98,7 @@ def test_release_asset_uses_platform_package_name(monkeypatch):
 def test_pinned_runtime_uses_matching_release_and_mirror(monkeypatch, version, repository, tag):
     monkeypatch.delenv("COPILOT_CLI_DOWNLOAD_BASE_URL", raising=False)
     asset = _cli_version.get_release_asset_name(version, "linux-x64")
+    assert asset == f"github-copilot-{version}-linux-x64.tgz"
     expected = f"https://github.com/github/{repository}/releases/download/{tag}"
     assert _cli_version.get_download_url(version, asset) == f"{expected}/{asset}"
     assert _cli_version.get_checksums_url(version) == f"{expected}/SHA256SUMS.txt"
@@ -116,6 +106,10 @@ def test_pinned_runtime_uses_matching_release_and_mirror(monkeypatch, version, r
     assert (
         _cli_version.get_checksums_url(version)
         == f"https://mirror.example/releases/{tag}/SHA256SUMS.txt"
+    )
+    assert (
+        _cli_version.get_download_url(version, asset)
+        == f"https://mirror.example/releases/{tag}/{asset}"
     )
 
 
@@ -126,6 +120,21 @@ def test_pinned_runtime_uses_matching_release_and_mirror(monkeypatch, version, r
 def test_hostless_runtime_path_rejects_traversal(member_name):
     with pytest.raises(RuntimeError, match="Unsafe runtime package path"):
         _cli_download._hostless_runtime_path(member_name, "linux-x64")
+
+
+@pytest.mark.parametrize("prefix", ["package", "package/prebuilds/linux-x64"])
+@pytest.mark.parametrize(
+    "voice_path",
+    [
+        "copilot-voice",
+        "copilot-voice.path",
+        "copilot-voice.0123abcd.exe",
+        "copilot-voice-assets.path",
+        "copilot-voice-assets.0123abcd/libfoundry_local.so",
+    ],
+)
+def test_hostless_runtime_path_omits_cli_voice_artifacts(prefix, voice_path):
+    assert _cli_download._hostless_runtime_path(f"{prefix}/{voice_path}", "linux-x64") is None
 
 
 def test_rejects_release_package_checksum_mismatch(tmp_path):
@@ -300,13 +309,13 @@ def test_cli_alias_waits_with_an_unreadable_lock_file(tmp_path, monkeypatch):
                 future = executor.submit(_cli_download.download_cli, "1.2.3")
                 future.add_done_callback(lambda _: waiting.set())
                 try:
-                    assert waiting.wait(10), "Installer never reached the held directory lock"
+                    waiting.wait()
                     if future.done():
                         future.result()
                     assert not (install_dir / "copilot").exists()
                 finally:
                     flock(holder, fcntl.LOCK_UN)
-                cli = future.result(timeout=10)
+                cli = future.result()
         finally:
             os.close(holder)
             lock_path.chmod(0o600)
@@ -331,7 +340,7 @@ def test_concurrent_staging_materializes_one_complete_bundle(tmp_path, repair):
     fetch_barrier = Barrier(2)
 
     def concurrent_fetch(url: str, *, timeout: int) -> bytes:
-        fetch_barrier.wait(timeout=10)
+        fetch_barrier.wait()
         return fetch(url, timeout=timeout)
 
     with (
@@ -341,6 +350,9 @@ def test_concurrent_staging_materializes_one_complete_bundle(tmp_path, repair):
         ThreadPoolExecutor(max_workers=2) as executor,
     ):
         futures = [executor.submit(_cli_download.ensure_runtime_wrapper, version) for _ in range(2)]
+        for future in futures:
+            # An installer that fails before its fetch must not strand its partner.
+            future.add_done_callback(lambda done: done.exception() and fetch_barrier.abort())
         wrappers = [future.result() for future in futures]
 
     install_dir = cache_dir / "prebuilds" / runtime_platform
@@ -351,7 +363,60 @@ def test_concurrent_staging_materializes_one_complete_bundle(tmp_path, repair):
     assert (install_dir / ".hostless-runtime-assets-v2").is_file()
     assert not list((cache_dir / "prebuilds").glob(".runtime-bundle-*"))
     assert not (cache_dir / "packages").exists()
-    assert fetch_mock.call_count == 4
+    assert len(fetch_mock.call_args_list) == 4
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows byte-range locking")
+@pytest.mark.parametrize("lock_contents", [b"", b"\0"])
+def test_windows_cold_install_waits_for_the_bundle_lock(tmp_path, lock_contents):
+    import msvcrt
+
+    version = "1.2.3"
+    runtime_platform = "win32-x64"
+    cache_dir = tmp_path / "cache"
+    install_dir = cache_dir / "prebuilds" / runtime_platform
+    install_dir.parent.mkdir(parents=True)
+    lock_path = install_dir.parent / f".runtime-bundle.{runtime_platform}.lock"
+    lock_path.write_bytes(lock_contents)
+    data = _release_package(runtime_platform)
+    waiting = Event()
+    locking = msvcrt.locking
+    sleep = _cli_download.time.sleep
+
+    def observe_contention(seconds):
+        waiting.set()
+        sleep(seconds)
+
+    with lock_path.open("r+b") as holder:
+        # Windows can lock byte 0 even before the lock file has any contents.
+        locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+        with (
+            patch.object(_cli_download, "get_cache_dir", return_value=cache_dir),
+            patch.object(_cli_download, "get_runtime_platform", return_value=runtime_platform),
+            patch.object(
+                _cli_download,
+                "_fetch_url_bytes",
+                side_effect=_release_fetches(version, runtime_platform, data),
+            ),
+            patch.object(_cli_download.time, "sleep", side_effect=observe_contention),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            future = executor.submit(_cli_download.ensure_runtime_wrapper, version)
+            future.add_done_callback(lambda _: waiting.set())
+            try:
+                waiting.wait()
+                if future.done():
+                    future.result()
+                assert not install_dir.exists()
+            finally:
+                locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            wrapper = future.result()
+
+    assert wrapper == str(install_dir / "copilot-runtime.exe")
+    assert (install_dir / "copilot-runtime.exe").read_bytes() == b"wrapper"
+    assert (install_dir / "runtime.node").read_bytes() == b"runtime"
+    assert (install_dir / ".hostless-runtime-assets-v2").is_file()
+    assert not list(install_dir.parent.glob(".runtime-bundle-*"))
 
 
 def test_runtime_bundle_repair_holds_cross_process_lock(tmp_path):
@@ -373,23 +438,26 @@ def test_runtime_bundle_repair_holds_cross_process_lock(tmp_path):
     data = _release_package(runtime_platform)
     remove_tree = shutil.rmtree
 
-    def remove_under_lock(path, *args, **kwargs):
-        if path == install_dir:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    """
+    def assert_other_installer_cannot_enter():
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
 import os
 import sys
 if os.name == "nt":
     import msvcrt
-    # The parent already seeded the file and holds byte 0; writing it would fail.
-    lock = os.open(sys.argv[1], os.O_RDWR)
-    try:
-        msvcrt.locking(lock, msvcrt.LK_NBLCK, 1)
-    except OSError:
-        sys.exit(0)
+    with open(sys.argv[1], "a+b") as lock:
+        # Older installers seed empty files before trying to lock them.
+        if lock.tell() == 0:
+            lock.write(b"\\0")
+            lock.flush()
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            sys.exit(0)
 else:
     import fcntl
     lock = os.open(sys.argv[1], os.O_RDONLY)
@@ -399,13 +467,17 @@ else:
         sys.exit(0)
 sys.exit("Another installer can enter while the old bundle is being removed")
 """,
-                    str(lock_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            assert result.returncode == 0, result.stderr
+                str(lock_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def remove_under_lock(path, *args, **kwargs):
+        if path == install_dir:
+            assert_other_installer_cannot_enter()
         return remove_tree(path, *args, **kwargs)
 
     with (
@@ -417,7 +489,22 @@ sys.exit("Another installer can enter while the old bundle is being removed")
             side_effect=_release_fetches(version, runtime_platform, data),
         ),
         patch.object(shutil, "rmtree", side_effect=remove_under_lock),
+        ExitStack() as stack,
     ):
+        if os.name == "nt":
+            import msvcrt
+
+            locking = msvcrt.locking
+
+            def check_immediately_after_acquisition(fd, operation, length):
+                result = locking(fd, operation, length)
+                if operation == msvcrt.LK_NBLCK:
+                    assert_other_installer_cannot_enter()
+                return result
+
+            stack.enter_context(
+                patch.object(msvcrt, "locking", side_effect=check_immediately_after_acquisition)
+            )
         wrapper = _cli_download.ensure_runtime_wrapper(version)
 
     assert wrapper == str(install_dir / wrapper_name)
@@ -683,7 +770,79 @@ def test_cached_cli_rejects_alias_from_incomplete_bundle(tmp_path):
             _cli_download.download_cli(version)
 
 
-def test_explicit_cli_reuses_library_from_canonical_staged_bundle(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+def test_inprocess_explicit_cli_does_not_provision_another_runtime(tmp_path, monkeypatch, cached):
+    version = "1.2.3"
+    runtime_platform = _cli_version.get_runtime_platform()
+    cache_dir = tmp_path / "cache"
+    cli_dir = tmp_path / "external"
+    cli_dir.mkdir()
+    cli_path = cli_dir / ("copilot.exe" if os.name == "nt" else "copilot")
+    cli_path.write_bytes(b"external")
+    data = _release_package(runtime_platform)
+    monkeypatch.setenv("COPILOT_CLI_PATH", str(cli_path))
+    monkeypatch.setattr(_cli_download, "CLI_VERSION", version)
+
+    with (
+        patch.object(_cli_download, "get_cache_dir", return_value=cache_dir),
+        patch.object(_cli_download, "get_runtime_platform", return_value=runtime_platform),
+        patch.object(
+            _cli_download,
+            "_fetch_url_bytes",
+            side_effect=_release_fetches(version, runtime_platform, data),
+        ) as fetch_mock,
+    ):
+        if cached:
+            _cli_download.ensure_runtime_wrapper(version)
+        fetch_mock.reset_mock()
+
+        with pytest.raises(RuntimeError, match="In-process runtime library not found next to"):
+            CopilotClient(mode="coding-agent", runtime=RuntimeConnection.for_inprocess())
+
+        fetch_mock.assert_not_called()
+    assert list(cli_dir.iterdir()) == [cli_path]
+
+
+@pytest.mark.parametrize("prebuilds", [False, True])
+async def test_inprocess_explicit_cli_uses_its_own_library(tmp_path, monkeypatch, prebuilds):
+    cli_path = tmp_path / ("copilot.exe" if os.name == "nt" else "copilot")
+    cli_path.write_bytes(b"external")
+    library_dir = tmp_path
+    if prebuilds:
+        library_dir = tmp_path / "prebuilds" / _cli_version.get_runtime_platform()
+        library_dir.mkdir(parents=True)
+    library = library_dir / "runtime.node"
+    library.write_bytes(b"explicit runtime")
+    monkeypatch.setenv("COPILOT_CLI_PATH", str(cli_path))
+
+    with patch.object(
+        _ffi_runtime_host.FfiRuntimeHost,
+        "create",
+        side_effect=RuntimeError("native loading stopped"),
+    ) as create_host:
+        client = CopilotClient(mode="coding-agent", runtime=RuntimeConnection.for_inprocess())
+        with pytest.raises(RuntimeError, match="native loading stopped"):
+            await client.start()
+
+    assert create_host.call_args.args == (str(library),)
+    assert create_host.call_args.kwargs["cli_entrypoint"] == str(cli_path)
+
+
+@pytest.mark.parametrize("cli_contents", [None, b""])
+def test_inprocess_explicit_cli_rejects_missing_or_empty_entrypoint(
+    tmp_path, monkeypatch, cli_contents
+):
+    cli_path = tmp_path / ("copilot.exe" if os.name == "nt" else "copilot")
+    if cli_contents is not None:
+        cli_path.write_bytes(cli_contents)
+    (tmp_path / "runtime.node").write_bytes(b"selected runtime")
+    monkeypatch.setenv("COPILOT_CLI_PATH", str(cli_path))
+
+    with pytest.raises(RuntimeError, match="COPILOT_CLI_PATH.*non-empty CLI file"):
+        CopilotClient(mode="coding-agent", runtime=RuntimeConnection.for_inprocess())
+
+
+def test_download_runtime_can_provision_library_from_canonical_staged_bundle(tmp_path):
     version = "1.2.3"
     runtime_platform = "linux-x64"
     data = _release_package(runtime_platform)
@@ -715,28 +874,3 @@ def test_explicit_cli_reuses_library_from_canonical_staged_bundle(tmp_path):
         )
     )
     assert fetch_mock.call_count == 2
-
-
-def test_resolve_library_path_accepts_adjacent_runtime_node(tmp_path):
-    wrapper = tmp_path / ("copilot-runtime.exe" if os.name == "nt" else "copilot-runtime")
-    wrapper.write_bytes(b"wrapper")
-    runtime_node = tmp_path / "runtime.node"
-    runtime_node.write_bytes(b"runtime")
-
-    assert _ffi_runtime_host.resolve_library_path(str(wrapper)) == str(runtime_node)
-
-
-def test_rejects_cached_wrapper_without_runtime_node(tmp_path):
-    runtime_platform = "linux-x64"
-    wrapper_name = "copilot-runtime.exe" if os.name == "nt" else "copilot-runtime"
-    cache_dir = tmp_path / "cache"
-    install_dir = cache_dir / "prebuilds" / runtime_platform
-    install_dir.mkdir(parents=True)
-    (install_dir / wrapper_name).write_bytes(b"wrapper")
-
-    with (
-        patch.object(_cli_download, "get_cache_dir", return_value=cache_dir),
-        patch.object(_cli_download, "get_runtime_platform", return_value=runtime_platform),
-    ):
-        with pytest.raises(RuntimeError, match="Incomplete Copilot runtime bundle"):
-            _cli_download.ensure_runtime_wrapper(version="1.2.3")

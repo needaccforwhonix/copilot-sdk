@@ -196,6 +196,13 @@ class _FfiLibrary:
         self.connection_close = getattr(lib, f"{_SYMBOL_PREFIX}connection_close")
         self.connection_close.argtypes = [ctypes.c_uint32]
         self.connection_close.restype = ctypes.c_bool
+        # Older compatible runtimes support ordinary sessions without controller admission.
+        self.connection_admit_owned_host = getattr(
+            lib, f"{_SYMBOL_PREFIX}owned_host_connection_admit", None
+        )
+        if self.connection_admit_owned_host is not None:
+            self.connection_admit_owned_host.argtypes = [ctypes.c_uint32]
+            self.connection_admit_owned_host.restype = ctypes.c_bool
         self.connection_set_ui_thread_handler = getattr(
             lib, f"{_SYMBOL_PREFIX}connection_set_ui_thread_handler"
         )
@@ -468,6 +475,10 @@ class FfiRuntimeHost:
                 self._lib.host_shutdown(self._server_id)
                 self._server_id = 0
                 raise RuntimeError("copilot_runtime_connection_open failed.")
+            if self._lib.connection_admit_owned_host is not None and not (
+                self._lib.connection_admit_owned_host(self._connection_id)
+            ):
+                raise RuntimeError("Failed to admit the SDK-owned runtime controller.")
         finally:
             with self._dispose_lock:
                 self._starting = False

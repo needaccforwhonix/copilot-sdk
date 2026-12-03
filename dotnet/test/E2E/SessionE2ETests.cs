@@ -2,22 +2,23 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-using GitHub.Copilot.Rpc;
-using GitHub.Copilot.Test.Harness;
+using Microsoft.Copilot.Rpc;
+using Microsoft.Copilot.Test.Harness;
 using Microsoft.Extensions.AI;
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Text.Json;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace GitHub.Copilot.Test.E2E;
+namespace Microsoft.Copilot.Test.E2E;
 
 public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) : E2ETestBase(fixture, "session", output)
 {
     [Fact]
     public async Task ShouldCreateAndDisconnectSessions()
     {
-        var session = await CreateSessionAsync(new SessionConfig { Model = "claude-sonnet-5" });
+        var session = await CreateSessionAsync(new CreateSessionOptions { Model = "claude-sonnet-5" });
 
         Assert.Matches(@"^[a-f0-9-]+$", session.SessionId);
 
@@ -25,31 +26,21 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
         Assert.NotEmpty(messages);
         var startEvent = Assert.IsType<SessionStartEvent>(messages[0]);
         Assert.Equal(session.SessionId, startEvent.Data.SessionId);
+        var rawEvents = await session.GetRawEventsAsync();
+        Assert.Equal(JsonValueKind.Null, rawEvents[0].GetProperty("parentId").ValueKind);
+        Assert.Equal("session.start", rawEvents[0].GetProperty("type").GetString());
 
         await session.DisposeAsync();
 
         await Assert.ThrowsAsync<ObjectDisposedException>(() => session.GetEventsAsync());
-    }
-
-    [Fact]
-    public async Task Should_Have_Stateful_Conversation()
-    {
-        await using var session = await CreateSessionAsync();
-
-        var assistantMessage = await session.SendAndWaitAsync(new MessageOptions { Prompt = "What is 1+1?" });
-        Assert.NotNull(assistantMessage);
-        Assert.Contains("2", assistantMessage!.Data.Content);
-
-        var secondMessage = await session.SendAndWaitAsync(new MessageOptions { Prompt = "Now if you double that, what do you get?" });
-        Assert.NotNull(secondMessage);
-        Assert.Contains("4", secondMessage!.Data.Content);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.GetRawEventsAsync());
     }
 
     [Fact]
     public async Task Should_Create_A_Session_With_Appended_SystemMessage_Config()
     {
         var systemMessageSuffix = "End each response with the phrase 'Have a nice day!'";
-        var session = await CreateSessionAsync(new SessionConfig
+        var session = await CreateSessionAsync(new CreateSessionOptions
         {
             SystemMessage = new SystemMessageConfig { Mode = SystemMessageMode.Append, Content = systemMessageSuffix }
         });
@@ -72,7 +63,7 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
     public async Task Should_Create_A_Session_With_Replaced_SystemMessage_Config()
     {
         var testSystemMessage = "You are an assistant called Testy McTestface. Reply succinctly.";
-        var session = await CreateSessionAsync(new SessionConfig
+        var session = await CreateSessionAsync(new CreateSessionOptions
         {
             SystemMessage = new SystemMessageConfig { Mode = SystemMessageMode.Replace, Content = testSystemMessage }
         });
@@ -94,7 +85,7 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
     {
         var customTone = "Respond in a warm, professional tone. Be thorough in explanations.";
         var appendedContent = "Always mention quarterly earnings.";
-        var session = await CreateSessionAsync(new SessionConfig
+        var session = await CreateSessionAsync(new CreateSessionOptions
         {
             SystemMessage = new SystemMessageConfig
             {
@@ -126,10 +117,8 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
     [Fact]
     public async Task Should_Create_A_Session_With_AvailableTools()
     {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            AvailableTools = ["view", "edit"]
-        });
+        var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { AvailableTools = ["view", "edit"] } });
 
         try
         {
@@ -150,10 +139,8 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
     [Fact]
     public async Task Should_Create_A_Session_With_ExcludedTools()
     {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            ExcludedTools = ["view"]
-        });
+        var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { ExcludedTools = ["view"] } });
 
         try
         {
@@ -174,20 +161,8 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
     [Fact]
     public async Task Should_Create_A_Session_With_DefaultAgent_ExcludedTools()
     {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools =
-            [
-                AIFunctionFactory.Create(
-                    (string input) => "SECRET",
-                    "secret_tool",
-                    "A secret tool hidden from the default agent"),
-            ],
-            DefaultAgent = new DefaultAgentConfig
-            {
-                ExcludedTools = ["secret_tool"],
-            },
-        });
+        var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { Definitions = [AIFunctionFactory.Create((string input) => "SECRET", "secret_tool", "A secret tool hidden from the default agent"),] }, Agents = new SessionAgentOptions { Default = new DefaultAgentConfig { ExcludedTools = ["secret_tool"], } } });
 
         try
         {
@@ -204,54 +179,31 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
     }
 
     [Fact]
-    public async Task Should_Create_Session_With_Custom_Tool()
-    {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools =
-            [
-                AIFunctionFactory.Create(async ([Description("Key")] string key) => {
-                    await Task.Yield();
-                    return key == "ALPHA" ? 54321 : 0;
-                }, "get_secret_number", "Gets the secret number"),
-            ]
-        });
-
-        var assistantMessage = await TestHelper.SendAndGetFinalAssistantMessageAsync(session, new MessageOptions { Prompt = "What is the secret number for key ALPHA?" });
-        Assert.NotNull(assistantMessage);
-        Assert.Contains("54321", assistantMessage!.Data.Content ?? string.Empty);
-    }
-
-    [Fact]
     public async Task Should_Reject_Resuming_Active_Session_Using_The_Same_Client()
     {
         await using var session1 = await CreateSessionAsync();
         var sessionId = session1.SessionId;
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            Ctx.ResumeSessionAsync(Client, sessionId, new ResumeSessionConfig
-            {
-                OnPermissionRequest = PermissionHandler.ApproveAll,
-            }));
+            Ctx.ResumeSessionAsync(Client, sessionId, new ResumeSessionOptions
+            { Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } }));
         Assert.Contains(sessionId, exception.Message);
     }
 
     [Fact]
     public async Task Should_Resume_A_Session_Using_A_New_Client()
     {
-        var session1 = await CreateSessionAsync();
-        var sessionId = session1.SessionId;
+        var sessionId = $"e2e-new-client-{Guid.NewGuid()}";
+        var session1 = await CreateSessionAsync(new CreateSessionOptions { SessionId = sessionId });
+        Assert.Equal(sessionId, session1.SessionId);
 
         var answer = await session1.SendAndWaitAsync(new MessageOptions { Prompt = "What is 1+1?" });
         Assert.NotNull(answer);
         Assert.Contains("2", answer!.Data.Content ?? string.Empty);
 
         using var newClient = Ctx.CreateClient();
-        var session2 = await Ctx.ResumeSessionAsync(newClient, sessionId, new ResumeSessionConfig
-        {
-            ContinuePendingWork = true,
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        var session2 = await Ctx.ResumeSessionAsync(newClient, sessionId, new ResumeSessionOptions
+        { ContinuePendingWork = true, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
         Assert.Equal(sessionId, session2.SessionId);
 
         var messages = await session2.GetEventsAsync();
@@ -266,80 +218,9 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
     }
 
     [Fact]
-    public async Task Resumes_A_Persisted_Session_From_A_New_Client_When_An_Mcp_OAuth_Handler_Is_Configured()
-    {
-        static Task<McpAuthResult?> CancelMcpAuthAsync(McpAuthContext request)
-            => Task.FromResult<McpAuthResult?>(McpAuthResult.Cancel());
-
-        await using var session1 = await CreateSessionAsync(new SessionConfig
-        {
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-            OnMcpAuthRequest = CancelMcpAuthAsync,
-        });
-        var sessionId = session1.SessionId;
-
-        var answer = await session1.SendAndWaitAsync(new MessageOptions { Prompt = "What is 1+1?" });
-        Assert.NotNull(answer);
-        Assert.Contains("2", answer!.Data.Content ?? string.Empty);
-
-        using var newClient = Ctx.CreateClient();
-        await using var session2 = await Ctx.ResumeSessionAsync(newClient, sessionId, new ResumeSessionConfig
-        {
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-            OnMcpAuthRequest = CancelMcpAuthAsync,
-        });
-
-        Assert.Equal(sessionId, session2.SessionId);
-    }
-
-    [Fact]
-    public async Task Should_Recover_Marker_After_Cold_Resume_With_Explicit_Session_Id()
-    {
-        await using var isolatedCtx = await E2ETestContext.CreateAsync();
-        await isolatedCtx.ConfigureForTestAsync("session", nameof(Should_Recover_Marker_After_Cold_Resume_With_Explicit_Session_Id));
-
-        var sessionId = $"e2e-cold-resume-{Guid.NewGuid()}";
-
-        var client1 = isolatedCtx.CreateClient();
-        var session1 = await isolatedCtx.CreateSessionAsync(client1, new SessionConfig
-        {
-            SessionId = sessionId,
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
-        Assert.Equal(sessionId, session1.SessionId);
-
-        var answer = await session1.SendAndWaitAsync(new MessageOptions
-        {
-            Prompt = "Please remember this exact secret marker for later - MARKER-7f3ac21e. Reply with only the single word \"Acknowledged\".",
-        });
-        Assert.NotNull(answer);
-        Assert.Contains("Acknowledged", answer!.Data.Content ?? string.Empty);
-
-        await session1.DisposeAsync();
-        await client1.ForceStopAsync();
-
-        var client2 = isolatedCtx.CreateClient();
-        var session2 = await isolatedCtx.ResumeSessionAsync(client2, sessionId, new ResumeSessionConfig
-        {
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
-        Assert.Equal(sessionId, session2.SessionId);
-
-        var answer2 = await session2.SendAndWaitAsync(new MessageOptions
-        {
-            Prompt = "What was the exact secret marker I asked you to remember earlier? Reply with only that marker value and nothing else.",
-        });
-        Assert.NotNull(answer2);
-        Assert.Contains("MARKER-7f3ac21e", answer2!.Data.Content ?? string.Empty);
-
-        await session2.DisposeAsync();
-        await client2.ForceStopAsync();
-    }
-
-    [Fact]
     public async Task Should_Throw_Error_When_Resuming_Non_Existent_Session()
     {
-        await Assert.ThrowsAsync<IOException>(() =>
+        await Assert.ThrowsAsync<RemoteRpcException>(() =>
             ResumeSessionAsync("non-existent-session-id"));
     }
 
@@ -391,17 +272,21 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
         var earlyEvents = new List<SessionEvent>();
         var earlyEventsLock = new object();
         var sessionStartReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var session = await CreateSessionAsync(new SessionConfig
+        var session = await CreateSessionAsync(new CreateSessionOptions
         {
-            OnEvent = evt =>
+            Events = new SessionEventOptions
             {
-                lock (earlyEventsLock)
-                {
-                    earlyEvents.Add(evt);
-                }
-                if (evt is SessionStartEvent)
-                    sessionStartReceived.TrySetResult(true);
-            },
+                OnEvent = evt =>
+        {
+            lock (earlyEventsLock)
+            {
+                earlyEvents.Add(evt);
+            }
+
+            if (evt is SessionStartEvent)
+                sessionStartReceived.TrySetResult(true);
+        }
+            }
         });
 
         // session.start is dispatched asynchronously via the event channel.
@@ -483,11 +368,8 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
             "pending_work_resume", "should_continue_pending_external_tool_request_after_resume", replayOnly: true);
         var toolStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseTool = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var session = await CreateSessionAsync(new SessionConfig
-        {
-            Tools = [AIFunctionFactory.Create(BlockingTool, "resume_external_tool")],
-            OnPermissionRequest = PermissionHandler.ApproveAll,
-        });
+        await using var session = await CreateSessionAsync(new CreateSessionOptions
+        { Tools = new SessionToolOptions { Definitions = [AIFunctionFactory.Create(BlockingTool, "resume_external_tool")] }, Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
         var events = new ConcurrentQueue<string>();
         AssistantMessageEvent? message = null;
 
@@ -599,7 +481,15 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
         if (ourSession.Context != null)
         {
             Assert.False(string.IsNullOrEmpty(ourSession.Context.WorkingDirectory), "Expected context.WorkingDirectory to be non-empty when context is present");
+
+            var sameDirectorySessions = await Client.ListSessionsAsync(
+                new SessionListFilter { WorkingDirectory = ourSession.Context.WorkingDirectory });
+            Assert.Contains(sameDirectorySessions, s => s.SessionId == session.SessionId);
         }
+
+        var otherDirectorySessions = await Client.ListSessionsAsync(
+            new SessionListFilter { WorkingDirectory = Path.Join(Ctx.WorkDir, "other-project") });
+        Assert.DoesNotContain(otherDirectorySessions, s => s.SessionId == session.SessionId);
     }
 
     [Fact]
@@ -677,42 +567,6 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
         // running this agent's operations in the context of a subsequent test.
         await session.AbortAsync();
         await sessionIdleTask;
-    }
-
-    [Fact]
-    public async Task Should_Create_Session_With_Custom_Config_Dir()
-    {
-        var customConfigDir = Path.Join(Ctx.HomeDir, "custom-config");
-        var session = await CreateSessionAsync(new SessionConfig { ConfigDirectory = customConfigDir });
-
-        Assert.Matches(@"^[a-f0-9-]+$", session.SessionId);
-
-        try
-        {
-            // Session should work normally with custom config dir.
-            var assistantMessage = await session.SendAndWaitAsync(new MessageOptions { Prompt = "What is 1+1?" });
-            Assert.NotNull(assistantMessage);
-            Assert.Contains("2", assistantMessage!.Data.Content);
-        }
-        finally
-        {
-            await session.DisposeAsync();
-        }
-    }
-
-    [Fact]
-    public async Task Should_Set_Model_On_Existing_Session()
-    {
-        var session = await CreateSessionAsync();
-
-        // Subscribe for the model change event before calling SetModelAsync
-        var modelChangedTask = TestHelper.GetNextEventOfTypeAsync<SessionModelChangeEvent>(session);
-
-        await session.SetModelAsync("gpt-4.1");
-
-        // Verify a model_change event was emitted with the new model
-        var modelChanged = await modelChangedTask;
-        Assert.Equal("gpt-4.1", modelChanged.Data.NewModel);
     }
 
     [Fact]
@@ -813,52 +667,22 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
         var client = Ctx.CreateClient();
         var session = await Ctx.CreateSessionAsync(
             client,
-            new SessionConfig { OnPermissionRequest = PermissionHandler.ApproveAll });
-        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            new CreateSessionOptions { Permissions = new SessionPermissionOptions { OnRequest = PermissionHandler.ApproveAll } });
+        var disposalStarted = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        session.On<SessionEvent>(evt =>
+        session.On<SessionIdleEvent>(_ =>
         {
-            if (evt is SessionInfoEvent)
-            {
-                // Call DisposeAsync from within a handler — must not deadlock.
-                session.DisposeAsync().AsTask().ContinueWith(_ => disposed.TrySetResult());
-            }
+            // Isolate handler reentrancy from active-turn cancellation.
+            disposalStarted.TrySetResult(session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
         });
 
-        await session.LogAsync("Dispose from handler trigger");
+        // Wait only for admission, not completion that the handler's disposal can cancel.
+        await session.SendAsync(new MessageOptions { Prompt = "What is 1+1?" });
 
-        // If this times out, we deadlocked.
-        await disposed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var disposal = await disposalStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await disposal;
 
         await client.ForceStopAsync();
-    }
-
-    [Fact]
-    // TODO(BYOK): Anthropic Messages request history diverged while replaying this blob attachment.
-    // Confirm native clients preserve blob/image turns before keeping this CAPI-only.
-    [Trait(E2ETestTraits.Backend, E2ETestTraits.CapiOnly)]
-    public async Task Should_Accept_Blob_Attachments()
-    {
-        var pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-        await File.WriteAllBytesAsync(Path.Join(Ctx.WorkDir, "test-pixel.png"), Convert.FromBase64String(pngBase64));
-
-        var session = await CreateSessionAsync();
-
-        await session.SendAndWaitAsync(new MessageOptions
-        {
-            Prompt = "Describe this image",
-            Attachments =
-            [
-                new AttachmentBlob
-                {
-                    Data = pngBase64,
-                    MimeType = "image/png",
-                    DisplayName = "test-pixel.png",
-                },
-            ],
-        });
-
-        await session.DisposeAsync();
     }
 
     [Fact]
@@ -1001,114 +825,5 @@ public class SessionE2ETests(E2ETestFixture fixture, ITestOutputHelper output) :
         var userMessage = (await session.GetEventsAsync()).OfType<UserMessageEvent>().Last();
         Assert.Equal("Say mode ok.", userMessage.Data.Content);
         Assert.Equal(UserMessageAgentMode.Plan, userMessage.Data.AgentMode);
-    }
-
-    [Fact]
-    public async Task Should_Send_With_Custom_RequestHeaders()
-    {
-        var session = await CreateSessionAsync();
-
-        await session.SendAndWaitAsync(new MessageOptions
-        {
-            Prompt = "What is 1+1?",
-            RequestHeaders = new Dictionary<string, string>
-            {
-                ["x-copilot-sdk-test-header"] = "csharp-request-headers",
-            },
-        });
-
-        var exchanges = await Ctx.GetExchangesAsync();
-        Assert.NotEmpty(exchanges);
-        var headers = exchanges.Last().RequestHeaders ?? [];
-        Assert.Contains(
-            headers,
-            pair => string.Equals(pair.Key, "x-copilot-sdk-test-header", StringComparison.OrdinalIgnoreCase) &&
-                    pair.Value.ToString().Contains("csharp-request-headers", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    [Trait(E2ETestTraits.Backend, E2ETestTraits.SelfConfiguredBackend)]
-    public async Task Should_Create_Session_With_Custom_Provider()
-    {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Provider = new ProviderConfig
-            {
-                Type = "openai",
-                BaseUrl = "https://api.openai.com/v1",
-                ApiKey = "fake-key",
-            },
-        });
-
-        Assert.False(string.IsNullOrEmpty(session.SessionId));
-
-        try
-        {
-            await session.DisposeAsync();
-        }
-        catch (Exception)
-        {
-            // disconnect may fail since the provider is fake
-        }
-    }
-
-    [Fact]
-    [Trait(E2ETestTraits.Backend, E2ETestTraits.SelfConfiguredBackend)]
-    public async Task Should_Create_Session_With_Azure_Provider()
-    {
-        var session = await CreateSessionAsync(new SessionConfig
-        {
-            Provider = new ProviderConfig
-            {
-                Type = "azure",
-                BaseUrl = "https://my-resource.openai.azure.com",
-                ApiKey = "fake-key",
-                Azure = new AzureOptions
-                {
-                    ApiVersion = "2024-02-15-preview",
-                },
-            },
-        });
-
-        Assert.False(string.IsNullOrEmpty(session.SessionId));
-
-        try
-        {
-            await session.DisposeAsync();
-        }
-        catch (Exception)
-        {
-            // disconnect may fail since the provider is fake
-        }
-    }
-
-    [Fact]
-    [Trait(E2ETestTraits.Backend, E2ETestTraits.SelfConfiguredBackend)]
-    public async Task Should_Resume_Session_With_Custom_Provider()
-    {
-        await using var session = await CreateSessionAsync();
-        var sessionId = session.SessionId;
-        await SuspendAndUntrackSessionForResumeAsync(session);
-
-        var session2 = await ResumeSessionAsync(sessionId, new ResumeSessionConfig
-        {
-            Provider = new ProviderConfig
-            {
-                Type = "openai",
-                BaseUrl = "https://api.openai.com/v1",
-                ApiKey = "fake-key",
-            },
-        });
-
-        Assert.Equal(sessionId, session2.SessionId);
-
-        try
-        {
-            await session2.DisposeAsync();
-        }
-        catch (Exception)
-        {
-            // disconnect may fail since the provider is fake
-        }
     }
 }

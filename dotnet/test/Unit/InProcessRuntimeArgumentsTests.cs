@@ -5,7 +5,7 @@
 using System.Reflection;
 using Xunit;
 
-namespace GitHub.Copilot.Test.Unit;
+namespace Microsoft.Copilot.Test.Unit;
 
 public sealed class InProcessRuntimeArgumentsTests
 {
@@ -14,6 +14,7 @@ public sealed class InProcessRuntimeArgumentsTests
     {
         var options = new CopilotClientOptions
         {
+            Mode = CopilotClientMode.CodingAgent,
             InternalTestOptions = new InternalTestOptions
             {
                 CopilotApiUrl = "http://replay",
@@ -22,8 +23,8 @@ public sealed class InProcessRuntimeArgumentsTests
                 NoProxy = "",
                 CaCertificatePath = "/test/ca.pem",
             },
-            GitHubToken = "typed-token",
-            BaseDirectory = "typed-home",
+            GitHub = new ClientGitHubOptions { Token = "typed-token" },
+            Runtime = RuntimeConnection.ForDefault(baseDirectory: "typed-home")
         };
         var method = typeof(CopilotClient).GetMethod(
             "BuildInProcessRuntimeEnvironment", BindingFlags.Static | BindingFlags.NonPublic);
@@ -55,8 +56,9 @@ public sealed class InProcessRuntimeArgumentsTests
 
         var exception = Assert.Throws<ArgumentException>(() => new CopilotClient(new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForUri("localhost:8080"),
-            InternalTestOptions = new InternalTestOptions(),
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForTcp("localhost", 8080),
+            InternalTestOptions = new InternalTestOptions()
         }));
         Assert.Contains("requires a runtime owned by this client", exception.Message);
     }
@@ -64,35 +66,50 @@ public sealed class InProcessRuntimeArgumentsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void InProcess_Environment_Is_Rejected(bool empty)
+    public void InProcess_Telemetry_Configures_Only_The_Owned_Runtime(bool captureContent)
     {
-        var exception = Assert.Throws<ArgumentException>(() => new CopilotClient(new CopilotClientOptions
+        var before = Environment.GetEnvironmentVariables();
+        var options = new CopilotClientOptions
         {
-            Connection = RuntimeConnection.ForInProcess(),
-            Environment = empty ? [] : new Dictionary<string, string> { ["FOO"] = "bar" },
-        }));
-        Assert.Contains("CopilotClientOptions.Environment is not supported", exception.Message);
-    }
-
-    [Fact]
-    public void InProcess_Client_Working_Directory_Remains_Unsupported()
-    {
-        var exception = Assert.Throws<ArgumentException>(() => new CopilotClient(new CopilotClientOptions
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForInProcess(),
+            Observability = new ClientObservabilityOptions
+            {
+                Telemetry = new TelemetryConfig
+                {
+                    OtlpEndpoint = "http://collector:4318",
+                    OtlpProtocol = "http/protobuf",
+                    FilePath = "/telemetry.jsonl",
+                    ExporterType = "file",
+                    SourceName = "inprocess-sdk",
+                    CaptureContent = captureContent,
+                }
+            }
+        };
+        using var client = new CopilotClient(options);
+        var method = typeof(CopilotClient).GetMethod(
+            "BuildInProcessRuntimeEnvironment", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+        var environment = Assert.IsType<Dictionary<string, string>>(method!.Invoke(null, [options]));
+        var expected = new Dictionary<string, string>
         {
-            Connection = RuntimeConnection.ForInProcess(),
-            WorkingDirectory = ".",
-        }));
-        Assert.Contains("SessionConfig.WorkingDirectory", exception.Message);
-    }
-
-    [Fact]
-    public void InProcess_Telemetry_Remains_Unsupported()
-    {
-        var exception = Assert.Throws<ArgumentException>(() => new CopilotClient(new CopilotClientOptions
+            ["COPILOT_OTEL_ENABLED"] = "true",
+            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://collector:4318",
+            ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+            ["COPILOT_OTEL_FILE_EXPORTER_PATH"] = "/telemetry.jsonl",
+            ["COPILOT_OTEL_EXPORTER_TYPE"] = "file",
+            ["COPILOT_OTEL_SOURCE_NAME"] = "inprocess-sdk",
+            ["OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT"] = captureContent ? "SPAN_ONLY" : "NO_CONTENT",
+            ["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"] = captureContent ? "true" : "false",
+        };
+        foreach (var (key, value) in expected) Assert.Equal(value, environment[key]);
+        // The single-variable getter can report native empty values as missing on .NET Framework.
+        var after = Environment.GetEnvironmentVariables();
+        Assert.Equal(before.Count, after.Count);
+        foreach (System.Collections.DictionaryEntry entry in before)
         {
-            Connection = RuntimeConnection.ForInProcess(),
-            Telemetry = new TelemetryConfig(),
-        }));
-        Assert.Contains("CopilotClientOptions.Telemetry", exception.Message);
+            Assert.True(after.Contains(entry.Key), $"Environment variable '{entry.Key}' was removed.");
+            Assert.Equal(entry.Value, after[entry.Key]);
+        }
     }
 }

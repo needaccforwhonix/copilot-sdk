@@ -1,11 +1,55 @@
 package copilot
 
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
 	"testing"
 
-	"github.com/github/copilot-sdk/go/rpc"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
+
+func TestPersistedLocalModelOptionsPreserveOpaqueNumbers(t *testing.T) {
+	provider := `{"name":"local","type":"winml","baseUrl":"model.gguf","localModel":{"device":"gpu","seed":9007199254740993,"future":[null,true,-9007199254740995,1.234567890123456789]}}`
+	model := `{"id":"model","provider":"local","autoLocal":{"source":"azureml","revision":9007199254740993,"future":[null,true,-9007199254740995,1.234567890123456789]},"metadata":{"autoLocal":{"source":"azureml","revision":9007199254740993},"future":[null,true,-9007199254740995,1.234567890123456789]}}`
+	decode := func(data []byte) map[string]any {
+		t.Helper()
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		var value map[string]any
+		if err := decoder.Decode(&value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	for _, test := range []struct {
+		name  string
+		input string
+		value any
+		field string
+	}{
+		{"session provider", provider, &NamedProviderConfig{}, "localModel"},
+		{"session model", model, &ProviderModelConfig{}, "autoLocal"},
+		{"session model metadata", model, &ProviderModelConfig{}, "metadata"},
+		{"RPC provider", provider, &rpc.NamedProviderConfig{}, "localModel"},
+		{"RPC model", model, &rpc.ProviderModelConfig{}, "autoLocal"},
+		{"RPC model metadata", model, &rpc.ProviderModelConfig{}, "metadata"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := json.Unmarshal([]byte(test.input), test.value); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(test.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, got := decode([]byte(test.input))[test.field], decode(data)[test.field]
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s changed:\ngot: %#v\nwant: %#v\nwire: %s", test.field, got, want, data)
+			}
+		})
+	}
+}
 
 func TestMemoryConfiguration_Mode(t *testing.T) {
 	for _, test := range []struct {
@@ -49,34 +93,6 @@ func TestUserPromptTransformedHookOutput_PreservesEmptyReplacement(t *testing.T)
 	}
 }
 
-func TestProviderConfig_JSONIncludesHeaders(t *testing.T) {
-	config := ProviderConfig{
-		BaseURL: "https://example.com/provider",
-		Headers: map[string]string{"Authorization": "Bearer provider-token"},
-	}
-
-	data, err := json.Marshal(config)
-	if err != nil {
-		t.Fatalf("failed to marshal provider config: %v", err)
-	}
-
-	var decoded map[string]any
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		t.Fatalf("failed to unmarshal provider config: %v", err)
-	}
-
-	if decoded["baseUrl"] != "https://example.com/provider" {
-		t.Fatalf("expected baseUrl to round-trip, got %v", decoded["baseUrl"])
-	}
-	headers, ok := decoded["headers"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected headers object, got %T", decoded["headers"])
-	}
-	if headers["Authorization"] != "Bearer provider-token" {
-		t.Fatalf("expected Authorization header, got %v", headers["Authorization"])
-	}
-}
-
 func TestMCPHTTPServerConfig_JSONIncludesOAuthConfiguration(t *testing.T) {
 	grantType := rpc.MCPServerConfigHTTPOauthGrantTypeClientCredentials
 	config := MCPHTTPServerConfig{
@@ -115,6 +131,44 @@ func TestMCPHTTPServerConfig_JSONIncludesOAuthConfiguration(t *testing.T) {
 	}
 	if len(scopes) != 2 || scopes[0] != "mcp:read" || scopes[1] != "mcp:write" {
 		t.Errorf("expected OAuth scopes to round-trip, got %v", scopes)
+	}
+}
+
+func TestMCPServerConfigs_JSONIncludesDeferTools(t *testing.T) {
+	cases := map[string]any{
+		"stdio": MCPStdioServerConfig{Command: "node", DeferTools: ToolDeferNever},
+		"http":  MCPHTTPServerConfig{URL: "https://example.com/mcp", DeferTools: ToolDeferAuto},
+	}
+	expected := map[string]string{"stdio": "never", "http": "auto"}
+	for name, config := range cases {
+		data, err := json.Marshal(config)
+		if err != nil {
+			t.Fatalf("%s: failed to marshal: %v", name, err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("%s: failed to unmarshal: %v", name, err)
+		}
+		if decoded["deferTools"] != expected[name] {
+			t.Errorf("%s: expected deferTools %q, got %v", name, expected[name], decoded["deferTools"])
+		}
+	}
+
+	for name, config := range map[string]any{
+		"stdio": MCPStdioServerConfig{Command: "node"},
+		"http":  MCPHTTPServerConfig{URL: "https://example.com/mcp"},
+	} {
+		data, err := json.Marshal(config)
+		if err != nil {
+			t.Fatalf("%s: failed to marshal: %v", name, err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("%s: failed to unmarshal: %v", name, err)
+		}
+		if _, ok := decoded["deferTools"]; ok {
+			t.Errorf("%s: expected deferTools to be omitted, got %v", name, decoded["deferTools"])
+		}
 	}
 }
 

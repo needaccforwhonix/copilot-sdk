@@ -16,7 +16,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 
-namespace GitHub.Copilot;
+namespace Microsoft.Copilot;
 
 /// <summary>
 /// Provides the base class from which all session events derive.
@@ -65,6 +65,10 @@ namespace GitHub.Copilot;
 [JsonDerivedType(typeof(HookProgressEvent), "hook.progress")]
 [JsonDerivedType(typeof(HookStartEvent), "hook.start")]
 [JsonDerivedType(typeof(HumanResponseRecordedEvent), "human_response.recorded")]
+[JsonDerivedType(typeof(IdeAddFileReferenceEvent), "ide.add_file_reference")]
+[JsonDerivedType(typeof(IdeConnectionChangedEvent), "ide.connection_changed")]
+[JsonDerivedType(typeof(IdeElicitationCompleteEvent), "ide.elicitation_complete")]
+[JsonDerivedType(typeof(IdeSelectionChangedEvent), "ide.selection_changed")]
 [JsonDerivedType(typeof(InstructionUpdateEvent), "instruction.update")]
 [JsonDerivedType(typeof(McpAppToolCallCompleteEvent), "mcp_app.tool_call_complete")]
 [JsonDerivedType(typeof(McpHeadersRefreshCompletedEvent), "mcp.headers_refresh_completed")]
@@ -109,6 +113,7 @@ namespace GitHub.Copilot;
 [JsonDerivedType(typeof(SessionCanvasUnavailableEvent), "session.canvas.unavailable")]
 [JsonDerivedType(typeof(SessionCompactionCompleteEvent), "session.compaction_complete")]
 [JsonDerivedType(typeof(SessionCompactionStartEvent), "session.compaction_start")]
+[JsonDerivedType(typeof(SessionCompactionSummarizedEvent), "session.compaction_summarized")]
 [JsonDerivedType(typeof(SessionCompletionReceiptEvent), "session.completion_receipt")]
 [JsonDerivedType(typeof(SessionContextChangedEvent), "session.context_changed")]
 [JsonDerivedType(typeof(SessionContextClearedEvent), "session.context_cleared")]
@@ -117,6 +122,7 @@ namespace GitHub.Copilot;
 [JsonDerivedType(typeof(SessionErrorEvent), "session.error")]
 [JsonDerivedType(typeof(SessionExtensionsLoadedEvent), "session.extensions_loaded")]
 [JsonDerivedType(typeof(SessionExtensionsAttachmentsPushedEvent), "session.extensions.attachments_pushed")]
+[JsonDerivedType(typeof(SessionFeedbackNudgeEvent), "session.feedback_nudge")]
 [JsonDerivedType(typeof(SessionFusionCompletedEvent), "session.fusion_completed")]
 [JsonDerivedType(typeof(SessionFusionResolvedEvent), "session.fusion_resolved")]
 [JsonDerivedType(typeof(SessionFusionRouteFailedEvent), "session.fusion_route_failed")]
@@ -144,9 +150,11 @@ namespace GitHub.Copilot;
 [JsonDerivedType(typeof(SessionQuotaObservationEvent), "session.quota_observation")]
 [JsonDerivedType(typeof(SessionRemoteSteerableChangedEvent), "session.remote_steerable_changed")]
 [JsonDerivedType(typeof(SessionResumeEvent), "session.resume")]
+[JsonDerivedType(typeof(SessionSandboxStateChangedEvent), "session.sandbox_state_changed")]
 [JsonDerivedType(typeof(SessionScheduleCancelledEvent), "session.schedule_cancelled")]
 [JsonDerivedType(typeof(SessionScheduleCreatedEvent), "session.schedule_created")]
 [JsonDerivedType(typeof(SessionScheduleRearmedEvent), "session.schedule_rearmed")]
+[JsonDerivedType(typeof(SessionSensitivityLabelObservationEvent), "session.sensitivity_label_observation")]
 [JsonDerivedType(typeof(SessionSessionLimitsChangedEvent), "session.session_limits_changed")]
 [JsonDerivedType(typeof(SessionShutdownEvent), "session.shutdown")]
 [JsonDerivedType(typeof(SessionSkillsLoadedEvent), "session.skills_loaded")]
@@ -175,7 +183,6 @@ namespace GitHub.Copilot;
 [JsonDerivedType(typeof(SystemNotificationEvent), "system.notification")]
 [JsonDerivedType(typeof(ToolSearchActivatedEvent), "tool_search.activated")]
 [JsonDerivedType(typeof(ToolExecutionCompleteEvent), "tool.execution_complete")]
-[JsonDerivedType(typeof(ToolExecutionPartialResultEvent), "tool.execution_partial_result")]
 [JsonDerivedType(typeof(ToolExecutionProgressEvent), "tool.execution_progress")]
 [JsonDerivedType(typeof(ToolExecutionStartEvent), "tool.execution_start")]
 [JsonDerivedType(typeof(ToolShellOutputEvent), "tool.shell_output")]
@@ -208,7 +215,13 @@ public partial class SessionEvent
     [JsonPropertyName("id")]
     public Guid Id { get; set; }
 
+    /// <summary>ISO 8601 time the event happened, when it was recorded elsewhere and copied into this session later, such as a sub-agent's event forwarded to its parent. The envelope `timestamp` is when this copy was recorded.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("occurredAt")]
+    public DateTimeOffset? OccurredAt { get; set; }
+
     /// <summary>ID of the chronologically preceding event in the session, forming a linked chain. Null for the first event.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("parentId")]
     public Guid? ParentId { get; set; }
 
@@ -412,6 +425,8 @@ internal sealed partial class SessionEventJsonConverter : JsonConverter<SessionE
                     return SessionEventsJsonContext.Default.ElicitationCompletedEvent;
                 if (type.SequenceEqual("elicitation.requested"u8))
                     return SessionEventsJsonContext.Default.ElicitationRequestedEvent;
+                if (type.SequenceEqual("ide.selection_changed"u8))
+                    return SessionEventsJsonContext.Default.IdeSelectionChangedEvent;
                 if (type.SequenceEqual("session.canvas.closed"u8))
                     return SessionEventsJsonContext.Default.SessionCanvasClosedEvent;
                 if (type.SequenceEqual("session.canvas.opened"u8))
@@ -430,10 +445,16 @@ internal sealed partial class SessionEventJsonConverter : JsonConverter<SessionE
                     return SessionEventsJsonContext.Default.ToolSearchActivatedEvent;
                 break;
             case 22:
+                if (type.SequenceEqual("ide.add_file_reference"u8))
+                    return SessionEventsJsonContext.Default.IdeAddFileReferenceEvent;
+                if (type.SequenceEqual("ide.connection_changed"u8))
+                    return SessionEventsJsonContext.Default.IdeConnectionChangedEvent;
                 if (type.SequenceEqual("mcp.tools.list_changed"u8))
                     return SessionEventsJsonContext.Default.McpToolsListChangedEvent;
                 if (type.SequenceEqual("session.canvas.removed"u8))
                     return SessionEventsJsonContext.Default.SessionCanvasRemovedEvent;
+                if (type.SequenceEqual("session.feedback_nudge"u8))
+                    return SessionEventsJsonContext.Default.SessionFeedbackNudgeEvent;
                 if (type.SequenceEqual("session.indexed_search"u8))
                     return SessionEventsJsonContext.Default.SessionIndexedSearchEvent;
                 break;
@@ -472,6 +493,8 @@ internal sealed partial class SessionEventJsonConverter : JsonConverter<SessionE
                     return SessionEventsJsonContext.Default.ExitPlanModeCompletedEvent;
                 if (type.SequenceEqual("exit_plan_mode.requested"u8))
                     return SessionEventsJsonContext.Default.ExitPlanModeRequestedEvent;
+                if (type.SequenceEqual("ide.elicitation_complete"u8))
+                    return SessionEventsJsonContext.Default.IdeElicitationCompleteEvent;
                 if (type.SequenceEqual("mcp.prompts.list_changed"u8))
                     return SessionEventsJsonContext.Default.McpPromptsListChangedEvent;
                 if (type.SequenceEqual("session.compaction_start"u8))
@@ -558,12 +581,14 @@ internal sealed partial class SessionEventJsonConverter : JsonConverter<SessionE
                     return SessionEventsJsonContext.Default.AssistantFusionPhaseFailedEvent;
                 if (type.SequenceEqual("mcp.headers_refresh_completed"u8))
                     return SessionEventsJsonContext.Default.McpHeadersRefreshCompletedEvent;
+                if (type.SequenceEqual("session.compaction_summarized"u8))
+                    return SessionEventsJsonContext.Default.SessionCompactionSummarizedEvent;
                 if (type.SequenceEqual("session.custom_agents_updated"u8))
                     return SessionEventsJsonContext.Default.SessionCustomAgentsUpdatedEvent;
                 if (type.SequenceEqual("session.mode_notice_delivered"u8))
                     return SessionEventsJsonContext.Default.SessionModeNoticeDeliveredEvent;
-                if (type.SequenceEqual("tool.execution_partial_result"u8))
-                    return SessionEventsJsonContext.Default.ToolExecutionPartialResultEvent;
+                if (type.SequenceEqual("session.sandbox_state_changed"u8))
+                    return SessionEventsJsonContext.Default.SessionSandboxStateChangedEvent;
                 break;
             case 30:
                 if (type.SequenceEqual("assistant.fusion_phase_started"u8))
@@ -632,6 +657,8 @@ internal sealed partial class SessionEventJsonConverter : JsonConverter<SessionE
             case 37:
                 if (type.SequenceEqual("session.extensions.attachments_pushed"u8))
                     return SessionEventsJsonContext.Default.SessionExtensionsAttachmentsPushedEvent;
+                if (type.SequenceEqual("session.sensitivity_label_observation"u8))
+                    return SessionEventsJsonContext.Default.SessionSensitivityLabelObservationEvent;
                 break;
             case 39:
                 if (type.SequenceEqual("permission.messageAuthorizationDegraded"u8))
@@ -756,7 +783,13 @@ internal sealed class SessionEventEnvelope
     [JsonPropertyName("id")]
     public Guid Id { get; set; }
 
+    /// <summary>ISO 8601 time the event happened, when it was recorded elsewhere and copied into this session later, such as a sub-agent's event forwarded to its parent. The envelope `timestamp` is when this copy was recorded.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("occurredAt")]
+    public DateTimeOffset? OccurredAt { get; set; }
+
     /// <summary>ID of the chronologically preceding event in the session, forming a linked chain. Null for the first event.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("parentId")]
     public Guid? ParentId { get; set; }
 
@@ -764,15 +797,85 @@ internal sealed class SessionEventEnvelope
     [JsonPropertyName("timestamp")]
     public DateTimeOffset Timestamp { get; set; }
 
+    [JsonExtensionData]
+    public IDictionary<string, JsonElement>? AdditionalProperties { get; set; }
+
     internal SessionEvent ToSessionEvent() => new()
     {
         AgentId = AgentId,
         Checkpoint = Checkpoint,
         Ephemeral = Ephemeral,
         Id = Id,
+        OccurredAt = OccurredAt,
         ParentId = ParentId,
         Timestamp = Timestamp,
+        AdditionalProperties = AdditionalProperties,
     };
+}
+
+/// <summary>Read-only sandbox state after a live session policy transition.</summary>
+/// <remarks>Represents the <c>session.sandbox_state_changed</c> event.</remarks>
+public sealed partial class SessionSandboxStateChangedEvent : SessionEvent
+{
+    /// <inheritdoc />
+    [JsonIgnore]
+    public override string Type => "session.sandbox_state_changed";
+
+    /// <summary>The <c>session.sandbox_state_changed</c> event payload.</summary>
+    [JsonPropertyName("data")]
+    public required SessionSandboxStateChangedData Data { get; set; }
+}
+
+/// <summary>Live IDE state. This state never restores a connection from session history.</summary>
+/// <remarks>Represents the <c>ide.connection_changed</c> event.</remarks>
+public sealed partial class IdeConnectionChangedEvent : SessionEvent
+{
+    /// <inheritdoc />
+    [JsonIgnore]
+    public override string Type => "ide.connection_changed";
+
+    /// <summary>The <c>ide.connection_changed</c> event payload.</summary>
+    [JsonPropertyName("data")]
+    public required IdeConnectionChangedData Data { get; set; }
+}
+
+/// <summary>A validated selection from the live IDE, or an explicit clear.</summary>
+/// <remarks>Represents the <c>ide.selection_changed</c> event.</remarks>
+public sealed partial class IdeSelectionChangedEvent : SessionEvent
+{
+    /// <inheritdoc />
+    [JsonIgnore]
+    public override string Type => "ide.selection_changed";
+
+    /// <summary>The <c>ide.selection_changed</c> event payload.</summary>
+    [JsonPropertyName("data")]
+    public required IdeSelectionChangedData Data { get; set; }
+}
+
+/// <summary>An IDE request to attach a file or selection to the composer.</summary>
+/// <remarks>Represents the <c>ide.add_file_reference</c> event.</remarks>
+public sealed partial class IdeAddFileReferenceEvent : SessionEvent
+{
+    /// <inheritdoc />
+    [JsonIgnore]
+    public override string Type => "ide.add_file_reference";
+
+    /// <summary>The <c>ide.add_file_reference</c> event payload.</summary>
+    [JsonPropertyName("data")]
+    public required IdeAddFileReferenceData Data { get; set; }
+}
+
+/// <summary>An IDE elicitation completion notification.</summary>
+/// <remarks>Represents the <c>ide.elicitation_complete</c> event.</remarks>
+public sealed partial class IdeElicitationCompleteEvent : SessionEvent
+{
+    /// <inheritdoc />
+    [JsonIgnore]
+    public override string Type => "ide.elicitation_complete";
+
+    /// <summary>The <c>ide.elicitation_complete</c> event payload.</summary>
+    [JsonPropertyName("data")]
+    public required IdeElicitationCompleteData Data { get; set; }
 }
 
 /// <summary>Links a standalone replay head to its complete preceding numbered journal archive.</summary>
@@ -827,7 +930,7 @@ public sealed partial class SessionRemoteSteerableChangedEvent : SessionEvent
     public required SessionRemoteSteerableChangedData Data { get; set; }
 }
 
-/// <summary>Error details for timeline display including message and optional diagnostic information.</summary>
+/// <summary>Session error details for timeline display. Request-correlated completion RPC failures carry the terminal error's same fields in their error data, with stack and completionEventId. errorCode is an optional runtime or Copilot API classification, not a closed enum; clients must tolerate unknown values. CAPI HTTP 429 normalizes missing or unknown codes to rate_limited, while HTTP 402 forwards upstream codes or omits an absent code. Direct BYOK provider codes use the separate providerErrorCode field. A code alone does not define remediation or retry policy.</summary>
 /// <remarks>Represents the <c>session.error</c> event.</remarks>
 public sealed partial class SessionErrorEvent : SessionEvent
 {
@@ -998,7 +1101,7 @@ public sealed partial class SessionModelDeselectedEvent : SessionEvent
 
 /// <summary>Live-only Auto preference recommendation from Copilot API after a successful Auto model call.</summary>
 /// <remarks>Represents the <c>session.auto_tier_recommendation</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionAutoTierRecommendationEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1008,6 +1111,20 @@ public sealed partial class SessionAutoTierRecommendationEvent : SessionEvent
     /// <summary>The <c>session.auto_tier_recommendation</c> event payload.</summary>
     [JsonPropertyName("data")]
     public required SessionAutoTierRecommendationData Data { get; set; }
+}
+
+/// <summary>Live-only suggestion that the host invite the user to share the session as feedback, emitted at most once per session when online-eval signals show the user is clearly frustrated. The runtime also caps it per user across sessions and hosts (once every 30 days, 7 for staff), so hosts can show it as received.</summary>
+/// <remarks>Represents the <c>session.feedback_nudge</c> event.</remarks>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+public sealed partial class SessionFeedbackNudgeEvent : SessionEvent
+{
+    /// <inheritdoc />
+    [JsonIgnore]
+    public override string Type => "session.feedback_nudge";
+
+    /// <summary>The <c>session.feedback_nudge</c> event payload.</summary>
+    [JsonPropertyName("data")]
+    public required SessionFeedbackNudgeData Data { get; set; }
 }
 
 /// <summary>A transient Auto preference failure emitted when the runtime cannot mint or accept a usable model and token pair. The previously effective preference remains active, so SDK clients can surface a non-blocking failure without changing their committed-tier state. This event is ephemeral and is not persisted or replayed on resume.</summary>
@@ -1064,7 +1181,7 @@ public sealed partial class SessionSessionLimitsChangedEvent : SessionEvent
 
 /// <summary>Permission-mode transition details.</summary>
 /// <remarks>Represents the <c>session.permissions_changed</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionPermissionsChangedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1182,7 +1299,7 @@ public sealed partial class SessionUsageCheckpointEvent : SessionEvent
 
 /// <summary>A provider-owned quota observation, distinct from per-call usage and charge accounting.</summary>
 /// <remarks>Represents the <c>session.quota_observation</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionQuotaObservationEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1192,6 +1309,20 @@ public sealed partial class SessionQuotaObservationEvent : SessionEvent
     /// <summary>The <c>session.quota_observation</c> event payload.</summary>
     [JsonPropertyName("data")]
     public required SessionQuotaObservationData Data { get; set; }
+}
+
+/// <summary>A provider-reported sensitivity label observation for one model request. Each observation describes only its own request; it neither sets nor clears a session-level label.</summary>
+/// <remarks>Represents the <c>session.sensitivity_label_observation</c> event.</remarks>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+public sealed partial class SessionSensitivityLabelObservationEvent : SessionEvent
+{
+    /// <inheritdoc />
+    [JsonIgnore]
+    public override string Type => "session.sensitivity_label_observation";
+
+    /// <summary>The <c>session.sensitivity_label_observation</c> event payload.</summary>
+    [JsonPropertyName("data")]
+    public required SessionSensitivityLabelObservationData Data { get; set; }
 }
 
 /// <summary>Working directory and git context at session start.</summary>
@@ -1220,7 +1351,7 @@ public sealed partial class SessionUsageInfoEvent : SessionEvent
     public required SessionUsageInfoData Data { get; set; }
 }
 
-/// <summary>Context-cleared details emitted when the host clears the conversation (the session.history.clearContext RPC / Session.clearContextMessages).</summary>
+/// <summary>Context-cleared details emitted when the conversation is cleared (the session.history.clearContext RPC, or the runtime starting a fresh context window).</summary>
 /// <remarks>Represents the <c>session.context_cleared</c> event.</remarks>
 public sealed partial class SessionContextClearedEvent : SessionEvent
 {
@@ -1244,6 +1375,19 @@ public sealed partial class SessionCompactionStartEvent : SessionEvent
     /// <summary>The <c>session.compaction_start</c> event payload.</summary>
     [JsonPropertyName("data")]
     public required SessionCompactionStartData Data { get; set; }
+}
+
+/// <summary>A background compaction's summarizer settled; its summary is not applied to the conversation yet. The matching session.compaction_complete follows once it is applied (or discarded) and remains authoritative.</summary>
+/// <remarks>Represents the <c>session.compaction_summarized</c> event.</remarks>
+public sealed partial class SessionCompactionSummarizedEvent : SessionEvent
+{
+    /// <inheritdoc />
+    [JsonIgnore]
+    public override string Type => "session.compaction_summarized";
+
+    /// <summary>The <c>session.compaction_summarized</c> event payload.</summary>
+    [JsonPropertyName("data")]
+    public required SessionCompactionSummarizedData Data { get; set; }
 }
 
 /// <summary>Conversation compaction results including success status, metrics, and optional error details.</summary>
@@ -1274,7 +1418,7 @@ public sealed partial class SessionTaskCompleteEvent : SessionEvent
 
 /// <summary>Behavior-neutral record of structured runtime facts present when an agent completion decision is accepted.</summary>
 /// <remarks>Represents the <c>session.completion_receipt</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCompletionReceiptEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1288,7 +1432,7 @@ public sealed partial class SessionCompletionReceiptEvent : SessionEvent
 
 /// <summary>Experimental transient signal that HydraFusion routing has started for an eligible turn.</summary>
 /// <remarks>Represents the <c>session.fusion_route_started</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionFusionRouteStartedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1302,7 +1446,7 @@ public sealed partial class SessionFusionRouteStartedEvent : SessionEvent
 
 /// <summary>Experimental durable HydraFusion routing failure and the deterministic concrete fallback selected for the turn.</summary>
 /// <remarks>Represents the <c>session.fusion_route_failed</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionFusionRouteFailedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1314,9 +1458,9 @@ public sealed partial class SessionFusionRouteFailedEvent : SessionEvent
     public required SessionFusionRouteFailedData Data { get; set; }
 }
 
-/// <summary>Experimental durable validated HydraFusion route and turn policy.</summary>
+/// <summary>Experimental durable validated HydraFusion route and turn policy. An empty phase plan with pattern single runs an ordinary streaming turn, without phase or commit events.</summary>
 /// <remarks>Represents the <c>session.fusion_resolved</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionFusionResolvedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1328,9 +1472,9 @@ public sealed partial class SessionFusionResolvedEvent : SessionEvent
     public required SessionFusionResolvedData Data { get; set; }
 }
 
-/// <summary>Experimental durable aggregate outcome of a HydraFusion turn.</summary>
+/// <summary>Experimental durable aggregate outcome of a HydraFusion turn. Phase-free Single reports completed, failed, or cancelled; staged patterns emit this event only on successful or degraded completion.</summary>
 /// <remarks>Represents the <c>session.fusion_completed</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionFusionCompletedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1435,7 +1579,7 @@ public sealed partial class AssistantIntentEvent : SessionEvent
 
 /// <summary>Experimental transient HydraFusion phase/model/role signal.</summary>
 /// <remarks>Represents the <c>assistant.fusion_phase_started</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantFusionPhaseStartedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1449,7 +1593,7 @@ public sealed partial class AssistantFusionPhaseStartedEvent : SessionEvent
 
 /// <summary>Experimental content-safe activity signal for a running HydraFusion phase.</summary>
 /// <remarks>Represents the <c>assistant.fusion_phase_activity</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantFusionPhaseActivityEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1463,7 +1607,7 @@ public sealed partial class AssistantFusionPhaseActivityEvent : SessionEvent
 
 /// <summary>Experimental durable HydraFusion phase output and lossless replay checkpoint.</summary>
 /// <remarks>Represents the <c>assistant.fusion_phase_completed</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantFusionPhaseCompletedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1477,7 +1621,7 @@ public sealed partial class AssistantFusionPhaseCompletedEvent : SessionEvent
 
 /// <summary>Experimental durable typed HydraFusion phase failure and degradation transition.</summary>
 /// <remarks>Represents the <c>assistant.fusion_phase_failed</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantFusionPhaseFailedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1736,25 +1880,6 @@ public sealed partial class ToolExecutionStartEvent : SessionEvent
     public required ToolExecutionStartData Data { get; set; }
 }
 
-/// <summary>Deprecated merged replacement snapshot of shell output. Use tool.shell_output for append-only, stream-tagged output instead.</summary>
-/// <remarks>Represents the <c>tool.execution_partial_result</c> event.</remarks>
-[EditorBrowsable(EditorBrowsableState.Never)]
-#if NET5_0_OR_GREATER
-[Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "GHCP001")]
-#else
-[Obsolete("This member is deprecated and will be removed in a future version.")]
-#endif
-public sealed partial class ToolExecutionPartialResultEvent : SessionEvent
-{
-    /// <inheritdoc />
-    [JsonIgnore]
-    public override string Type => "tool.execution_partial_result";
-
-    /// <summary>The <c>tool.execution_partial_result</c> event payload.</summary>
-    [JsonPropertyName("data")]
-    public required ToolExecutionPartialResultData Data { get; set; }
-}
-
 /// <summary>Live, append-only shell output. Not persisted or replayed to late subscribers. Text is decoded and redacted per chunk; chunks need not contain complete lines.</summary>
 /// <remarks>Represents the <c>tool.shell_output</c> event.</remarks>
 public sealed partial class ToolShellOutputEvent : SessionEvent
@@ -1822,7 +1947,7 @@ public sealed partial class SkillInvokedEvent : SessionEvent
 
 /// <summary>Internal durable skill invocation receipt whose content resolves from an earlier inline skill event in the same session.</summary>
 /// <remarks>Represents the <c>skill.invoked_ref</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SkillInvokedRefEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1836,7 +1961,7 @@ public sealed partial class SkillInvokedRefEvent : SessionEvent
 
 /// <summary>Exact skill context delivered to the model during a tool phase. This is not a user submission or another skill invocation.</summary>
 /// <remarks>Represents the <c>skill.context_delivered</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SkillContextDeliveredEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1850,7 +1975,7 @@ public sealed partial class SkillContextDeliveredEvent : SessionEvent
 
 /// <summary>Internal durable receipt that reconstructs exact model-visible skill context from earlier session content.</summary>
 /// <remarks>Represents the <c>skill.context_delivered_ref</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SkillContextDeliveredRefEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -1994,7 +2119,7 @@ public sealed partial class HookProgressEvent : SessionEvent
 
 /// <summary>Canonical bytes for a content-addressed binary asset shared by reference across events.</summary>
 /// <remarks>Represents the <c>session.binary_asset</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionBinaryAssetEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2073,7 +2198,7 @@ public sealed partial class PermissionCompletedEvent : SessionEvent
 
 /// <summary>Historical decode-only receipt from the retired Assisted Permissions authorization extractor. Current runtimes ignore it for permission decisions.</summary>
 /// <remarks>Represents the <c>permission.carriedForward</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionCarriedForwardEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2087,7 +2212,7 @@ public sealed partial class PermissionCarriedForwardEvent : SessionEvent
 
 /// <summary>Historical decode-only claim from the retired Assisted Permissions authorization extractor. Current runtimes preserve the payload but do not establish authority from it.</summary>
 /// <remarks>Represents the <c>permission.messageAuthorization</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionMessageAuthorizationEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2101,7 +2226,7 @@ public sealed partial class PermissionMessageAuthorizationEvent : SessionEvent
 
 /// <summary>Historical decode-only extractor progress marker. Current runtimes do not run or resume extraction from it.</summary>
 /// <remarks>Represents the <c>permission.messageAuthorizationRead</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionMessageAuthorizationReadEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2115,7 +2240,7 @@ public sealed partial class PermissionMessageAuthorizationReadEvent : SessionEve
 
 /// <summary>Historical decode-only degradation marker from the retired extractor. Current runtimes ignore it for permission decisions.</summary>
 /// <remarks>Represents the <c>permission.messageAuthorizationDegraded</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionMessageAuthorizationDegradedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2129,7 +2254,7 @@ public sealed partial class PermissionMessageAuthorizationDegradedEvent : Sessio
 
 /// <summary>Historical decode-only contextual-assent marker. Current runtimes do not project it into the conversation or permission flow.</summary>
 /// <remarks>Represents the <c>permission.assentDetected</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionAssentDetectedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2143,7 +2268,7 @@ public sealed partial class PermissionAssentDetectedEvent : SessionEvent
 
 /// <summary>Historical decode-only contextual authorization claim. Current runtimes preserve the payload but do not establish authority from it.</summary>
 /// <remarks>Represents the <c>permission.contextualAuthorization</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionContextualAuthorizationEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2313,7 +2438,7 @@ public sealed partial class SessionCustomNotificationEvent : SessionEvent
 
 /// <summary>Ordered output and terminal state for a transient query that does not modify conversation history.</summary>
 /// <remarks>Represents the <c>ui.ephemeral_query</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class UiEphemeralQueryEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2481,9 +2606,9 @@ public sealed partial class SessionLimitsExhaustedCompletedEvent : SessionEvent
     public required SessionLimitsExhaustedCompletedData Data { get; set; }
 }
 
-/// <summary>Auto Intent resolution: the concrete model an auto-mode session settled on, and why. Published when Auto settles on a model that differs from the one it last published in the current Auto selection, so a routing check that keeps the same model does not repeat it; selecting a model, switching Auto tiers, or returning to Auto starts a new selection. Lets SDK clients render the chosen model and the full reason it was picked. The core selection fields (chosenModel/reasoningBucket/categoryScores) are stable; the routing-analytics fields (predictedLabel/confidence/candidateModels) mirror the upstream intent service and may evolve, hence the event's experimental stability.</summary>
+/// <summary>Auto or Fusion Single resolution: the concrete model the session settled on, with an optional explanation. Published when routing selects a model that differs from the one last published in the current selection; selecting a model, switching Auto tiers, or returning to Auto starts a new selection. Does not change the user's selected model or tier. Lets SDK clients render the chosen model and its selection notice. The core selection fields (chosenModel/reasoningBucket/categoryScores) are stable; the routing-analytics fields (predictedLabel/confidence/candidateModels) mirror the upstream intent service and may evolve, hence the event's experimental stability.</summary>
 /// <remarks>Represents the <c>session.auto_mode_resolved</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionAutoModeResolvedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2497,7 +2622,7 @@ public sealed partial class SessionAutoModeResolvedEvent : SessionEvent
 
 /// <summary>Experimental transient presentation-neutral progress for organization-required plugin preparation. Clients should localize the phase copy and display plugin specs without translating them.</summary>
 /// <remarks>Represents the <c>session.managed_plugin_progress</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionManagedPluginProgressEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2511,7 +2636,7 @@ public sealed partial class SessionManagedPluginProgressEvent : SessionEvent
 
 /// <summary>Effective enterprise managed settings and contributing channels. Session events report applied policy; sessionless resolve reports an account/device snapshot, and compose reports a non-applying preview of candidate documents. Device values take precedence over server values, then the policy helper, per ordinary key, while permissions compose restrictively. Session-local SDK-client policy is included only in session results. Marked experimental while the managed-settings surface stabilizes.</summary>
 /// <remarks>Represents the <c>session.managed_settings_resolved</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionManagedSettingsResolvedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2525,7 +2650,7 @@ public sealed partial class SessionManagedSettingsResolvedEvent : SessionEvent
 
 /// <summary>Runtime enforcement of enterprise managed settings: fires when the session blocks or caps a runtime action because enterprise policy governs it, so SDK clients can explain *why* an action was governed. Unlike `session.managed_settings_resolved` (which reports *what* is managed), this reports a concrete governed action — e.g. a user or host tried to turn on bypass permissions or Assisted Permissions while the corresponding policy disables it. Emitted live (not persisted to the session event log) on user/host-initiated attempts only, never for silent policy application. Marked experimental while the managed-settings surface stabilizes.</summary>
 /// <remarks>Represents the <c>session.managed_settings_enforced</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionManagedSettingsEnforcedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2630,7 +2755,7 @@ public sealed partial class SessionBackgroundTasksChangedEvent : SessionEvent
 
 /// <summary>Ephemeral invalidation signal for a changed workflow run.</summary>
 /// <remarks>Represents the <c>workflow.run_updated</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class WorkflowRunUpdatedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2644,7 +2769,7 @@ public sealed partial class WorkflowRunUpdatedEvent : SessionEvent
 
 /// <summary>Ephemeral signal that a workflow run attempt began executing.</summary>
 /// <remarks>Represents the <c>workflow.run_started</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class WorkflowRunStartedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2658,7 +2783,7 @@ public sealed partial class WorkflowRunStartedEvent : SessionEvent
 
 /// <summary>Ephemeral signal that a workflow run reached a terminal status.</summary>
 /// <remarks>Represents the <c>workflow.run_settled</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class WorkflowRunSettledEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2815,7 +2940,7 @@ public sealed partial class SessionExtensionsLoadedEvent : SessionEvent
 
 /// <summary>Payload of `session.canvas.opened` with canvas instance and provider IDs plus optional icon, title, status, URL, and input.</summary>
 /// <remarks>Represents the <c>session.canvas.opened</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasOpenedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2829,7 +2954,7 @@ public sealed partial class SessionCanvasOpenedEvent : SessionEvent
 
 /// <summary>Payload of `session.canvas.registry_changed` listing the canvas declarations currently available.</summary>
 /// <remarks>Represents the <c>session.canvas.registry_changed</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasRegistryChangedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2843,7 +2968,7 @@ public sealed partial class SessionCanvasRegistryChangedEvent : SessionEvent
 
 /// <summary>Payload of `session.canvas.closed` with the closed canvas instance ID, provider ID, and canvas ID.</summary>
 /// <remarks>Represents the <c>session.canvas.closed</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasClosedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2857,7 +2982,7 @@ public sealed partial class SessionCanvasClosedEvent : SessionEvent
 
 /// <summary>Transient signal that an open canvas instance's provider has dropped (for example the extension is reloading mid-session). The host should keep the panel mounted and surface a reconnecting affordance rather than tearing it down; a subsequent `session.canvas.opened` for the same instanceId clears the affordance once the provider reconnects with a fresh url. Ephemeral and never persisted, so it is never replayed on cold resume.</summary>
 /// <remarks>Represents the <c>session.canvas.unavailable</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasUnavailableEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2871,7 +2996,7 @@ public sealed partial class SessionCanvasUnavailableEvent : SessionEvent
 
 /// <summary>Durable record that a canvas instance is open, used to restore open canvases on cold session resume. Intentionally omits the transient url and availability.</summary>
 /// <remarks>Represents the <c>session.canvas.recorded</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasRecordedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2885,7 +3010,7 @@ public sealed partial class SessionCanvasRecordedEvent : SessionEvent
 
 /// <summary>Durable record that a canvas instance was closed, superseding a prior instance_recorded during resume replay.</summary>
 /// <remarks>Represents the <c>session.canvas.removed</c> event.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasRemovedEvent : SessionEvent
 {
     /// <inheritdoc />
@@ -2921,6 +3046,88 @@ public sealed partial class McpAppToolCallCompleteEvent : SessionEvent
     /// <summary>The <c>mcp_app.tool_call_complete</c> event payload.</summary>
     [JsonPropertyName("data")]
     public required McpAppToolCallCompleteData Data { get; set; }
+}
+
+/// <summary>Read-only sandbox state after a live session policy transition.</summary>
+public sealed partial class SessionSandboxStateChangedData
+{
+    /// <summary>Whether queued sandbox bypass requests may use the session opt-out.</summary>
+    [JsonPropertyName("autoApproveBypass")]
+    public required bool AutoApproveBypass { get; set; }
+
+    /// <summary>Revision of explicit session choices, unchanged by policy refreshes.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("choiceRevision")]
+    public long? ChoiceRevision { get; set; }
+
+    /// <summary>Effective sandbox configuration, including the current managed floor.</summary>
+    [JsonPropertyName("config")]
+    public required JsonElement Config { get; set; }
+
+    /// <summary>Exact runtime attribution of the effective sandbox choice.</summary>
+    [JsonPropertyName("configSource")]
+    public required string ConfigSource { get; set; }
+
+    /// <summary>Whether this session holds an authorized or local session opt-out.</summary>
+    [JsonPropertyName("disabledForSession")]
+    public required bool DisabledForSession { get; set; }
+
+    /// <summary>Runtime incarnation of the live session.</summary>
+    [JsonPropertyName("incarnation")]
+    public required long Incarnation { get; set; }
+
+    /// <summary>Monotonic revision of this live session's sandbox projection.</summary>
+    [JsonPropertyName("revision")]
+    public required long Revision { get; set; }
+
+    /// <summary>Explicit session enable choice, when one exists.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    [JsonPropertyName("sessionOverride")]
+    public bool? SessionOverride { get; set; }
+}
+
+/// <summary>Live IDE state. This state never restores a connection from session history.</summary>
+public sealed partial class IdeConnectionChangedData
+{
+    /// <summary>Currently available IDE, absent during an outage.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("connectedIde")]
+    public IdeConnectedInfo? ConnectedIde { get; set; }
+
+    /// <summary>IDE whose tool definitions remain registered, including during an outage.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("retainedIde")]
+    public IdeConnectedInfo? RetainedIde { get; set; }
+
+    /// <summary>Latest observed selection, absent after disconnect.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("selection")]
+    public IdeSelection? Selection { get; set; }
+}
+
+/// <summary>A validated selection from the live IDE, or an explicit clear.</summary>
+public sealed partial class IdeSelectionChangedData
+{
+    /// <summary>Selection path, text, and source range, or null when the selection is cleared.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    [JsonPropertyName("selection")]
+    public IdeSelection? Selection { get; set; }
+}
+
+/// <summary>An IDE request to attach a file or selection to the composer.</summary>
+public sealed partial class IdeAddFileReferenceData
+{
+    /// <summary>Validated file reference or selected range.</summary>
+    [JsonPropertyName("reference")]
+    public required IdeFileReference Reference { get; set; }
+}
+
+/// <summary>An IDE elicitation completion notification.</summary>
+public sealed partial class IdeElicitationCompleteData
+{
+    /// <summary>Elicitation identifier returned by the IDE.</summary>
+    [JsonPropertyName("elicitationId")]
+    public required string ElicitationId { get; set; }
 }
 
 /// <summary>Links a standalone replay head to its complete preceding numbered journal archive.</summary>
@@ -2986,6 +3193,11 @@ public sealed partial class SessionStartData
     [JsonPropertyName("githubMcpToolConfig")]
     public GitHubMcpToolConfig? GitHubMcpToolConfig { get; set; }
 
+    /// <summary>Default maximum logical model turns per request.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("maxToolTurns")]
+    public long? MaxToolTurns { get; set; }
+
     /// <summary>Identifier of the software producing the events (e.g., "copilot-agent").</summary>
     [JsonPropertyName("producer")]
     public required string Producer { get; set; }
@@ -2994,6 +3206,11 @@ public sealed partial class SessionStartData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("providerId")]
     public string? ProviderId { get; set; }
+
+    /// <summary>Credential-free effective model routing policy restored on cold resume.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("providerRouting")]
+    public JsonElement? ProviderRouting { get; set; }
 
     /// <summary>Reasoning effort level used for model calls, if applicable (e.g. "none", "low", "medium", "high", "xhigh", "max").</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -3095,10 +3312,20 @@ public sealed partial class SessionResumeData
     [JsonPropertyName("eventsFileSizeBytes")]
     public long? EventsFileSizeBytes { get; set; }
 
+    /// <summary>Default maximum logical model turns per request, when changed on resume.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("maxToolTurns")]
+    public long? MaxToolTurns { get; set; }
+
     /// <summary>Provider of selectedModel at resume time, when explicitly selected.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("providerId")]
     public string? ProviderId { get; set; }
+
+    /// <summary>Credential-free effective model routing policy restored on cold resume.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("providerRouting")]
+    public JsonElement? ProviderRouting { get; set; }
 
     /// <summary>Reasoning effort level used for model calls, if applicable (e.g. "none", "low", "medium", "high", "xhigh", "max").</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -3124,6 +3351,16 @@ public sealed partial class SessionResumeData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("remoteSteerable")]
     public bool? RemoteSteerable { get; set; }
+
+    /// <summary>Whether this resume kept the reasoning that Copilot's Responses API produced on earlier assistant messages in the history it replays. Replaying this event later reapplies the same choice, so the history is rebuilt as it was sent. Omitted for a resume that joined live work, and by resumes recorded before this field existed, which removed that reasoning.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("responsesReasoningKept")]
+    public bool? ResponsesReasoningKept { get; set; }
+
+    /// <summary>True when the COPILOT_STRIP_REASONING_ON_RESUME environment override, rather than the runtime's default for this session, decided responsesReasoningKept. Omitted otherwise.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("responsesReasoningOverridden")]
+    public bool? ResponsesReasoningOverridden { get; set; }
 
     /// <summary>ISO 8601 timestamp when the session was resumed.</summary>
     [JsonPropertyName("resumeTime")]
@@ -3158,15 +3395,20 @@ public sealed partial class SessionRemoteSteerableChangedData
     public required bool RemoteSteerable { get; set; }
 }
 
-/// <summary>Error details for timeline display including message and optional diagnostic information.</summary>
+/// <summary>Session error details for timeline display. Request-correlated completion RPC failures carry the terminal error's same fields in their error data, with stack and completionEventId. errorCode is an optional runtime or Copilot API classification, not a closed enum; clients must tolerate unknown values. CAPI HTTP 429 normalizes missing or unknown codes to rate_limited, while HTTP 402 forwards upstream codes or omits an absent code. Direct BYOK provider codes use the separate providerErrorCode field. A code alone does not define remediation or retry policy.</summary>
 public sealed partial class SessionErrorData
 {
+    /// <summary>Typed DLP block, set only when providerErrorCode is a known DLP code. Classified from the exact code, never from the message or HTTP status. Other provider codes remain in providerErrorCode.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("dlpBlock")]
+    public DlpBlockKind? DlpBlock { get; set; }
+
     /// <summary>Only set on `errorType: "rate_limit"`. When `true`, the runtime will follow this error with an `auto_mode_switch.requested` event (or silently switch if `continueOnAutoMode` is enabled). UI clients can use this flag to suppress duplicate rendering of the rate-limit error when they show their own auto-mode-switch prompt.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("eligibleForAutoSwitch")]
     public bool? EligibleForAutoSwitch { get; set; }
 
-    /// <summary>Fine-grained error code from the upstream provider, when available. For `errorType: "rate_limit"`, this is one of the `RateLimitErrorCode` values (e.g., `"user_weekly_rate_limited"`, `"user_global_rate_limited"`, `"rate_limited"`, `"user_model_rate_limited"`, `"integration_rate_limited"`). For `errorType: "quota"`, this is the CAPI quota error code (e.g., `"quota_exceeded"`, `"session_quota_exceeded"`, `"billing_not_configured"`).</summary>
+    /// <summary>Optional fine-grained runtime or Copilot API classification; an extensible string, not a closed enum. May be absent; clients must tolerate unknown values. Runtime-local codes include `ai_credit_soft_cap_exhausted` (`errorType: "session_limits"`) and `no_account` (`errorType: "authentication"`): the session has no account, or no credential resolves for its account, so no request was sent. Session RPC rejections for the same state carry `no_account` in their error data. Policy codes include `misalignment_policy_violation` and `cyber_policy`. CAPI rate limits normalize missing or unknown codes to `rate_limited`; recognized codes also include `user_model_rate_limited`, `user_global_rate_limited`, `user_weekly_rate_limited`, and `integration_rate_limited`. HTTP 402 quota failures forward upstream codes, including unknown values, or omit the field if no code is available. Other terminal CAPI query failures expose only reviewed codes. Direct BYOK provider codes use providerErrorCode instead. A code alone does not define remediation or retry policy.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("errorCode")]
     public string? ErrorCode { get; set; }
@@ -3188,6 +3430,11 @@ public sealed partial class SessionErrorData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("providerCallId")]
     public string? ProviderCallId { get; set; }
+
+    /// <summary>Exact error code from the model endpoint's structured error envelope (Copilot API, BYOK, or another provider), preserved verbatim when available; unset otherwise. Unlike errorCode, this is not a runtime or Copilot API classification and does not imply a remediation or retry policy.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("providerErrorCode")]
+    public string? ProviderErrorCode { get; set; }
 
     /// <summary>Sanitized provider-defined error parameter preserved from a structured upstream error envelope, when available.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -3218,6 +3465,11 @@ public sealed partial class SessionErrorData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("statusCode")]
     public int? StatusCode { get; set; }
+
+    /// <summary>Identifier of the agent-loop turn whose model call failed, matching that turn's assistant.turn_start turnId within the request named by originatingMessageId. Absent when the failure happened outside a model turn.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("turnId")]
+    public string? TurnId { get; set; }
 
     /// <summary>Optional URL associated with this error that the user can open in a browser.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -3362,6 +3614,12 @@ public sealed partial class SessionInfoData
     [JsonPropertyName("message")]
     public required string Message { get; set; }
 
+    /// <summary>Credential-free provider routing policy applied at this configuration boundary.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("providerRouting")]
+    internal JsonElement? ProviderRouting { get; set; }
+
     /// <summary>Reasoning configuration consumed at this conversation boundary. Present on reasoning_effort updates; preserves the original request baseline and applied effort without creating a user message.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
@@ -3490,6 +3748,11 @@ public sealed partial class SessionModelChangeData
     [JsonPropertyName("providerId")]
     public string? ProviderId { get; set; }
 
+    /// <summary>Credential-free provider routing policy and selected-model registration.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("providerRouting")]
+    public JsonElement? ProviderRouting { get; set; }
+
     /// <summary>Reasoning effort level after the model change, if applicable.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("reasoningEffort")]
@@ -3539,12 +3802,33 @@ public sealed partial class SessionModelDeselectedData
 }
 
 /// <summary>Live-only Auto preference recommendation from Copilot API after a successful Auto model call.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionAutoTierRecommendationData
 {
     /// <summary>Recommended Auto preference.</summary>
     [JsonPropertyName("recommendedAutoTier")]
     public required RecommendedAutoTier RecommendedAutoTier { get; set; }
+}
+
+/// <summary>Live-only suggestion that the host invite the user to share the session as feedback, emitted at most once per session when online-eval signals show the user is clearly frustrated. The runtime also caps it per user across sessions and hosts (once every 30 days, 7 for staff), so hosts can show it as received.</summary>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+public sealed partial class SessionFeedbackNudgeData
+{
+    /// <summary>User aborts after the first frustrated message.</summary>
+    [JsonPropertyName("abortCount")]
+    public required long AbortCount { get; set; }
+
+    /// <summary>Failed or abandoned task outcomes after the first frustrated message.</summary>
+    [JsonPropertyName("failedTaskCount")]
+    public required long FailedTaskCount { get; set; }
+
+    /// <summary>User messages the sentiment judge classified as frustrated with high confidence.</summary>
+    [JsonPropertyName("frustratedMessageCount")]
+    public required long FrustratedMessageCount { get; set; }
+
+    /// <summary>User-initiated model switches after the first frustrated message.</summary>
+    [JsonPropertyName("modelSwitchCount")]
+    public required long ModelSwitchCount { get; set; }
 }
 
 /// <summary>A transient Auto preference failure emitted when the runtime cannot mint or accept a usable model and token pair. The previously effective preference remains active, so SDK clients can surface a non-blocking failure without changing their committed-tier state. This event is ephemeral and is not persisted or replayed on resume.</summary>
@@ -3560,6 +3844,7 @@ public sealed partial class SessionAutoTierSwitchFailedData
     public required AutoTierSwitchFailureReason Reason { get; set; }
 
     /// <summary>Auto preference that failed to activate, or null when returning to provider-default routing failed.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("requestedAutoTier")]
     public AutoTier? RequestedAutoTier { get; set; }
 }
@@ -3598,28 +3883,29 @@ public sealed partial class SessionModeNoticeDeliveredData
 public sealed partial class SessionSessionLimitsChangedData
 {
     /// <summary>Current session limits, or null when no limits are active.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("sessionLimits")]
     public SessionLimitsConfig? SessionLimits { get; set; }
 }
 
 /// <summary>Permission-mode transition details.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionPermissionsChangedData
 {
     /// <summary>Explicit LLM judge model override used by assisted mode; omitted when the provider default applies.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApprovalModel")]
     public string? AssistedApprovalModel { get; set; }
 
     /// <summary>Permission mode after the change.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("mode")]
     public PermissionMode? Mode { get; set; }
 
     /// <summary>Permission mode before the change.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("previousMode")]
     public PermissionMode? PreviousMode { get; set; }
@@ -3754,7 +4040,13 @@ public sealed partial class SessionShutdownData
     [JsonPropertyName("accountingSnapshot")]
     internal UsageGetMetricsResult? AccountingSnapshot { get; set; }
 
-    /// <summary>Per-agent usage breakdown, keyed by agent instance identifier. The main conversation uses the stable key `main`.</summary>
+    /// <summary>Name-keyed launch counts kept outside the strict legacy accounting-snapshot DTO.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("agentInvocationCounts")]
+    internal IDictionary<string, long>? AgentInvocationCounts { get; set; }
+
+    /// <summary>Usage summed by configured agent name, not invocation ID. Plugin namespace separators `/` normalize to `:` before key escaping; `plugin/helper` uses `plugin:helper`. Reserved keys are `main` for the main conversation and `unknown` for unnamed subagents. After normalization, names equal to either reserved key or beginning with `agent:` are prefixed with `agent:`.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("agentMetrics")]
     public IDictionary<string, ShutdownAgentMetric>? AgentMetrics { get; set; }
@@ -3832,7 +4124,7 @@ public sealed partial class SessionShutdownData
     public required TimeSpan TotalApiDuration { get; set; }
 
     /// <summary>Session-wide accumulated nano-AI units cost.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("totalNanoAiu")]
     public double? TotalNanoAiu { get; set; }
@@ -3857,6 +4149,12 @@ public sealed partial class SessionUsageCheckpointData
     [JsonInclude]
     [JsonPropertyName("accountingSnapshot")]
     internal UsageGetMetricsResult? AccountingSnapshot { get; set; }
+
+    /// <summary>Name-keyed launch counts kept outside the strict legacy accounting-snapshot DTO.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("agentInvocationCounts")]
+    internal IDictionary<string, long>? AgentInvocationCounts { get; set; }
 
     /// <summary>Internal per-model prompt-cache state used to restore expiration tracking on resume.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -3898,12 +4196,49 @@ public sealed partial class SessionUsageCheckpointData
 }
 
 /// <summary>A provider-owned quota observation, distinct from per-call usage and charge accounting.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionQuotaObservationData
 {
     /// <summary>The admitted provider's state observation. Admission balances and percentages remain absent; separate monthly usage may report its own amount and cycle.</summary>
     [JsonPropertyName("observation")]
     public required ProviderQuotaState Observation { get; set; }
+}
+
+/// <summary>A provider-reported sensitivity label observation for one model request. Each observation describes only its own request; it neither sets nor clears a session-level label.</summary>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+public sealed partial class SessionSensitivityLabelObservationData
+{
+    /// <summary>Why the label could not be determined. Present only when `outcome` is `indeterminate` and the provider described the failure.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("failure")]
+    public SensitivityLabelFailure? Failure { get; set; }
+
+    /// <summary>Identifier of the user interaction that owns the model request, matching assistant.turn_start.interactionId when available.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("interactionId")]
+    public string? InteractionId { get; set; }
+
+    /// <summary>The inherited label. Present only when `outcome` is `inherited`.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("label")]
+    public SensitivityLabel? Label { get; set; }
+
+    /// <summary>How the provider resolved the label for this request.</summary>
+    [JsonPropertyName("outcome")]
+    public required SensitivityLabelOutcome Outcome { get; set; }
+
+    /// <summary>Provider that served the model request.</summary>
+    [JsonPropertyName("provider")]
+    public required ModelProviderRef Provider { get; set; }
+
+    /// <summary>Provider request identifier of the response that carried the observation, when known.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("requestId")]
+    public string? RequestId { get; set; }
+
+    /// <summary>Agent-loop iteration within the interaction that issued the model request.</summary>
+    [JsonPropertyName("turnId")]
+    public required string TurnId { get; set; }
 }
 
 /// <summary>Working directory and git context at session start.</summary>
@@ -3990,7 +4325,7 @@ public sealed partial class SessionUsageInfoData
     public long? ToolDefinitionsTokens { get; set; }
 }
 
-/// <summary>Context-cleared details emitted when the host clears the conversation (the session.history.clearContext RPC / Session.clearContextMessages).</summary>
+/// <summary>Context-cleared details emitted when the conversation is cleared (the session.history.clearContext RPC, or the runtime starting a fresh context window).</summary>
 public sealed partial class SessionContextClearedData
 {
     /// <summary>Optional initial message set after clearing.</summary>
@@ -4032,6 +4367,18 @@ public sealed partial class SessionCompactionStartData
     [JsonPropertyName("model")]
     public string? Model { get; set; }
 
+    /// <summary>For a context_limit_retry compaction, the client's estimate of the prompt tokens in the rejected request that forced it, when known.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rejectedRequestTokens")]
+    internal long? RejectedRequestTokens { get; set; }
+
+    /// <summary>For a context_limit_retry compaction, how the provider rejected the request that forced it: "payload_too_large" (HTTP 413) or "context_window_exceeded" (a context-limit error message). Open set; readers must tolerate other values.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rejectionKind")]
+    internal string? RejectionKind { get; set; }
+
     /// <summary>Number of trailing conversation messages (the turn's not-yet-answered input) kept verbatim after the summary instead of being compacted. Omitted when every message at compaction start is summarized.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
@@ -4067,6 +4414,40 @@ public sealed partial class SessionCompactionStartData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("trigger")]
     public CompactionTrigger? Trigger { get; set; }
+}
+
+/// <summary>A background compaction's summarizer settled; its summary is not applied to the conversation yet. The matching session.compaction_complete follows once it is applied (or discarded) and remains authoritative.</summary>
+public sealed partial class SessionCompactionSummarizedData
+{
+    /// <summary>Always true: the settled outcome still awaits being applied, which session.compaction_complete reports.</summary>
+    [JsonPropertyName("applyPending")]
+    public required bool ApplyPending { get; set; }
+
+    /// <summary>Identifier shared with the matching compaction start and completion events.</summary>
+    [JsonPropertyName("compactionAttemptId")]
+    public required string CompactionAttemptId { get; set; }
+
+    /// <summary>Error message if the summarizer failed.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+
+    /// <summary>How the compaction ran relative to the conversation, as on the start event ("background"). Open set; readers must tolerate other values.</summary>
+    [JsonPropertyName("execution")]
+    public required string Execution { get; set; }
+
+    /// <summary>Bounded reason for a failed summarizer, using the same values as the completion event's failureReason. Unknown future values are preserved.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("failureReason")]
+    public string? FailureReason { get; set; }
+
+    /// <summary>How the summarizer settled: "succeeded", "failed", or "cancelled". Open set; readers must tolerate other values.</summary>
+    [JsonPropertyName("outcome")]
+    public required string Outcome { get; set; }
+
+    /// <summary>Whether the summarizer produced a summary that can be applied.</summary>
+    [JsonPropertyName("success")]
+    public required bool Success { get; set; }
 }
 
 /// <summary>Conversation compaction results including success status, metrics, and optional error details.</summary>
@@ -4147,6 +4528,12 @@ public sealed partial class SessionCompactionCompleteData
     [JsonPropertyName("failureReason")]
     public string? FailureReason { get; set; }
 
+    /// <summary>Experimental HydraFusion attribution for a compaction a HydraFusion turn ran before its first phase.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("fusion")]
+    public FusionAttribution? Fusion { get; set; }
+
     /// <summary>Model identifier at admission when routing later changed to the reported compaction model.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("initialModel")]
@@ -4191,6 +4578,12 @@ public sealed partial class SessionCompactionCompleteData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("reasoningEffort")]
     public string? ReasoningEffort { get; set; }
+
+    /// <summary>Reasoning in the retained tail was generated against the replaced prefix.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("reasoningPruned")]
+    internal bool? ReasoningPruned { get; set; }
 
     /// <summary>GitHub request tracing ID (x-github-request-id header) for the compaction LLM call.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -4308,7 +4701,7 @@ public sealed partial class SessionTaskCompleteData
 }
 
 /// <summary>Behavior-neutral record of structured runtime facts present when an agent completion decision is accepted.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCompletionReceiptData
 {
     /// <summary>One-based accepted completion receipt ordinal in the durable session history.</summary>
@@ -4346,7 +4739,7 @@ public sealed partial class SessionCompletionReceiptData
 }
 
 /// <summary>Experimental transient signal that HydraFusion routing has started for an eligible turn.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionFusionRouteStartedData
 {
     /// <summary>Identifier for this routing attempt before a durable Fusion turn exists.</summary>
@@ -4369,7 +4762,7 @@ public sealed partial class SessionFusionRouteStartedData
 }
 
 /// <summary>Experimental durable HydraFusion routing failure and the deterministic concrete fallback selected for the turn.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionFusionRouteFailedData
 {
     /// <summary>Identifier of the routing attempt that failed.</summary>
@@ -4408,8 +4801,8 @@ public sealed partial class SessionFusionRouteFailedData
     public required string SyntheticModel { get; set; }
 }
 
-/// <summary>Experimental durable validated HydraFusion route and turn policy.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+/// <summary>Experimental durable validated HydraFusion route and turn policy. An empty phase plan with pattern single runs an ordinary streaming turn, without phase or commit events.</summary>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionFusionResolvedData
 {
     /// <summary>Version of the validated HydraFusion event contract.</summary>
@@ -4417,7 +4810,7 @@ public sealed partial class SessionFusionResolvedData
     public required long ContractVersion { get; set; }
 
     /// <summary>Planned Critique phase identities, including independent critics with repeated model IDs. May be absent in older events; consumers then use secondaryModel for the legacy critic.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("critics")]
     public FusionCritic[]? Critics { get; set; }
@@ -4440,13 +4833,13 @@ public sealed partial class SessionFusionResolvedData
     public required string FusionId { get; set; }
 
     /// <summary>Short human-readable summary of the selected workflow, suitable for immediate client display after routing. May be absent in older durable events; omit the explanation or derive one from pattern and phasePlan. Display text, not a stable machine-readable value.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("hint")]
     public string? Hint { get; set; }
 
     /// <summary>Concrete model selected for Cascade escalation-gate calls, when required.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("judgeModel")]
     public string? JudgeModel { get; set; }
@@ -4460,8 +4853,8 @@ public sealed partial class SessionFusionResolvedData
     [JsonPropertyName("pattern")]
     public required FusionPattern Pattern { get; set; }
 
-    /// <summary>Presentation-neutral phase plan for clients that render workflow progress.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    /// <summary>Presentation-neutral phase plan for workflow progress. An empty plan with pattern single runs an ordinary streaming turn, without phase or commit events.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("phasePlan")]
     public FusionPhasePlanStep[]? PhasePlan { get; set; }
@@ -4484,8 +4877,14 @@ public sealed partial class SessionFusionResolvedData
     [JsonPropertyName("primaryModel")]
     public required string PrimaryModel { get; set; }
 
+    /// <summary>Reasoning effort the route planned for the primary solver phase, before it is normalized to a level the model supports. Absent when the route planned none.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("primaryReasoningEffort")]
+    public string? PrimaryReasoningEffort { get; set; }
+
     /// <summary>Concrete model selected for Cascade repair, when required.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("repairModel")]
     public string? RepairModel { get; set; }
@@ -4521,11 +4920,12 @@ public sealed partial class SessionFusionResolvedData
     public FusionScores? Scores { get; set; }
 
     /// <summary>Concrete model selected for Critique review, or the legacy Cascade judge/repair model when role-specific fields are absent.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("secondaryModel")]
     public string? SecondaryModel { get; set; }
 
     /// <summary>Identifier of the server policy rule whose workflow the plan's steps describe, when CAPI's sticky root routing replaced the workflow of `ruleId`'s rule to keep the previous turn's root model. Absent when no substitution occurred.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("selectedRuleId")]
     public string? SelectedRuleId { get; set; }
@@ -4539,30 +4939,31 @@ public sealed partial class SessionFusionResolvedData
     public required string TurnId { get; set; }
 }
 
-/// <summary>Experimental durable aggregate outcome of a HydraFusion turn.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+/// <summary>Experimental durable aggregate outcome of a HydraFusion turn. Phase-free Single reports completed, failed, or cancelled; staged patterns emit this event only on successful or degraded completion.</summary>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionFusionCompletedData
 {
     /// <summary>True when the committed first pass ended with background work outstanding, so that work's completion notifications continue the conversation; absent otherwise.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("awaitingBackgroundWork")]
     public bool? AwaitingBackgroundWork { get; set; }
 
-    /// <summary>Total cached input tokens reported across all phases.</summary>
+    /// <summary>Total cached input tokens reported by the turn.</summary>
     [JsonPropertyName("cachedTokens")]
     public required long CachedTokens { get; set; }
 
-    /// <summary>Total tokens written to prompt cache across all phases.</summary>
+    /// <summary>Total tokens written to prompt cache by the turn.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("cacheWriteTokens")]
     public long? CacheWriteTokens { get; set; }
 
-    /// <summary>Idempotency identifier for the authoritative final commit.</summary>
+    /// <summary>Idempotency identifier for completion; a phase-free Single has no commit replay.</summary>
     [JsonPropertyName("commitId")]
     public required string CommitId { get; set; }
 
     /// <summary>Reason the turn used a degraded route, when applicable.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("degradedReason")]
     public string? DegradedReason { get; set; }
 
@@ -4570,11 +4971,25 @@ public sealed partial class SessionFusionCompletedData
     [JsonPropertyName("durationMs")]
     public required double DurationMs { get; set; }
 
+    /// <summary>Error reported by a failed ordinary Single turn, when available.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("errorMessage")]
+    public string? ErrorMessage { get; set; }
+
+    /// <summary>Failure category of an ordinary Single turn, which has no phase failure record.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("failureReason")]
+    public string? FailureReason { get; set; }
+
     /// <summary>Concrete model that supplied the authoritative final content.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("finalSourceModel")]
     public string? FinalSourceModel { get; set; }
 
-    /// <summary>Phase whose output supplied the authoritative final content.</summary>
+    /// <summary>Phase whose output supplied the final content, or null for a phase-free Single.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("finalSourcePhaseId")]
     public string? FinalSourcePhaseId { get; set; }
 
@@ -4586,15 +5001,15 @@ public sealed partial class SessionFusionCompletedData
     [JsonPropertyName("fusionId")]
     public required string FusionId { get; set; }
 
-    /// <summary>Total input tokens consumed across all phases.</summary>
+    /// <summary>Total input tokens consumed by the turn.</summary>
     [JsonPropertyName("inputTokens")]
     public required long InputTokens { get; set; }
 
-    /// <summary>Stable aggregate outcome of the HydraFusion turn.</summary>
+    /// <summary>Stable aggregate outcome. Phase-free Single reports completed, failed, or cancelled; staged patterns emit this event only on successful or degraded completion.</summary>
     [JsonPropertyName("outcome")]
     public required string Outcome { get; set; }
 
-    /// <summary>Total output tokens produced across all phases.</summary>
+    /// <summary>Total output tokens produced by the turn.</summary>
     [JsonPropertyName("outputTokens")]
     public required long OutputTokens { get; set; }
 
@@ -4606,15 +5021,27 @@ public sealed partial class SessionFusionCompletedData
     [JsonPropertyName("phaseCount")]
     public required long PhaseCount { get; set; }
 
-    /// <summary>Total concrete model requests made across all phases.</summary>
+    /// <summary>Planned reasoning effort of an ordinary Single turn, which has no phase record.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("reasoningEffort")]
+    public string? ReasoningEffort { get; set; }
+
+    /// <summary>Total concrete model requests made by the turn.</summary>
     [JsonPropertyName("requestCount")]
     public required long RequestCount { get; set; }
+
+    /// <summary>Why the committed first pass was not reviewed, when the turn skipped its judge or critic: user_halted, awaiting_background_work, selection_changed or read_only_first_pass; absent when the turn ran its review or had none to run.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("reviewSkippedReason")]
+    public string? ReviewSkippedReason { get; set; }
 
     /// <summary>Synthetic HydraFusion model selected for the session.</summary>
     [JsonPropertyName("syntheticModel")]
     public required string SyntheticModel { get; set; }
 
-    /// <summary>Total normalized AI-unit cost reported across all phases, in nano-AIU.</summary>
+    /// <summary>Total normalized AI-unit cost reported by the turn, in nano-AIU.</summary>
     [JsonPropertyName("totalNanoAiu")]
     public required double TotalNanoAiu { get; set; }
 
@@ -4669,6 +5096,12 @@ public sealed partial class SessionPermissionRecoveryData
 /// <summary>Payload of `user.message` with displayed and model-transformed content, attachments, source/delivery metadata, mode, and telemetry IDs.</summary>
 public sealed partial class UserMessageData
 {
+    /// <summary>True when the host marked this message as written by an agent and delivered in the user role, such as the kickoff of a session another agent created. Only automatic permission decisions read it; absent in other messages and in older events.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("agentAuthored")]
+    internal bool? AgentAuthored { get; set; }
+
     /// <summary>The agent mode that was active when this message was sent.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("agentMode")]
@@ -4697,6 +5130,11 @@ public sealed partial class UserMessageData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("delivery")]
     public UserMessageDelivery? Delivery { get; set; }
+
+    /// <summary>Whether the submitted prompt or attachments contain a task, before adding generated context such as timestamps; independent of timeline display text. Absent in older events.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("hasSubmittedTask")]
+    public bool? HasSubmittedTask { get; set; }
 
     /// <summary>CAPI interaction ID for correlating this user message with its turn.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -4727,6 +5165,11 @@ public sealed partial class UserMessageData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("responsesReasoning")]
     public ResponsesReasoning? ResponsesReasoning { get; set; }
+
+    /// <summary>Provider output format anchored before this model-facing message for cache-stable replay.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("responsesTextFormat")]
+    public ResponsesTextFormat? ResponsesTextFormat { get; set; }
 
     /// <summary>Origin of this message, used for timeline filtering and attribution (e.g., `skill-pdf` for hidden skill injection or `agent-&lt;agent-id&gt;` for an inter-agent prompt).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -4776,6 +5219,12 @@ public sealed partial class AssistantTurnStartData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("parentToolCallId")]
     public string? ParentToolCallId { get; set; }
+
+    /// <summary>Maximum and consumed logical model turns for the active request.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("toolTurnBudget")]
+    internal ToolTurnBudget? ToolTurnBudget { get; set; }
 
     /// <summary>Identifier for this turn within the agentic loop, typically a stringified turn number.</summary>
     [JsonPropertyName("turnId")]
@@ -4877,7 +5326,7 @@ public sealed partial class AssistantIntentData
 }
 
 /// <summary>Experimental transient HydraFusion phase/model/role signal.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantFusionPhaseStartedData
 {
     /// <summary>Conversation scope in which the phase executes.</summary>
@@ -4905,7 +5354,7 @@ public sealed partial class AssistantFusionPhaseStartedData
     public required FusionPhaseKind PhaseKind { get; set; }
 
     /// <summary>Explicit reasoning effort selected for this phase, if supplied.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("reasoningEffort")]
     public string? ReasoningEffort { get; set; }
@@ -4916,7 +5365,7 @@ public sealed partial class AssistantFusionPhaseStartedData
 }
 
 /// <summary>Experimental content-safe activity signal for a running HydraFusion phase.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantFusionPhaseActivityData
 {
     /// <summary>Kind of real activity observed.</summary>
@@ -4959,7 +5408,7 @@ public sealed partial class AssistantFusionPhaseActivityData
 }
 
 /// <summary>Experimental durable HydraFusion phase output and lossless replay checkpoint.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantFusionPhaseCompletedData
 {
     /// <summary>Provider-normalized textual output produced by the phase.</summary>
@@ -4975,7 +5424,7 @@ public sealed partial class AssistantFusionPhaseCompletedData
     public required double DurationMs { get; set; }
 
     /// <summary>True when a first pass (Cascade primary or Critique draft) ended with background work outstanding, whether or not the turn then committed it without review; absent otherwise.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("endedWithBackgroundWork")]
     public bool? EndedWithBackgroundWork { get; set; }
@@ -5008,8 +5457,14 @@ public sealed partial class AssistantFusionPhaseCompletedData
     [JsonPropertyName("projectionMode")]
     internal FusionProjectionMode? ProjectionMode { get; set; }
 
+    /// <summary>True when every tool a first pass (Cascade primary or Critique draft) called was read-only, whether or not the turn then committed it without review; absent otherwise.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("readOnly")]
+    public bool? ReadOnly { get; set; }
+
     /// <summary>Explicit reasoning effort selected for this phase, if supplied.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("reasoningEffort")]
     public string? ReasoningEffort { get; set; }
@@ -5033,12 +5488,13 @@ public sealed partial class AssistantFusionPhaseCompletedData
     public required FusionPhaseUsage Usage { get; set; }
 
     /// <summary>Structured judge or critic verdict, when the phase produces one.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("verdict")]
     public string? Verdict { get; set; }
 }
 
 /// <summary>Experimental durable typed HydraFusion phase failure and degradation transition.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantFusionPhaseFailedData
 {
     /// <summary>Conversation scope in which the phase executed.</summary>
@@ -5080,7 +5536,7 @@ public sealed partial class AssistantFusionPhaseFailedData
     public required string Reason { get; set; }
 
     /// <summary>Explicit reasoning effort selected for this phase, if supplied.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("reasoningEffort")]
     public string? ReasoningEffort { get; set; }
@@ -5126,6 +5582,12 @@ public sealed partial class AssistantReasoningData
     [JsonPropertyName("content")]
     public required string Content { get; set; }
 
+    /// <summary>Experimental HydraFusion phase attribution. Present without a `commitId` while a staged root phase streams provisional output that the orchestrator may still discard.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("fusion")]
+    public FusionAttribution? Fusion { get; set; }
+
     /// <summary>Whether the model call that produced this reasoning used a user-managed provider or an on-device model.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("isByok")]
@@ -5158,6 +5620,12 @@ public sealed partial class AssistantReasoningDeltaData
     [JsonPropertyName("deltaContent")]
     public required string DeltaContent { get; set; }
 
+    /// <summary>Experimental HydraFusion phase attribution. Present without a `commitId` while a staged root phase streams provisional output that the orchestrator may still discard.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("fusion")]
+    public FusionAttribution? Fusion { get; set; }
+
     /// <summary>Reasoning block ID this delta belongs to, matching the corresponding assistant.reasoning event.</summary>
     [JsonPropertyName("reasoningId")]
     public required string ReasoningId { get; set; }
@@ -5166,6 +5634,12 @@ public sealed partial class AssistantReasoningDeltaData
 /// <summary>Streaming tool-call input delta for incremental tool-call updates.</summary>
 public sealed partial class AssistantToolCallDeltaData
 {
+    /// <summary>Experimental HydraFusion phase attribution. Present without a `commitId` while a staged root phase streams provisional output that the orchestrator may still discard.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("fusion")]
+    public FusionAttribution? Fusion { get; set; }
+
     /// <summary>Raw provider tool input fragment to append for this tool call. Function/tool-use providers stream serialized JSON argument text (so newlines inside JSON string values may appear as escaped `\n` until the accumulated JSON is parsed); custom tool calls stream raw custom input.</summary>
     [JsonPropertyName("inputDelta")]
     public required string InputDelta { get; set; }
@@ -5212,7 +5686,7 @@ public sealed partial class AssistantMessageData
     public long? ChunkIndex { get; set; }
 
     /// <summary>Provider-agnostic citations linking spans of this message's content to the sources that support them. Experimental; only populated when citation emission is enabled.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("citations")]
     public Citations? Citations { get; set; }
@@ -5226,13 +5700,19 @@ public sealed partial class AssistantMessageData
     [JsonPropertyName("content")]
     public required string Content { get; set; }
 
-    /// <summary>Encrypted reasoning content from OpenAI models. Session-bound and stripped on resume.</summary>
+    /// <summary>No longer emitted. For OpenAI Responses, read encrypted_content from the reasoning items in reasoningBlocks.blocks instead. Older events may still contain this field.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+#if NET
+    [Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "MCPSDK001")]
+#else
+    [Obsolete("This member is deprecated and will be removed in a future version.")]
+#endif
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("encryptedContent")]
     public string? EncryptedContent { get; set; }
 
     /// <summary>Experimental HydraFusion source attribution for this ordinary authoritative assistant message.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fusion")]
     public FusionAttribution? Fusion { get; set; }
@@ -5256,21 +5736,10 @@ public sealed partial class AssistantMessageData
     [JsonPropertyName("originatingMessageId")]
     public string? OriginatingMessageId { get; set; }
 
-    /// <summary>Actual output token count from the API response (completion_tokens), used for accurate token accounting.</summary>
+    /// <summary>Output tokens this message adds to replayed context, for token accounting: the API response's completion_tokens, shared across the response's message chunks. Use assistant.usage for billed usage.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("outputTokens")]
     public long? OutputTokens { get; set; }
-
-    /// <summary>Tool call ID of the parent tool invocation when this event originates from a sub-agent.</summary>
-    [EditorBrowsable(EditorBrowsableState.Never)]
-#if NET5_0_OR_GREATER
-    [Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "GHCP001")]
-#else
-    [Obsolete("This member is deprecated and will be removed in a future version.")]
-#endif
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("parentToolCallId")]
-    public string? ParentToolCallId { get; set; }
 
     /// <summary>Generation phase for phased-output models (e.g., thinking vs. response phases).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -5336,6 +5805,12 @@ public sealed partial class AssistantMessageData
 /// <summary>Streaming assistant message start metadata.</summary>
 public sealed partial class AssistantMessageStartData
 {
+    /// <summary>Experimental HydraFusion phase attribution. Present without a `commitId` while a staged root phase streams provisional output that the orchestrator may still discard.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("fusion")]
+    public FusionAttribution? Fusion { get; set; }
+
     /// <summary>Message ID this start event belongs to, matching subsequent deltas and assistant.message.</summary>
     [JsonPropertyName("messageId")]
     public required string MessageId { get; set; }
@@ -5353,20 +5828,15 @@ public sealed partial class AssistantMessageDeltaData
     [JsonPropertyName("deltaContent")]
     public required string DeltaContent { get; set; }
 
+    /// <summary>Experimental HydraFusion phase attribution. Present without a `commitId` while a staged root phase streams provisional output that the orchestrator may still discard.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("fusion")]
+    public FusionAttribution? Fusion { get; set; }
+
     /// <summary>Message ID this delta belongs to, matching the corresponding assistant.message event.</summary>
     [JsonPropertyName("messageId")]
     public required string MessageId { get; set; }
-
-    /// <summary>Tool call ID of the parent tool invocation when this event originates from a sub-agent.</summary>
-    [EditorBrowsable(EditorBrowsableState.Never)]
-#if NET5_0_OR_GREATER
-    [Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "GHCP001")]
-#else
-    [Obsolete("This member is deprecated and will be removed in a future version.")]
-#endif
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("parentToolCallId")]
-    public string? ParentToolCallId { get; set; }
 }
 
 /// <summary>Turn completion metadata including the turn identifier.</summary>
@@ -5409,6 +5879,12 @@ public sealed partial class AssistantUsageData
     [JsonPropertyName("accounting")]
     public UsageAccountingIdentity? Accounting { get; set; }
 
+    /// <summary>Whether the logical request was the first the session sent after a resume prepared its history.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("afterResume")]
+    internal bool? AfterResume { get; set; }
+
     /// <summary>Availability of this call's reported AI-credit amount. Missing billing is unavailable, not a zero charge.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("aiCreditsStatus")]
@@ -5423,6 +5899,12 @@ public sealed partial class AssistantUsageData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("apiEndpoint")]
     public AssistantUsageApiEndpoint? ApiEndpoint { get; set; }
+
+    /// <summary>Zero-based index of the dispatched attempt of the logical request that produced this usage.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("attemptIndex")]
+    internal long? AttemptIndex { get; set; }
 
     /// <summary>Number of tools available to the model for this call.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -5452,7 +5934,7 @@ public sealed partial class AssistantUsageData
     [JsonPropertyName("cachePolicyTtlSeconds")]
     internal long? CachePolicyTtlSeconds { get; set; }
 
-    /// <summary>Number of tokens read from prompt cache.</summary>
+    /// <summary>Number of input tokens read from prompt cache; included in inputTokens.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("cacheReadTokens")]
     public long? CacheReadTokens { get; set; }
@@ -5463,7 +5945,7 @@ public sealed partial class AssistantUsageData
     [JsonPropertyName("cacheTtlSeconds")]
     internal long? CacheTtlSeconds { get; set; }
 
-    /// <summary>Number of tokens written to prompt cache.</summary>
+    /// <summary>Number of input tokens written to prompt cache; included in inputTokens.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("cacheWriteTokens")]
     public long? CacheWriteTokens { get; set; }
@@ -5479,7 +5961,7 @@ public sealed partial class AssistantUsageData
     public AssistantUsageCopilotUsage? CopilotUsage { get; set; }
 
     /// <summary>Model multiplier cost for billing purposes.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("cost")]
     public double? Cost { get; set; }
@@ -5508,7 +5990,7 @@ public sealed partial class AssistantUsageData
     internal string? FrontierSource { get; set; }
 
     /// <summary>Experimental HydraFusion attribution for this concrete model call's usage.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fusion")]
     public FusionAttribution? Fusion { get; set; }
@@ -5518,23 +6000,23 @@ public sealed partial class AssistantUsageData
     [JsonPropertyName("inferenceGateway")]
     public bool? InferenceGateway { get; set; }
 
-    /// <summary>What initiated this API call (e.g., "sub-agent", "mcp-sampling"); absent for user-initiated calls.</summary>
+    /// <summary>What initiated this API call: "user" for a request that carries a user prompt, "agent" for an agent-driven request such as the follow-up after a tool result, or the delegating caller (e.g., "sub-agent", "mcp-sampling").</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("initiator")]
     public string? Initiator { get; set; }
 
-    /// <summary>Number of input tokens consumed.</summary>
+    /// <summary>Total input tokens consumed, including cache-read and cache-write tokens.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("inputTokens")]
     public long? InputTokens { get; set; }
 
-    /// <summary>Internal correlation identifier for the qualifying instruction-update delivery consumed by this model request.</summary>
+    /// <summary>No longer emitted. Older events may still contain this internal correlation identifier for the qualifying instruction-update delivery consumed by this model request.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
     [JsonPropertyName("instructionUpdateDeliveryId")]
     internal string? InstructionUpdateDeliveryId { get; set; }
 
-    /// <summary>Event identifier of the latest canonical instruction update included in this model request.</summary>
+    /// <summary>No longer emitted. Older events may still contain this event identifier of the latest canonical instruction update included in this model request.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
     [JsonPropertyName("instructionUpdateLatestEventId")]
@@ -5560,6 +6042,12 @@ public sealed partial class AssistantUsageData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("isByok")]
     public bool? IsByok { get; set; }
+
+    /// <summary>Identifier of the logical request this call answered, shared by the request's attempts and its `prompt_request_usage` telemetry.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("logicalRequestId")]
+    internal string? LogicalRequestId { get; set; }
 
     /// <summary>Requested maximum output tokens used for this model call.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -5608,17 +6096,6 @@ public sealed partial class AssistantUsageData
     [JsonPropertyName("outputTtftMs")]
     public TimeSpan? OutputTtft { get; set; }
 
-    /// <summary>Parent tool call ID when this usage originates from a sub-agent.</summary>
-    [EditorBrowsable(EditorBrowsableState.Never)]
-#if NET5_0_OR_GREATER
-    [Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "GHCP001")]
-#else
-    [Obsolete("This member is deprecated and will be removed in a future version.")]
-#endif
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("parentToolCallId")]
-    public string? ParentToolCallId { get; set; }
-
     /// <summary>Bucket of AI credits the session had billed before this call, for the adaptive Anthropic prompt-cache policy. Omitted outside the adaptive TTL experiment.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
@@ -5641,7 +6118,7 @@ public sealed partial class AssistantUsageData
     [JsonPropertyName("providerCallId")]
     public string? ProviderCallId { get; set; }
 
-    /// <summary>Fixed-set configured provider type of the bring-your-own-key model: "openai", "azure", "anthropic", "local_model" (a user-configured local model), "winml" (a Copilot-managed Windows ML model), or "other". Never the caller-supplied provider name. Absent for Copilot-served models.</summary>
+    /// <summary>Fixed-set configured provider type of the bring-your-own-key model: "openai", "azure", "anthropic", "google", "local_model" (a user-configured local model), "winml" (a Copilot-managed Windows ML model), or "other". Never the caller-supplied provider name. Absent for Copilot-served models.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
     [JsonPropertyName("providerType")]
@@ -5707,6 +6184,24 @@ public sealed partial class AssistantUsageData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("responseModel")]
     public string? ResponseModel { get; set; }
+
+    /// <summary>Identifier of the `session.resume` event whose resume last prepared the session history in this process. Absent when no resume prepared it; random when that resume recorded no event.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("resumeGeneration")]
+    internal string? ResumeGeneration { get; set; }
+
+    /// <summary>Zero-based index of the retry the attempt that produced this usage belongs to.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("retryIndex")]
+    internal long? RetryIndex { get; set; }
+
+    /// <summary>Auto tier the Auto router routed this call on: the requested tier, or the default it applied when none was requested. Absent for non-Auto calls and when the router did not report one.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("routedAutoTier")]
+    internal string? RoutedAutoTier { get; set; }
 
     /// <summary>Per-request treatment/eligibility signal returned by the Copilot API in the `X-GitHub-Copilot-Request-TE` response header for the associated model call; `false` when the header was absent or unparseable.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -5827,6 +6322,12 @@ public sealed partial class PromptCacheBreakData
     [JsonPropertyName("contributingReasons")]
     public required string[] ContributingReasons { get; set; }
 
+    /// <summary>Tokens the provider re-processed that the previous request had cached and this request still sent: the frontier capped at this prompt, less the tokens that survived.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("excessTokens")]
+    internal long? ExcessTokens { get; set; }
+
     /// <summary>Prior cached prompt frontier in tokens.</summary>
     [JsonPropertyName("frontierTokens")]
     public required long FrontierTokens { get; set; }
@@ -5851,11 +6352,59 @@ public sealed partial class PromptCacheBreakData
     [JsonPropertyName("retentionRatio")]
     public required double RetentionRatio { get; set; }
 
+    /// <summary>Field groups of the first rewritten message that changed: role, content, tool_calls, reasoning, or other.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewriteChangedFields")]
+    internal string[]? RewriteChangedFields { get; set; }
+
+    /// <summary>Whether the surviving cached tokens reach at least half of rewriteTokenOffset; false means the cache was lost before the rewrite point.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewriteExplainsShortfall")]
+    internal bool? RewriteExplainsShortfall { get; set; }
+
+    /// <summary>Whether rewriteMessageIndex is the exact first rewritten message rather than an upper bound.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewriteIndexExact")]
+    internal bool? RewriteIndexExact { get; set; }
+
+    /// <summary>Every conversation message before this index is unchanged; equals rewriteMessageIndex when the rewrite position is exact.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewriteIndexLowerBound")]
+    internal long? RewriteIndexLowerBound { get; set; }
+
+    /// <summary>Whether the rewrite inserted a message in front of the previous one rather than editing it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewriteIsInsertion")]
+    internal bool? RewriteIsInsertion { get; set; }
+
     /// <summary>Index of the first conversation message whose content changed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
     [JsonPropertyName("rewriteMessageIndex")]
     internal long? RewriteMessageIndex { get; set; }
+
+    /// <summary>Part kinds of the first rewritten message, for example text, image, or tool_call.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewritePartKinds")]
+    internal string[]? RewritePartKinds { get; set; }
+
+    /// <summary>Part kinds the first rewritten message had in the previous request.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewritePreviousPartKinds")]
+    internal string[]? RewritePreviousPartKinds { get; set; }
+
+    /// <summary>Role of the first rewritten message, when its position is exact.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewriteRole")]
+    internal string? RewriteRole { get; set; }
 
     /// <summary>Shape of the history rewrite, for example whether the history grew or shrank.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -5868,6 +6417,12 @@ public sealed partial class PromptCacheBreakData
     [JsonInclude]
     [JsonPropertyName("rewriteSource")]
     internal string[]? RewriteSource { get; set; }
+
+    /// <summary>Estimated prompt tokens before the earliest possible rewrite position.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("rewriteTokenOffset")]
+    internal long? RewriteTokenOffset { get; set; }
 
     /// <summary>Cached prefix tokens lost since the prior call.</summary>
     [JsonPropertyName("shortfallTokens")]
@@ -5982,7 +6537,7 @@ public sealed partial class ModelCallFailureData
     public ModelCallFailureKind? FailureKind { get; set; }
 
     /// <summary>Experimental HydraFusion attribution for this failed concrete model call.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fusion")]
     public FusionAttribution? Fusion { get; set; }
@@ -5997,18 +6552,18 @@ public sealed partial class ModelCallFailureData
     [JsonPropertyName("inferenceGateway")]
     public bool? InferenceGateway { get; set; }
 
-    /// <summary>What initiated this API call (e.g., "sub-agent", "mcp-sampling"); absent for user-initiated calls.</summary>
+    /// <summary>What initiated this failed API call, when reported (e.g., "sub-agent", "mcp-sampling"); absent for main-loop failures, whether user- or agent-initiated.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("initiator")]
     public string? Initiator { get; set; }
 
-    /// <summary>Internal correlation identifier for the qualifying instruction-update delivery consumed by this failed model request.</summary>
+    /// <summary>No longer emitted. Older events may still contain this internal correlation identifier for the qualifying instruction-update delivery consumed by this failed model request.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
     [JsonPropertyName("instructionUpdateDeliveryId")]
     internal string? InstructionUpdateDeliveryId { get; set; }
 
-    /// <summary>Event identifier of the latest canonical instruction update included in this failed model request.</summary>
+    /// <summary>No longer emitted. Older events may still contain this event identifier of the latest canonical instruction update included in this failed model request.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
     [JsonPropertyName("instructionUpdateLatestEventId")]
@@ -6065,7 +6620,7 @@ public sealed partial class ModelCallFailureData
     [JsonPropertyName("providerCallId")]
     public string? ProviderCallId { get; set; }
 
-    /// <summary>Fixed-set configured provider type of the bring-your-own-key model for the failed call: "openai", "azure", "anthropic", "local_model" (a user-configured local model), "winml" (a Copilot-managed Windows ML model), or "other". Never the caller-supplied provider name. Absent for Copilot-served models.</summary>
+    /// <summary>Fixed-set configured provider type of the bring-your-own-key model for the failed call: "openai", "azure", "anthropic", "google", "local_model" (a user-configured local model), "winml" (a Copilot-managed Windows ML model), or "other". Never the caller-supplied provider name. Absent for Copilot-served models.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
     [JsonPropertyName("providerType")]
@@ -6240,7 +6795,7 @@ public sealed partial class ModelCallFinishedData
 public sealed partial class ModelCallStartData
 {
     /// <summary>Experimental HydraFusion attribution for this concrete model call.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fusion")]
     public FusionAttribution? Fusion { get; set; }
@@ -6305,7 +6860,7 @@ public sealed partial class ToolExecutionStartData
     public bool? DisplayVerbatim { get; set; }
 
     /// <summary>Experimental HydraFusion attribution for this tool execution.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fusion")]
     public FusionAttribution? Fusion { get; set; }
@@ -6345,16 +6900,11 @@ public sealed partial class ToolExecutionStartData
     [JsonPropertyName("model")]
     public string? Model { get; set; }
 
-    /// <summary>Tool call ID of the parent tool invocation when this event originates from a sub-agent.</summary>
-    [EditorBrowsable(EditorBrowsableState.Never)]
-#if NET5_0_OR_GREATER
-    [Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "GHCP001")]
-#else
-    [Obsolete("This member is deprecated and will be removed in a future version.")]
-#endif
+    /// <summary>Host-owned call ID of the run_program invocation that requested this child tool. Its result is program input, not a model message; agent attribution remains independent.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("parentToolCallId")]
-    public string? ParentToolCallId { get; set; }
+    [JsonPropertyName("programToolCallId")]
+    public string? ProgramToolCallId { get; set; }
 
     /// <summary>Whether the selected tool descriptor explicitly classifies this call as read-only.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -6395,29 +6945,11 @@ public sealed partial class ToolExecutionStartData
     public string? TurnId { get; set; }
 }
 
-/// <summary>Deprecated merged replacement snapshot of shell output. Use tool.shell_output for append-only, stream-tagged output instead.</summary>
-[EditorBrowsable(EditorBrowsableState.Never)]
-#if NET5_0_OR_GREATER
-[Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "GHCP001")]
-#else
-[Obsolete("This member is deprecated and will be removed in a future version.")]
-#endif
-public sealed partial class ToolExecutionPartialResultData
-{
-    /// <summary>Merged replacement snapshot from the running shell, not an append-only chunk.</summary>
-    [JsonPropertyName("partialOutput")]
-    public required string PartialOutput { get; set; }
-
-    /// <summary>Tool call ID this partial result belongs to.</summary>
-    [JsonPropertyName("toolCallId")]
-    public required string ToolCallId { get; set; }
-}
-
 /// <summary>Live, append-only shell output. Not persisted or replayed to late subscribers. Text is decoded and redacted per chunk; chunks need not contain complete lines.</summary>
 public sealed partial class ToolShellOutputData
 {
     /// <summary>Experimental HydraFusion attribution of the staged phase whose tool call produced this output. Absent outside a staged phase.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fusion")]
     public FusionAttribution? Fusion { get; set; }
@@ -6448,7 +6980,7 @@ public sealed partial class ToolExecutionProgressData
     public required string ProgressMessage { get; set; }
 
     /// <summary>Client-only structured progress metadata. Not model-facing tool output.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("structuredContent")]
     public JsonElement? StructuredContent { get; set; }
@@ -6472,13 +7004,13 @@ public sealed partial class ToolExecutionCompleteData
     public ToolExecutionCompleteError? Error { get; set; }
 
     /// <summary>Experimental. File mutations actually committed by a built-in file editing tool, in execution order. Present on successful edits and on partial failures when earlier mutations were committed. Paths are absolute in the session filesystem namespace.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fileEdits")]
     public ToolExecutionCompleteFileEdit[]? FileEdits { get; set; }
 
     /// <summary>Experimental HydraFusion attribution for this tool completion.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fusion")]
     public FusionAttribution? Fusion { get; set; }
@@ -6494,7 +7026,7 @@ public sealed partial class ToolExecutionCompleteData
     public bool? IsUserRequested { get; set; }
 
     /// <summary>FIDES IFC label projected from tool ingress metadata (MCP `CallToolResult._meta` or synthesized built-in ingress labels). Persisted as `{ ifc: ... }` so the label survives session resume, including model-visible failure results. Experimental.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("mcpMeta")]
     public JsonElement? McpMeta { get; set; }
@@ -6504,16 +7036,11 @@ public sealed partial class ToolExecutionCompleteData
     [JsonPropertyName("model")]
     public string? Model { get; set; }
 
-    /// <summary>Tool call ID of the parent tool invocation when this event originates from a sub-agent.</summary>
-    [EditorBrowsable(EditorBrowsableState.Never)]
-#if NET5_0_OR_GREATER
-    [Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "GHCP001")]
-#else
-    [Obsolete("This member is deprecated and will be removed in a future version.")]
-#endif
+    /// <summary>Host-owned call ID of the run_program invocation that requested this child tool. Its result is program input, not a model message; agent attribution remains independent.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("parentToolCallId")]
-    public string? ParentToolCallId { get; set; }
+    [JsonPropertyName("programToolCallId")]
+    public string? ProgramToolCallId { get; set; }
 
     /// <summary>Tool execution result on success.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -6531,7 +7058,7 @@ public sealed partial class ToolExecutionCompleteData
     public bool? Sandboxed { get; set; }
 
     /// <summary>Experimental shell completion facts captured before the persisted result contents are stripped.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("shellExecution")]
     public ToolExecutionCompleteShellExecution? ShellExecution { get; set; }
@@ -6555,7 +7082,7 @@ public sealed partial class ToolExecutionCompleteData
     public IDictionary<string, JsonElement>? ToolTelemetry { get; set; }
 
     /// <summary>Provider-reported usage of a separately metered runtime-owned tool operation, independent of the conversation model. Present on success or failure when usage is known. Experimental.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("toolUsage")]
     public ToolExecutionUsage? ToolUsage { get; set; }
@@ -6824,6 +7351,11 @@ public sealed partial class SubagentStartedData
     [JsonPropertyName("executionMode")]
     public string? ExecutionMode { get; set; }
 
+    /// <summary>Interaction ID inherited from the user action that started this sub-agent.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("interactionId")]
+    public string? InteractionId { get; set; }
+
     /// <summary>Model the sub-agent will run with, when known at start.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("model")]
@@ -6839,7 +7371,7 @@ public sealed partial class SubagentStartedData
     [JsonPropertyName("parentId")]
     public string? ParentId { get; set; }
 
-    /// <summary>Whether this sub-agent can be resumed. Currently always false.</summary>
+    /// <summary>Whether a later session resume may continue this sub-agent if its session ends before it does.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("resumable")]
     public bool? Resumable { get; set; }
@@ -6928,6 +7460,11 @@ public sealed partial class SubagentCompletedData
     [JsonPropertyName("firstDispatchedModel")]
     public string? FirstDispatchedModel { get; set; }
 
+    /// <summary>Interaction ID of the user action that produced this sub-agent turn.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("interactionId")]
+    public string? InteractionId { get; set; }
+
     /// <summary>Model used by the sub-agent.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("model")]
@@ -7004,6 +7541,11 @@ public sealed partial class SubagentFailedData
     [JsonPropertyName("firstDispatchedModel")]
     public string? FirstDispatchedModel { get; set; }
 
+    /// <summary>Interaction ID of the user action that produced this sub-agent turn.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("interactionId")]
+    public string? InteractionId { get; set; }
+
     /// <summary>Model selected for the sub-agent, when known.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("model")]
@@ -7046,6 +7588,7 @@ public sealed partial class SubagentSelectedData
     public required string AgentName { get; set; }
 
     /// <summary>List of tool names available to this agent, or null for all tools.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("tools")]
     public string[]? Tools { get; set; }
 }
@@ -7216,7 +7759,7 @@ public sealed partial class InstructionUpdateData
     [JsonPropertyName("name")]
     public string? Name { get; set; }
 
-    /// <summary>Whether this update was recorded after the conversation's initial user message.</summary>
+    /// <summary>No longer emitted. Older events may still record whether this update was recorded after the conversation's initial user message.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonInclude]
     [JsonPropertyName("postInitial")]
@@ -7243,6 +7786,11 @@ public sealed partial class SystemNotificationData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("responsesReasoning")]
     public ResponsesReasoning? ResponsesReasoning { get; set; }
+
+    /// <summary>Provider output format anchored before this model-facing message for cache-stable replay.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("responsesTextFormat")]
+    public ResponsesTextFormat? ResponsesTextFormat { get; set; }
 }
 
 /// <summary>Permission request notification requiring client approval with request details.</summary>
@@ -7254,13 +7802,13 @@ public sealed partial class PermissionRequestedData
     public SessionMode? AgentMode { get; set; }
 
     /// <summary>Canonical runtime-owned Assisted Permissions assessment. New runtimes emit this for every permission request; absence means the event predates this field. Consumers must use `permission.completed` for the final permission result.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApprovalAssessment")]
     public AssistedApprovalAssessment? AssistedApprovalAssessment { get; set; }
 
     /// <summary>Experimental HydraFusion attribution of the staged phase whose tool call raised this request. Absent outside a staged phase.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("fusion")]
     public FusionAttribution? Fusion { get; set; }
@@ -7283,6 +7831,11 @@ public sealed partial class PermissionRequestedData
     /// <summary>Details of the permission being requested.</summary>
     [JsonPropertyName("permissionRequest")]
     public required PermissionRequest PermissionRequest { get; set; }
+
+    /// <summary>Program invocation owning this permission request. Its child call must not be resumed independently.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("programToolCallId")]
+    public string? ProgramToolCallId { get; set; }
 
     /// <summary>Derived user-facing permission prompt details for UI consumers.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -7318,7 +7871,7 @@ public sealed partial class PermissionCompletedData
     public TaskBlocker? Blocker { get; set; }
 
     /// <summary>Who decided this permission request. Absent on completions recorded before this field existed, which consumers must treat as "not a human decision" rather than assuming one. Authorization records are minted only for `human_response`; an assisted-approval verdict, a host policy, an unattended fallback, and a hook resolution all produce the same `result` a person does, so this is the only field that distinguishes them.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("decisionSource")]
     public PermissionDecisionSource? DecisionSource { get; set; }
@@ -7343,155 +7896,155 @@ public sealed partial class PermissionCompletedData
 }
 
 /// <summary>Historical decode-only receipt from the retired Assisted Permissions authorization extractor. Current runtimes ignore it for permission decisions.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionCarriedForwardData
 {
     /// <summary>Always `authorization_carry_forward`. Stated explicitly so a consumer reading this event cannot mistake it for a human, host-policy, or assisted-approval decision.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("decisionSource")]
     public required PermissionDecisionSource DecisionSource { get; set; }
 
     /// <summary>Identity of the prior authorization record that contained the proposal.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("recordId")]
     public required string RecordId { get; set; }
 
     /// <summary>Authorization edge minted for this admission. Not a prompt id: no prompt was raised, so no client should expect a request with this id.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("requestId")]
     public required string RequestId { get; set; }
 
     /// <summary>Tool call this admission authorizes. Its execution receipts the prior grant, which is how a single-effect approval is spent rather than carried forward again.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("toolCallId")]
     public required string ToolCallId { get; set; }
 }
 
 /// <summary>Historical decode-only claim from the retired Assisted Permissions authorization extractor. Current runtimes preserve the payload but do not establish authority from it.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionMessageAuthorizationData
 {
     /// <summary>The kind of effect authorized, as an action-class identifier.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("actionClass")]
     public required string ActionClass { get; set; }
 
     /// <summary>Whether the claim granted or denied authority.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("polarity")]
     public required PermissionMessageAuthorizationPolarity Polarity { get; set; }
 
     /// <summary>Deterministic identity of the record, derived from the turn and span offsets so re-extracting the same span mints nothing new.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("recordId")]
     public required string RecordId { get; set; }
 
     /// <summary>End byte offset of the authorizing span within the turn.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("spanEnd")]
     public required long SpanEnd { get; set; }
 
     /// <summary>Start byte offset of the authorizing span within the turn.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("spanStart")]
     public required long SpanStart { get; set; }
 
     /// <summary>Concrete named targets that appear verbatim inside the span.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("targetMembers")]
     public string[]? TargetMembers { get; set; }
 
     /// <summary>The task the permission is scoped to, when the human named one.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("task")]
     public string? Task { get; set; }
 
     /// <summary>The human turn the quoted span was read from.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("turnIndex")]
     public required long TurnIndex { get; set; }
 
     /// <summary>The trusted version discriminator, when one exists. Exact shell-command grants carry the byte-identical commands grounded in the human span; world-derived classes carry a file object, remote tip, or runner only when that state was captured safely. An opaque object mirroring the runtime's adjacently-tagged resolution.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("world")]
     public JsonElement? World { get; set; }
 }
 
 /// <summary>Historical decode-only extractor progress marker. Current runtimes do not run or resume extraction from it.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionMessageAuthorizationReadData
 {
     /// <summary>Whether this read activates ongoing message-backed extraction. False for a contextual-assent-only pass while auto-approval is off, so unrelated future messages remain outside extraction.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("activatesExtraction")]
     public bool? ActivatesExtraction { get; set; }
 
     /// <summary>The human turn that was read by the proposer.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("turnIndex")]
     public required long TurnIndex { get; set; }
 }
 
 /// <summary>Historical decode-only degradation marker from the retired extractor. Current runtimes ignore it for permission decisions.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionMessageAuthorizationDegradedData
 {
     /// <summary>The human turn that could not be represented safely.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("turnIndex")]
     public required long TurnIndex { get; set; }
 }
 
 /// <summary>Historical decode-only contextual-assent marker. Current runtimes do not project it into the conversation or permission flow.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionAssentDetectedData
 {
     /// <summary>Permission request the likely assent may refer to. The runtime derives this from the preceding durable blocker; the human message and extraction model do not choose it.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("requestId")]
     public required string RequestId { get; set; }
 
     /// <summary>Human turn whose text triggered the deterministic assent recognizer.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("turnIndex")]
     public required long TurnIndex { get; set; }
 }
 
 /// <summary>Historical decode-only contextual authorization claim. Current runtimes preserve the payload but do not establish authority from it.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionContextualAuthorizationData
 {
     /// <summary>Whether the contextual human span granted or denied authority.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("polarity")]
     public required PermissionMessageAuthorizationPolarity Polarity { get; set; }
 
     /// <summary>Deterministic identity of the contextual message grant.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("recordId")]
     public required string RecordId { get; set; }
 
     /// <summary>Original blocked permission request selected by deterministic event ordering, never by the extraction model.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("requestId")]
     public required string RequestId { get; set; }
 
     /// <summary>End byte offset of the contextual decision span within the turn.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("spanEnd")]
     public required long SpanEnd { get; set; }
 
     /// <summary>Start byte offset of the contextual decision span within the turn.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("spanStart")]
     public required long SpanStart { get; set; }
 
     /// <summary>Human turn containing the contextual decision.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("turnIndex")]
     public required long TurnIndex { get; set; }
 }
@@ -7508,6 +8061,11 @@ public sealed partial class UserInputRequestedData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("choices")]
     public string[]? Choices { get; set; }
+
+    /// <summary>Runtime-advertised image attachment support. Absent when images are unsupported.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("imageAttachmentConstraints")]
+    public UserInputImageAttachmentConstraints? ImageAttachmentConstraints { get; set; }
 
     /// <summary>The question or prompt to present to the user.</summary>
     [JsonPropertyName("question")]
@@ -7531,6 +8089,15 @@ public sealed partial class UserInputCompletedData
     [JsonPropertyName("answer")]
     public string? Answer { get; set; }
 
+    /// <summary>
+    /// Optional image payloads from completion sources that include them.
+    /// Runtime notifications omit this field; accepted images are available
+    /// in the associated canonical tool.execution_complete result.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("attachments")]
+    public UserInputImageAttachment[]? Attachments { get; set; }
+
     /// <summary>Request ID of the resolved user input request; clients should dismiss any UI for this request.</summary>
     [JsonPropertyName("requestId")]
     public required string RequestId { get; set; }
@@ -7544,6 +8111,11 @@ public sealed partial class UserInputCompletedData
 /// <summary>Elicitation request; may be form-based (structured input) or URL-based (browser redirect).</summary>
 public sealed partial class ElicitationRequestedData
 {
+    /// <summary>Request metadata. Only built-in ask_user advertises github.com/copilot/ask-user-images version 1 with imageAttachmentConstraints and eligible fieldNames. Absence means image answers are unsupported. Hosts must also use a supported local SDK transport.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("_meta")]
+    public IDictionary<string, JsonElement>? Meta { get; set; }
+
     /// <summary>The source that initiated the request (MCP server name, or absent for agent-initiated).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("elicitationSource")]
@@ -7586,6 +8158,11 @@ public sealed partial class ElicitationRequestedData
 /// <summary>Elicitation request completion with the user's response.</summary>
 public sealed partial class ElicitationCompletedData
 {
+    /// <summary>Response metadata. Built-in ask_user image answers use github.com/copilot/ask-user-images version 1 with attachments keyed by requested form property; primitive content is unchanged. Not an MCP image-response standard.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("_meta")]
+    public IDictionary<string, JsonElement>? Meta { get; set; }
+
     /// <summary>The user action: "accept" (submitted form), "decline" (explicitly refused), or "cancel" (dismissed).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("action")]
@@ -7766,7 +8343,7 @@ public sealed partial class SessionCustomNotificationData
 }
 
 /// <summary>Ordered output and terminal state for a transient query that does not modify conversation history.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class UiEphemeralQueryData
 {
     /// <summary>Full response text, present for the `completed` phase.</summary>
@@ -7800,6 +8377,12 @@ public sealed partial class ExternalToolRequestedData
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("arguments")]
     public JsonElement? Arguments { get; set; }
+
+    /// <summary>Whether the tool definition had an SDK handler when this request was dispatched.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("hasHandler")]
+    internal bool? HasHandler { get; set; }
 
     /// <summary>Stable provider identity captured with an extension-owned tool definition; hosts use it to route the request to the same provider that was offered to the model.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -8025,8 +8608,8 @@ public sealed partial class SessionLimitsExhaustedCompletedData
     public required SessionLimitsExhaustedResponse Response { get; set; }
 }
 
-/// <summary>Auto Intent resolution: the concrete model an auto-mode session settled on, and why. Published when Auto settles on a model that differs from the one it last published in the current Auto selection, so a routing check that keeps the same model does not repeat it; selecting a model, switching Auto tiers, or returning to Auto starts a new selection. Lets SDK clients render the chosen model and the full reason it was picked. The core selection fields (chosenModel/reasoningBucket/categoryScores) are stable; the routing-analytics fields (predictedLabel/confidence/candidateModels) mirror the upstream intent service and may evolve, hence the event's experimental stability.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+/// <summary>Auto or Fusion Single resolution: the concrete model the session settled on, with an optional explanation. Published when routing selects a model that differs from the one last published in the current selection; selecting a model, switching Auto tiers, or returning to Auto starts a new selection. Does not change the user's selected model or tier. Lets SDK clients render the chosen model and its selection notice. The core selection fields (chosenModel/reasoningBucket/categoryScores) are stable; the routing-analytics fields (predictedLabel/confidence/candidateModels) mirror the upstream intent service and may evolve, hence the event's experimental stability.</summary>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionAutoModeResolvedData
 {
     /// <summary>The effective Auto routing preference at publication, including managed defaults. Recorded so resume can distinguish an unchanged preference from a tier switch. Absent when no preference is known or in older session histories.</summary>
@@ -8103,7 +8686,7 @@ public sealed partial class SessionAutoModeResolvedData
     [JsonPropertyName("routingMethod")]
     public string? RoutingMethod { get; set; }
 
-    /// <summary>Short human-readable sentence from the routing service explaining why this model was chosen, for display alongside the model. Present only when the service supplied one: it is omitted for on-device selections, when the service did not provide an explanation, and when a replayed decision made no routing call. The text is display-only and drawn from a fixed catalogue; several distinct routing categories share identical wording, so it cannot be used to recover the category or keyed on programmatically.</summary>
+    /// <summary>Short human-readable selection notice. Auto forwards the routing service's explanation when supplied; Fusion Single supplies a neutral announcement of the selected model, without inventing a routing rationale. Otherwise omitted when no explanation is available. The text is display-only: several distinct routing categories share identical wording, so it cannot be used to recover the category or keyed on programmatically.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("selectionReason")]
     public string? SelectionReason { get; set; }
@@ -8115,7 +8698,7 @@ public sealed partial class SessionAutoModeResolvedData
 }
 
 /// <summary>Experimental transient presentation-neutral progress for organization-required plugin preparation. Clients should localize the phase copy and display plugin specs without translating them.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionManagedPluginProgressData
 {
     /// <summary>Current preparation phase.</summary>
@@ -8128,7 +8711,7 @@ public sealed partial class SessionManagedPluginProgressData
 }
 
 /// <summary>Effective enterprise managed settings and contributing channels. Session events report applied policy; sessionless resolve reports an account/device snapshot, and compose reports a non-applying preview of candidate documents. Device values take precedence over server values, then the policy helper, per ordinary key, while permissions compose restrictively. Session-local SDK-client policy is included only in session results. Marked experimental while the managed-settings surface stabilizes.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionManagedSettingsResolvedData
 {
     /// <summary>Whether an explicit enterprise policy restriction disables bypass-permissions ("yolo") mode for this session. Deny-wins across layers; an unresolved policy does not force this on by itself.</summary>
@@ -8197,7 +8780,7 @@ public sealed partial class SessionManagedSettingsResolvedData
 }
 
 /// <summary>Runtime enforcement of enterprise managed settings: fires when the session blocks or caps a runtime action because enterprise policy governs it, so SDK clients can explain *why* an action was governed. Unlike `session.managed_settings_resolved` (which reports *what* is managed), this reports a concrete governed action — e.g. a user or host tried to turn on bypass permissions or Assisted Permissions while the corresponding policy disables it. Emitted live (not persisted to the session event log) on user/host-initiated attempts only, never for silent policy application. Marked experimental while the managed-settings surface stabilizes.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionManagedSettingsEnforcedData
 {
     /// <summary>The category of runtime action that managed policy governed.</summary>
@@ -8331,7 +8914,7 @@ public sealed partial class SessionBackgroundTasksChangedData
 }
 
 /// <summary>Ephemeral invalidation signal for a changed workflow run.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class WorkflowRunUpdatedData
 {
     /// <summary>Monotonic revision now available for the run.</summary>
@@ -8344,7 +8927,7 @@ public sealed partial class WorkflowRunUpdatedData
 }
 
 /// <summary>Ephemeral signal that a workflow run attempt began executing.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class WorkflowRunStartedData
 {
     /// <summary>Attempt number this start committed; a resumed run increments it.</summary>
@@ -8361,7 +8944,7 @@ public sealed partial class WorkflowRunStartedData
 }
 
 /// <summary>Ephemeral signal that a workflow run reached a terminal status.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class WorkflowRunSettledData
 {
     /// <summary>AI credits this run consumed, in nano-AIU.</summary>
@@ -8393,9 +8976,19 @@ public sealed partial class WorkflowRunSettledData
 /// <summary>Payload of `session.skills_loaded` listing resolved skill metadata.</summary>
 public sealed partial class SessionSkillsLoadedData
 {
+    /// <summary>Errors from the published skill catalog. Older hosts can omit this snapshot.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("errors")]
+    public string[]? Errors { get; set; }
+
     /// <summary>Array of resolved skill metadata.</summary>
     [JsonPropertyName("skills")]
     public required SkillsLoadedSkill[] Skills { get; set; }
+
+    /// <summary>Warnings from the published skill catalog. Older hosts can omit this snapshot.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("warnings")]
+    public string[]? Warnings { get; set; }
 }
 
 /// <summary>Payload of `session.custom_agents_updated` with loaded custom agents plus non-fatal warnings and fatal errors.</summary>
@@ -8510,7 +9103,7 @@ public sealed partial class SessionExtensionsLoadedData
 }
 
 /// <summary>Payload of `session.canvas.opened` with canvas instance and provider IDs plus optional icon, title, status, URL, and input.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasOpenedData
 {
     /// <summary>Provider-local canvas identifier.</summary>
@@ -8557,7 +9150,7 @@ public sealed partial class SessionCanvasOpenedData
 }
 
 /// <summary>Payload of `session.canvas.registry_changed` listing the canvas declarations currently available.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasRegistryChangedData
 {
     /// <summary>Canvas declarations currently available.</summary>
@@ -8566,7 +9159,7 @@ public sealed partial class SessionCanvasRegistryChangedData
 }
 
 /// <summary>Payload of `session.canvas.closed` with the closed canvas instance ID, provider ID, and canvas ID.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasClosedData
 {
     /// <summary>Provider-local canvas identifier.</summary>
@@ -8585,7 +9178,7 @@ public sealed partial class SessionCanvasClosedData
 }
 
 /// <summary>Transient signal that an open canvas instance's provider has dropped (for example the extension is reloading mid-session). The host should keep the panel mounted and surface a reconnecting affordance rather than tearing it down; a subsequent `session.canvas.opened` for the same instanceId clears the affordance once the provider reconnects with a fresh url. Ephemeral and never persisted, so it is never replayed on cold resume.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasUnavailableData
 {
     /// <summary>Provider-local canvas identifier.</summary>
@@ -8604,7 +9197,7 @@ public sealed partial class SessionCanvasUnavailableData
 }
 
 /// <summary>Durable record that a canvas instance is open, used to restore open canvases on cold session resume. Intentionally omits the transient url and availability.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasRecordedData
 {
     /// <summary>Provider-local canvas identifier.</summary>
@@ -8633,7 +9226,7 @@ public sealed partial class SessionCanvasRecordedData
 }
 
 /// <summary>Durable record that a canvas instance was closed, superseding a prior instance_recorded during resume replay.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class SessionCanvasRemovedData
 {
     /// <summary>Provider-local canvas identifier.</summary>
@@ -8699,6 +9292,123 @@ public sealed partial class McpAppToolCallCompleteData
     public required string ToolName { get; set; }
 }
 
+/// <summary>An IDE connection on the runtime host.</summary>
+/// <remarks>Nested data type for <c>IdeConnectedInfo</c>.</remarks>
+public sealed partial class IdeConnectedInfo
+{
+    /// <summary>IDE display name.</summary>
+    [JsonPropertyName("ideName")]
+    public required string IdeName { get; set; }
+
+    /// <summary>IDE lock file path on the runtime host.</summary>
+    [JsonPropertyName("lockFilePath")]
+    public required string LockFilePath { get; set; }
+
+    /// <summary>IDE process identifier on the runtime host.</summary>
+    [JsonPropertyName("pid")]
+    public required long Pid { get; set; }
+
+    /// <summary>Registered MCP server name.</summary>
+    [JsonPropertyName("serverName")]
+    public required string ServerName { get; set; }
+
+    /// <summary>Absolute workspace path on the runtime host.</summary>
+    [JsonPropertyName("workspaceFolder")]
+    public required string WorkspaceFolder { get; set; }
+}
+
+/// <summary>A zero-based location in an IDE document.</summary>
+/// <remarks>Nested data type for <c>IdePosition</c>.</remarks>
+public sealed partial class IdePosition
+{
+    /// <summary>Zero-based character offset.</summary>
+    [JsonPropertyName("character")]
+    public required double Character { get; set; }
+
+    /// <summary>Zero-based line number.</summary>
+    [JsonPropertyName("line")]
+    public required double Line { get; set; }
+}
+
+/// <summary>The active selection range in an IDE document.</summary>
+/// <remarks>Nested data type for <c>IdeSelectionRange</c>.</remarks>
+public sealed partial class IdeSelectionRange
+{
+    /// <summary>End position.</summary>
+    [JsonPropertyName("end")]
+    public required IdePosition End { get; set; }
+
+    /// <summary>Whether the selection contains no text.</summary>
+    [JsonPropertyName("isEmpty")]
+    public required bool IsEmpty { get; set; }
+
+    /// <summary>Start position.</summary>
+    [JsonPropertyName("start")]
+    public required IdePosition Start { get; set; }
+}
+
+/// <summary>A validated live IDE selection.</summary>
+/// <remarks>Nested data type for <c>IdeSelection</c>.</remarks>
+public sealed partial class IdeSelection
+{
+    /// <summary>Whether the selection is current.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("current")]
+    public bool? Current { get; set; }
+
+    /// <summary>Document path on the runtime host.</summary>
+    [JsonPropertyName("filePath")]
+    public required string FilePath { get; set; }
+
+    /// <summary>Document URL supplied by the IDE.</summary>
+    [JsonPropertyName("fileUrl")]
+    public required string FileUrl { get; set; }
+
+    /// <summary>Selection endpoints and empty state.</summary>
+    [JsonPropertyName("selection")]
+    public required IdeSelectionRange Selection { get; set; }
+
+    /// <summary>Selected document text.</summary>
+    [JsonPropertyName("text")]
+    public required string Text { get; set; }
+}
+
+/// <summary>The endpoints of an IDE file reference.</summary>
+/// <remarks>Nested data type for <c>IdeRange</c>.</remarks>
+public sealed partial class IdeRange
+{
+    /// <summary>End position.</summary>
+    [JsonPropertyName("end")]
+    public required IdePosition End { get; set; }
+
+    /// <summary>Start position.</summary>
+    [JsonPropertyName("start")]
+    public required IdePosition Start { get; set; }
+}
+
+/// <summary>A validated IDE request to attach a file or selected text.</summary>
+/// <remarks>Nested data type for <c>IdeFileReference</c>.</remarks>
+public sealed partial class IdeFileReference
+{
+    /// <summary>Document path on the runtime host.</summary>
+    [JsonPropertyName("filePath")]
+    public required string FilePath { get; set; }
+
+    /// <summary>Document URL supplied by the IDE.</summary>
+    [JsonPropertyName("fileUrl")]
+    public required string FileUrl { get; set; }
+
+    /// <summary>Selected text, or null for a whole file.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    [JsonPropertyName("selectedText")]
+    public string? SelectedText { get; set; }
+
+    /// <summary>Selected range, or null for a whole file.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    [JsonPropertyName("selection")]
+    public IdeRange? Selection { get; set; }
+}
+
 /// <summary>Working directory and git context at session start.</summary>
 /// <remarks>Nested data type for <c>WorkingDirectoryContext</c>.</remarks>
 public sealed partial class WorkingDirectoryContext
@@ -8752,7 +9462,7 @@ public sealed partial class WorkingDirectoryContext
 /// <remarks>Nested data type for <c>SessionLimitsConfig</c>.</remarks>
 public sealed partial class SessionLimitsConfig
 {
-    /// <summary>Maximum AI Credits allowed across the session's current accounting window.</summary>
+    /// <summary>Maximum AI Credits allowed across the session's current accounting window. When setting a limit, the value must be at least 30 and greater than the AI Credits the session has already used.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("maxAiCredits")]
     public double? MaxAiCredits { get; set; }
@@ -8944,15 +9654,15 @@ public sealed partial class UsageMetricsModelMetricTokenDetail
 /// <remarks>Nested data type for <c>UsageMetricsModelMetricUsage</c>.</remarks>
 public sealed partial class UsageMetricsModelMetricUsage
 {
-    /// <summary>Total tokens read from prompt cache.</summary>
+    /// <summary>Total input tokens read from prompt cache; included in inputTokens.</summary>
     [JsonPropertyName("cacheReadTokens")]
     public required long CacheReadTokens { get; set; }
 
-    /// <summary>Total tokens written to prompt cache.</summary>
+    /// <summary>Total input tokens written to prompt cache; included in inputTokens.</summary>
     [JsonPropertyName("cacheWriteTokens")]
     public required long CacheWriteTokens { get; set; }
 
-    /// <summary>Total input tokens consumed.</summary>
+    /// <summary>Total input tokens consumed, including cache-read and cache-write tokens.</summary>
     [JsonPropertyName("inputTokens")]
     public required long InputTokens { get; set; }
 
@@ -8999,19 +9709,24 @@ public sealed partial class UsageMetricsModelMetric
     public required UsageMetricsModelMetricUsage Usage { get; set; }
 }
 
-/// <summary>Usage attributed to one agent instance, including its identity, API duration, AI units, and per-model breakdown.</summary>
+/// <summary>Usage summed across invocations of one configured agent.</summary>
 /// <remarks>Nested data type for <c>UsageMetricsAgentMetric</c>.</remarks>
 public sealed partial class UsageMetricsAgentMetric
 {
-    /// <summary>Human-readable label for this subagent invocation, copied from the originating `subagent.started` event. For task-tool subagents this is the invocation's task description rather than the agent's configured display name, so group by `agentName` for stable per-agent labels.</summary>
+    /// <summary>Legacy invocation label. Omitted from name-aggregated metrics because task descriptions differ between invocations.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("agentDisplayName")]
     public string? AgentDisplayName { get; set; }
 
-    /// <summary>Configured agent name, when this is a subagent.</summary>
+    /// <summary>Configured agent name with plugin namespace separators normalized from `/` to `:`, when this is a subagent.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("agentName")]
     public string? AgentName { get; set; }
+
+    /// <summary>Number of distinct subagent starts in this aggregate. Omitted for main and in legacy instance-keyed metrics.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("invocationCount")]
+    public long? InvocationCount { get; set; }
 
     /// <summary>Per-model usage for this agent, keyed by model identifier.</summary>
     [JsonPropertyName("modelMetrics")]
@@ -9050,7 +9765,7 @@ public sealed partial class UsageMetricsCodeChanges
 
 /// <summary>A neutral reference to the model provider that produced a model: an opaque id, a human-readable label, and the provider kind. Carried on each enumerated Model so consumers can group by provider without reaching into a provider-shaped internal type.</summary>
 /// <remarks>Nested data type for <c>ModelProviderRef</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class ModelProviderRef
 {
     /// <summary>Opaque, stable id of the provider that produced this model. Matches the enumerated `ModelProviderDescriptor.id`.</summary>
@@ -9080,10 +9795,12 @@ public sealed partial class UsageMetricsProviderModelMetric
     public string? ModelDisplayName { get; set; }
 
     /// <summary>Model identity, or null for legacy aggregate-only usage.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("modelId")]
     public string? ModelId { get; set; }
 
     /// <summary>Provider identity and product label captured when the call was dispatched; null when unknown.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("provider")]
     public ModelProviderRef? Provider { get; set; }
 }
@@ -9101,7 +9818,7 @@ public sealed partial class UsageMetricsTokenDetail
 /// <remarks>Nested data type for <c>UsageGetMetricsResult</c>.</remarks>
 public sealed partial class UsageGetMetricsResult
 {
-    /// <summary>Per-agent usage metrics, keyed by agent instance identifier. The main conversation uses the stable key `main`.</summary>
+    /// <summary>Usage summed by configured agent name, not invocation ID. Plugin namespace separators `/` normalize to `:` before key escaping; `plugin/helper` uses `plugin:helper`. Reserved keys are `main` for the main conversation and `unknown` for unnamed subagents. After normalization, names equal to either reserved key or beginning with `agent:` are prefixed with `agent:`.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("agentMetrics")]
     public IDictionary<string, UsageMetricsAgentMetric>? AgentMetrics { get; set; }
@@ -9173,13 +9890,13 @@ public sealed partial class UsageGetMetricsResult
 public sealed partial class ShutdownModelMetricRequests
 {
     /// <summary>Cumulative cost multiplier for requests to this model.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("cost")]
     public double? Cost { get; set; }
 
     /// <summary>Total number of API requests made to this model.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("count")]
     public long? Count { get; set; }
@@ -9234,7 +9951,7 @@ public sealed partial class ShutdownModelMetric
     public IDictionary<string, ShutdownModelMetricTokenDetail>? TokenDetails { get; set; }
 
     /// <summary>Accumulated nano-AI units cost for this model.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("totalNanoAiu")]
     public double? TotalNanoAiu { get; set; }
@@ -9244,19 +9961,24 @@ public sealed partial class ShutdownModelMetric
     public required ShutdownModelMetricUsage Usage { get; set; }
 }
 
-/// <summary>Usage attributed to one agent instance at session shutdown.</summary>
+/// <summary>Usage summed across invocations of one configured agent at session shutdown.</summary>
 /// <remarks>Nested data type for <c>ShutdownAgentMetric</c>.</remarks>
 public sealed partial class ShutdownAgentMetric
 {
-    /// <summary>Human-readable label for this subagent invocation, copied from the originating `subagent.started` event. For task-tool subagents this is the invocation's task description rather than the agent's configured display name, so group by `agentName` for stable per-agent labels.</summary>
+    /// <summary>Legacy invocation label. Omitted from name-aggregated metrics because task descriptions differ between invocations.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("agentDisplayName")]
     public string? AgentDisplayName { get; set; }
 
-    /// <summary>Configured agent name, when this is a subagent.</summary>
+    /// <summary>Configured agent name with plugin namespace separators normalized from `/` to `:`, when this is a subagent.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("agentName")]
     public string? AgentName { get; set; }
+
+    /// <summary>Number of distinct subagent starts in this aggregate. Omitted for main and in legacy instance-keyed metrics.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("invocationCount")]
+    public long? InvocationCount { get; set; }
 
     /// <summary>Per-model usage for this agent, keyed by model identifier.</summary>
     [JsonPropertyName("modelMetrics")]
@@ -9371,7 +10093,7 @@ public sealed partial class ProviderQuotaBudgetMetadata
 
 /// <summary>An authoritative monthly usage reading for the observation's provider, account, and service.</summary>
 /// <remarks>Nested data type for <c>ProviderMonthlyUsage</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class ProviderMonthlyUsage
 {
     /// <summary>Nonnegative finite consumption reported by the service, preserving zero and fractions. Present only when state is available; never computed from tokens or balance differences.</summary>
@@ -9409,7 +10131,7 @@ public sealed partial class ProviderMonthlyUsage
 
 /// <summary>An account quota reading. Absence of a quantity is unknown, never zero.</summary>
 /// <remarks>Nested data type for <c>ProviderQuotaState</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class ProviderQuotaState
 {
     /// <summary>Whether the service permits access, independently of balance.</summary>
@@ -9508,6 +10230,54 @@ public sealed partial class ProviderQuotaState
     public required ProviderQuotaUnit Unit { get; set; }
 }
 
+/// <summary>Why the provider could not determine a sensitivity label.</summary>
+/// <remarks>Nested data type for <c>SensitivityLabelFailure</c>.</remarks>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+public sealed partial class SensitivityLabelFailure
+{
+    /// <summary>Provider-defined failure category.</summary>
+    [JsonPropertyName("category")]
+    public required string Category { get; set; }
+
+    /// <summary>Whether the provider reported that retrying the request may determine a label.</summary>
+    [JsonPropertyName("retryable")]
+    public required bool Retryable { get; set; }
+
+    /// <summary>Status code the provider reported for the failure, when present.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("status")]
+    public int? Status { get; set; }
+}
+
+/// <summary>A Microsoft Purview sensitivity label, as applied to a model request or reported by a tool result.</summary>
+/// <remarks>Nested data type for <c>SensitivityLabel</c>.</remarks>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+public sealed partial class SensitivityLabel
+{
+    /// <summary>Display color of the label, when the provider supplied one.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("color")]
+    public string? Color { get; set; }
+
+    /// <summary>Label identifier, a lowercase hyphenated GUID.</summary>
+    [JsonPropertyName("id")]
+    public required string Id { get; set; }
+
+    /// <summary>Whether the label encrypts content, when the provider stated it explicitly. Absent means unknown.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("isEncrypted")]
+    public bool? IsEncrypted { get; set; }
+
+    /// <summary>Display name of the label.</summary>
+    [JsonPropertyName("name")]
+    public required string Name { get; set; }
+
+    /// <summary>Tooltip text describing the label, when the provider supplied one.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("tooltip")]
+    public string? Tooltip { get; set; }
+}
+
 /// <summary>End-to-end timing of a compaction attempt and the configuration it ran under, measured from the start of the compaction to its terminal event.</summary>
 /// <remarks>Nested data type for <c>CompactionCompleteAttemptMetrics</c>.</remarks>
 internal sealed partial class CompactionCompleteAttemptMetrics
@@ -9532,6 +10302,18 @@ internal sealed partial class CompactionCompleteAttemptMetrics
     [JsonPropertyName("cancelledRequestCount")]
     internal long? CancelledRequestCount { get; set; }
 
+    /// <summary>Bounded outcome of the capacity catalog refresh: "not_applicable", "not_needed", "succeeded", "failed" or "capacity_unavailable".</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("capacityRefreshOutcome")]
+    internal string? CapacityRefreshOutcome { get; set; }
+
+    /// <summary>How the summarizer's context capacity was established: "authoritative" or "threshold_inferred".</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("capacitySource")]
+    internal string? CapacitySource { get; set; }
+
     /// <summary>The deadline limit that ended the compaction, in milliseconds. Absent unless a deadline fired.</summary>
     [JsonConverter(typeof(MillisecondsTimeSpanConverter))]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -9551,6 +10333,13 @@ internal sealed partial class CompactionCompleteAttemptMetrics
     [JsonInclude]
     [JsonPropertyName("deadlinePolicy")]
     internal string? DeadlinePolicy { get; set; }
+
+    /// <summary>Time a background compaction's summarizer was held for the turn's in-flight request to start responding before it was sent, in milliseconds. The compaction's deadline starts when the summarizer is sent. Absent when the summarizer was not held.</summary>
+    [JsonConverter(typeof(MillisecondsTimeSpanConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("dispatchWaitMs")]
+    internal TimeSpan? DispatchWait { get; set; }
 
     /// <summary>Time from the start of the compaction to this event, in milliseconds, whatever the outcome.</summary>
     [JsonConverter(typeof(MillisecondsTimeSpanConverter))]
@@ -9575,6 +10364,12 @@ internal sealed partial class CompactionCompleteAttemptMetrics
     [JsonInclude]
     [JsonPropertyName("failureOperation")]
     internal string? FailureOperation { get; set; }
+
+    /// <summary>Conservative context limit inferred from current history and the automatic compaction threshold. Absent unless capacitySource is "threshold_inferred".</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonInclude]
+    [JsonPropertyName("inferredContextLimitTokens")]
+    internal double? InferredContextLimitTokens { get; set; }
 
     /// <summary>Retry-After of the latest failed summarizer request, in milliseconds. Absent when that request sent none.</summary>
     [JsonConverter(typeof(MillisecondsTimeSpanConverter))]
@@ -9772,6 +10567,78 @@ internal sealed partial class CompactionCompleteFailureDiagnostics
     internal string? TransportErrorKind { get; set; }
 }
 
+/// <summary>Experimental attribution linking an ordinary event to the HydraFusion turn, phase, and concrete source that produced it.</summary>
+/// <remarks>Nested data type for <c>FusionAttribution</c>.</remarks>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+public sealed partial class FusionAttribution
+{
+    /// <summary>Idempotency identifier for the authoritative commit, when the event belongs to the selected output.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("commitId")]
+    public string? CommitId { get; set; }
+
+    /// <summary>Conversation scope in which the concrete phase executed.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("conversationScope")]
+    public string? ConversationScope { get; set; }
+
+    /// <summary>Stable identifier for the HydraFusion turn that produced the event.</summary>
+    [JsonPropertyName("fusionId")]
+    public required string FusionId { get; set; }
+
+    /// <summary>Whether this model request consumed a user steering message rather than only internal Fusion work.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("hasUserSteering")]
+    public bool? HasUserSteering { get; set; }
+
+    /// <summary>ISO 8601 time the event happened, when HydraFusion held it back and published it later. The envelope `timestamp` is when it was published.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("occurredAt")]
+    public string? OccurredAt { get; set; }
+
+    /// <summary>HydraFusion orchestration pattern selected for the turn.</summary>
+    [JsonPropertyName("pattern")]
+    public required string Pattern { get; set; }
+
+    /// <summary>Identifier of the concrete phase that produced the event.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("phaseId")]
+    public string? PhaseId { get; set; }
+
+    /// <summary>Kind of concrete phase that produced the event.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("phaseKind")]
+    public string? PhaseKind { get; set; }
+
+    /// <summary>HydraFusion routing policy used for the turn.</summary>
+    [JsonPropertyName("policy")]
+    public required string Policy { get; set; }
+
+    /// <summary>Semantic role assigned to the concrete phase.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("role")]
+    public string? Role { get; set; }
+
+    /// <summary>Concrete model that produced the attributed event.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("sourceModel")]
+    public string? SourceModel { get; set; }
+
+    /// <summary>Phase whose output supplied the authoritative content, when different from the executing phase.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("sourcePhaseId")]
+    public string? SourcePhaseId { get; set; }
+
+    /// <summary>Synthetic HydraFusion model selected for the session.</summary>
+    [JsonPropertyName("syntheticModel")]
+    public required string SyntheticModel { get; set; }
+
+    /// <summary>Agent loop turn within the phase that produced a provisional streamed event (`assistant.message_start`, `assistant.message_delta`, `assistant.reasoning_delta`, `assistant.tool_call_delta`), matching the `turnId` of its completed `assistant.message` or `assistant.reasoning`. Each phase runs its own loop, so turn IDs repeat across phases: scope it by `fusionId` and `phaseId`. Absent on other events, which carry their own `turnId`.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("turnId")]
+    public string? TurnId { get; set; }
+}
+
 /// <summary>How far the compaction's summarizer model calls had progressed when the compaction's outcome was decided. Stream statistics describe the latest model request; durationMs and attemptCount cover every request.</summary>
 /// <remarks>Nested data type for <c>CompactionCompleteSummarizerProgress</c>.</remarks>
 internal sealed partial class CompactionCompleteSummarizerProgress
@@ -9893,7 +10760,7 @@ internal sealed partial class CompactionCompleteSummarizerProgress
 
 /// <summary>Privacy-safe reference to a permission-protected action that remains blocked for the current Autopilot epoch.</summary>
 /// <remarks>Nested data type for <c>BlockedPermissionAction</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class BlockedPermissionAction
 {
     /// <summary>Permission-recovery episode that owns this blocked action.</summary>
@@ -9945,6 +10812,11 @@ public sealed partial class PermissionRecoveryAttempt
     [JsonPropertyName("requestFingerprint")]
     public required string RequestFingerprint { get; set; }
 
+    /// <summary>Whether this deferral happened because the automatic permission review ended without a verdict (timeout, empty or unparseable reply). Such a deferral assesses nothing: it does not make a later identical request a repeated attempt or count toward the attempt limit. Older runtimes ignore it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("reviewIncomplete")]
+    public bool? ReviewIncomplete { get; set; }
+
     /// <summary>Tool-call identifier associated with this attempt, when available.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("toolCallId")]
@@ -9953,7 +10825,7 @@ public sealed partial class PermissionRecoveryAttempt
 
 /// <summary>Replay-safe epoch counters for Autopilot Assisted Permissions recovery.</summary>
 /// <remarks>Nested data type for <c>PermissionRecoveryRunState</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionRecoveryRunState
 {
     /// <summary>Number of blocked recovery episodes since the latest successful permitted effectful tool call.</summary>
@@ -10020,7 +10892,7 @@ public sealed partial class PermissionRecoveryData
 
 /// <summary>Structured reason that the task cannot continue without intervention.</summary>
 /// <remarks>Nested data type for <c>TaskBlocker</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class TaskBlocker
 {
     /// <summary>Category of intervention that blocked the task.</summary>
@@ -10077,21 +10949,21 @@ public sealed partial class CompletionReceiptFinalTool
 }
 
 /// <summary>Nested data type for <c>FusionCritic</c>.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class FusionCritic
 {
     /// <summary>Concrete model selected for this critic.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("model")]
     public required string Model { get; set; }
 
     /// <summary>Unique execution phase identifier for this critic.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonPropertyName("phaseId")]
     public required string PhaseId { get; set; }
 
     /// <summary>Explicit reasoning effort selected for this critic, if supplied.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("reasoningEffort")]
     public string? ReasoningEffort { get; set; }
@@ -10099,7 +10971,7 @@ public sealed partial class FusionCritic
 
 /// <summary>Durable server recommendation for subsequent HydraFusion turns.</summary>
 /// <remarks>Nested data type for <c>FusionFollowUpRecommendation</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class FusionFollowUpRecommendation
 {
     /// <summary>Recommended routing action for the next compaction turn.</summary>
@@ -10113,7 +10985,7 @@ public sealed partial class FusionFollowUpRecommendation
 
 /// <summary>Presentation-neutral phase planned for a HydraFusion turn.</summary>
 /// <remarks>Nested data type for <c>FusionPhasePlanStep</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class FusionPhasePlanStep
 {
     /// <summary>Whether the phase executes only when an earlier phase requests it.</summary>
@@ -10135,7 +11007,7 @@ public sealed partial class FusionPhasePlanStep
 
 /// <summary>Validated HydraFusion routing capability scores.</summary>
 /// <remarks>Nested data type for <c>FusionScores</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class FusionScores
 {
     /// <summary>Code-generation capability score returned by the authenticated router.</summary>
@@ -10679,7 +11551,7 @@ public sealed partial class AttachmentExtensionContext : Attachment
 
 /// <summary>An ID-bound reference to an eligible live session. Supplies identity context only, without sending a message, reading history, or granting permission.</summary>
 /// <remarks>The <c>session_reference</c> variant of <see cref="Attachment"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AttachmentSessionReference : Attachment
 {
     /// <inheritdoc />
@@ -10730,9 +11602,36 @@ public partial class Attachment
 }
 
 
+/// <summary>Original request-level and effective output format for a provider history boundary, in the session.send responseFormat shape; an absent format is plain text.</summary>
+/// <remarks>Nested data type for <c>ResponsesTextFormat</c>.</remarks>
+public sealed partial class ResponsesTextFormat
+{
+    /// <summary>Effective output format selected before this message, independent of the request-level format.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("format")]
+    public JsonElement? Format { get; set; }
+
+    /// <summary>Original request-level output format, retained while replaying this conversation prefix.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("initialFormat")]
+    public JsonElement? InitialFormat { get; set; }
+}
+
+/// <summary>Nested data type for <c>ToolTurnBudget</c>.</summary>
+public sealed partial class ToolTurnBudget
+{
+    /// <summary>Maximum logical model turns allowed for this request.</summary>
+    [JsonPropertyName("limit")]
+    public required long Limit { get; set; }
+
+    /// <summary>Logical model turns already admitted for this request.</summary>
+    [JsonPropertyName("used")]
+    public required long Used { get; set; }
+}
+
 /// <summary>Internal durable terminal request staged by a HydraFusion phase until an idempotent final commit selects it.</summary>
 /// <remarks>Nested data type for <c>FusionStagedTerminal</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 internal sealed partial class FusionStagedTerminal
 {
     /// <summary>Gets or sets the <c>arguments</c> value.</summary>
@@ -10758,7 +11657,7 @@ internal sealed partial class FusionStagedTerminal
 
 /// <summary>Aggregate concrete-model usage for one HydraFusion phase.</summary>
 /// <remarks>Nested data type for <c>FusionPhaseUsage</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class FusionPhaseUsage
 {
     /// <summary>Total cached input tokens reported for the phase.</summary>
@@ -10789,7 +11688,7 @@ public sealed partial class FusionPhaseUsage
 
 /// <summary>A source that backs one or more cited spans in the assistant's response.</summary>
 /// <remarks>Nested data type for <c>CitationSource</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CitationSource
 {
     /// <summary>Stable, turn-scoped identifier for this source, referenced by CitationReference.sourceId.</summary>
@@ -10818,7 +11717,7 @@ public sealed partial class CitationSource
 
 /// <summary>A character range within the source's text content.</summary>
 /// <remarks>The <c>char</c> variant of <see cref="CitationLocation"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CitationLocationChar : CitationLocation
 {
     /// <inheritdoc />
@@ -10836,7 +11735,7 @@ public sealed partial class CitationLocationChar : CitationLocation
 
 /// <summary>A page range within a paginated source document.</summary>
 /// <remarks>The <c>page</c> variant of <see cref="CitationLocation"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CitationLocationPage : CitationLocation
 {
     /// <inheritdoc />
@@ -10854,7 +11753,7 @@ public sealed partial class CitationLocationPage : CitationLocation
 
 /// <summary>A content-block range within a structured source document.</summary>
 /// <remarks>The <c>block</c> variant of <see cref="CitationLocation"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CitationLocationBlock : CitationLocation
 {
     /// <inheritdoc />
@@ -10872,7 +11771,7 @@ public sealed partial class CitationLocationBlock : CitationLocation
 
 /// <summary>Location within a cited source (character, page, or content-block range) that supports a span.</summary>
 /// <remarks>Polymorphic base type discriminated by <c>type</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonPolymorphic(
     TypeDiscriminatorPropertyName = "type",
     UnknownDerivedTypeHandling = JsonUnknownDerivedTypeHandling.FallBackToBaseType)]
@@ -10889,7 +11788,7 @@ public partial class CitationLocation
 
 /// <summary>A single citation occurrence linking a span of generated text to a supporting source.</summary>
 /// <remarks>Nested data type for <c>CitationReference</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CitationReference
 {
     /// <summary>The exact text from the source that supports the cited span, when provided by the model.</summary>
@@ -10914,7 +11813,7 @@ public sealed partial class CitationReference
 
 /// <summary>A contiguous span of generated assistant text and the source references that support it.</summary>
 /// <remarks>Nested data type for <c>CitationSpan</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CitationSpan
 {
     /// <summary>End offset of the cited span within the final assistant message content (UTF-16 code units, zero-based, exclusive).</summary>
@@ -10932,7 +11831,7 @@ public sealed partial class CitationSpan
 
 /// <summary>Provider-agnostic citations linking spans of the assistant's response to their supporting sources.</summary>
 /// <remarks>Nested data type for <c>Citations</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class Citations
 {
     /// <summary>Deduplicated set of sources referenced by the citation spans.</summary>
@@ -10944,71 +11843,9 @@ public sealed partial class Citations
     public required CitationSpan[] Spans { get; set; }
 }
 
-/// <summary>Experimental attribution linking an ordinary event to the HydraFusion turn, phase, and concrete source that produced it.</summary>
-/// <remarks>Nested data type for <c>FusionAttribution</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
-public sealed partial class FusionAttribution
-{
-    /// <summary>Idempotency identifier for the authoritative commit, when the event belongs to the selected output.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("commitId")]
-    public string? CommitId { get; set; }
-
-    /// <summary>Conversation scope in which the concrete phase executed.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("conversationScope")]
-    public string? ConversationScope { get; set; }
-
-    /// <summary>Stable identifier for the HydraFusion turn that produced the event.</summary>
-    [JsonPropertyName("fusionId")]
-    public required string FusionId { get; set; }
-
-    /// <summary>Whether this model request consumed a user steering message rather than only internal Fusion work.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("hasUserSteering")]
-    public bool? HasUserSteering { get; set; }
-
-    /// <summary>HydraFusion orchestration pattern selected for the turn.</summary>
-    [JsonPropertyName("pattern")]
-    public required string Pattern { get; set; }
-
-    /// <summary>Identifier of the concrete phase that produced the event.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("phaseId")]
-    public string? PhaseId { get; set; }
-
-    /// <summary>Kind of concrete phase that produced the event.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("phaseKind")]
-    public string? PhaseKind { get; set; }
-
-    /// <summary>HydraFusion routing policy used for the turn.</summary>
-    [JsonPropertyName("policy")]
-    public required string Policy { get; set; }
-
-    /// <summary>Semantic role assigned to the concrete phase.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("role")]
-    public string? Role { get; set; }
-
-    /// <summary>Concrete model that produced the attributed event.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("sourceModel")]
-    public string? SourceModel { get; set; }
-
-    /// <summary>Phase whose output supplied the authoritative content, when different from the executing phase.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("sourcePhaseId")]
-    public string? SourcePhaseId { get; set; }
-
-    /// <summary>Synthetic HydraFusion model selected for the session.</summary>
-    [JsonPropertyName("syntheticModel")]
-    public required string SyntheticModel { get; set; }
-}
-
 /// <summary>Neutral provider-tagged reasoning content blocks preserved verbatim for round-tripping.</summary>
 /// <remarks>Nested data type for <c>AssistantMessageReasoningBlocks</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantMessageReasoningBlocks
 {
     /// <summary>Provider-native reasoning items or content blocks preserved verbatim, in order. A single response can carry several, and provider signatures or identifiers may depend on their exact content and ordering.</summary>
@@ -11028,7 +11865,7 @@ public sealed partial class AssistantMessageReasoningBlocks
 
 /// <summary>Neutral provider-tagged server-side tool-use payload (tool search, advisor) for verbatim round-tripping.</summary>
 /// <remarks>Nested data type for <c>AssistantMessageServerTools</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistantMessageServerTools
 {
     /// <summary>Advisor model identifier associated with the server-tool payload.</summary>
@@ -11318,7 +12155,7 @@ public sealed partial class ModelCallFailureRequestFingerprint
 public sealed partial class ToolExecutionStartShellToolInfo
 {
     /// <summary>The command with a redundant leading `cd` into the working directory removed, present only when there was one to remove. Computed with the same routine the shell driver applies before spawning, so a surface that renders this shows the text that actually runs. Consumers that display it should keep the original tool arguments available on demand.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("displayCommand")]
     public string? DisplayCommand { get; set; }
@@ -11397,7 +12234,7 @@ public sealed partial class ToolExecutionCompleteError
 
 /// <summary>A file mutation that was actually committed by a built-in file editing tool.</summary>
 /// <remarks>Nested data type for <c>ToolExecutionCompleteFileEdit</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class ToolExecutionCompleteFileEdit
 {
     /// <summary>Kind of mutation committed at this path.</summary>
@@ -11439,7 +12276,7 @@ public sealed partial class PersistedBinaryImage
 
 /// <summary>A binary result whose data was omitted from persistence due to the inline size limit.</summary>
 /// <remarks>Nested data type for <c>OmittedBinaryResult</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class OmittedBinaryResult
 {
     /// <summary>Decoded byte length of the omitted binary data.</summary>
@@ -11471,7 +12308,7 @@ public sealed partial class OmittedBinaryResult
 
 /// <summary>A reference to binary data persisted once on a session.binary_asset event and shared by id.</summary>
 /// <remarks>Nested data type for <c>BinaryAssetReference</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class BinaryAssetReference
 {
     /// <summary>Content-addressed id of the session.binary_asset event that holds this binary's bytes (e.g. "sha256:...").</summary>
@@ -11604,7 +12441,7 @@ public sealed partial class PersistedBinaryResult
 
 /// <summary>A source supplied by a tool that should be made available to the model as citable content.</summary>
 /// <remarks>Nested data type for <c>CitableSource</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CitableSource
 {
     /// <summary>The source text made available to the model as citable content.</summary>
@@ -11640,35 +12477,6 @@ public sealed partial class ToolExecutionCompleteContentText : ToolExecutionComp
     public override string Type => "text";
 
     /// <summary>The text content.</summary>
-    [JsonPropertyName("text")]
-    public required string Text { get; set; }
-}
-
-/// <summary>Deprecated for shell command exit metadata. Use ToolExecutionCompleteContentShellExit instead.</summary>
-/// <remarks>The <c>terminal</c> variant of <see cref="ToolExecutionCompleteContent"/>.</remarks>
-[EditorBrowsable(EditorBrowsableState.Never)]
-#if NET5_0_OR_GREATER
-[Obsolete("This member is deprecated and will be removed in a future version.", DiagnosticId = "GHCP001")]
-#else
-[Obsolete("This member is deprecated and will be removed in a future version.")]
-#endif
-public sealed partial class ToolExecutionCompleteContentTerminal : ToolExecutionCompleteContent
-{
-    /// <inheritdoc />
-    [JsonIgnore]
-    public override string Type => "terminal";
-
-    /// <summary>Working directory where the command was executed.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("cwd")]
-    public string? Cwd { get; set; }
-
-    /// <summary>Process exit code, if the command has completed.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonPropertyName("exitCode")]
-    public long? ExitCode { get; set; }
-
-    /// <summary>Terminal/shell output text.</summary>
     [JsonPropertyName("text")]
     public required string Text { get; set; }
 }
@@ -11946,7 +12754,6 @@ public sealed partial class ToolExecutionCompleteContentResource : ToolExecution
     TypeDiscriminatorPropertyName = "type",
     UnknownDerivedTypeHandling = JsonUnknownDerivedTypeHandling.FallBackToBaseType)]
 [JsonDerivedType(typeof(ToolExecutionCompleteContentText), "text")]
-[JsonDerivedType(typeof(ToolExecutionCompleteContentTerminal), "terminal")]
 [JsonDerivedType(typeof(ToolExecutionCompleteContentShellExit), "shell_exit")]
 [JsonDerivedType(typeof(ToolExecutionCompleteContentImage), "image")]
 [JsonDerivedType(typeof(ToolExecutionCompleteContentAudio), "audio")]
@@ -12102,13 +12909,13 @@ public sealed partial class ToolExecutionCompleteUIResource
 public sealed partial class ToolExecutionCompleteResult
 {
     /// <summary>Model-facing binary results (base64 inline or size-omitted markers) sent to the LLM for this tool call.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("binaryResultsForLlm")]
     public PersistedBinaryResult[]? BinaryResultsForLlm { get; set; }
 
     /// <summary>Provider-neutral source material this tool makes available to the model as citable content. Persisted so it survives session resume. Experimental.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("citableSources")]
     public CitableSource[]? CitableSources { get; set; }
@@ -12128,21 +12935,32 @@ public sealed partial class ToolExecutionCompleteResult
     public string? DetailedContent { get; set; }
 
     /// <summary>FIDES IFC label projected from tool ingress metadata (MCP `CallToolResult._meta` or synthesized built-in ingress labels) — persisted as `{ ifc: ... }` (only the `ifc` key, not the whole `_meta`). Persisted so the FIDES IFC label survives session resume: the engine rehydrates accumulated taint by replaying these on load. Populated for ingress sources when FIDES IFC is on. Experimental.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("mcpMeta")]
     public JsonElement? McpMeta { get; set; }
 
     /// <summary>MCP `CallToolResult._meta` returned verbatim by an MCP Apps tool, for delivery to the app UI only; never sent to the model. Experimental.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("mcpResultMeta")]
     public IDictionary<string, JsonElement>? McpResultMeta { get; set; }
+
+    /// <summary>Sensitivity label the tool reported for its result, for display only; never sent to the model. Absent when the tool reported no label. Experimental.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("sensitivityLabel")]
+    public SensitivityLabel? SensitivityLabel { get; set; }
 
     /// <summary>Structured content (arbitrary JSON) returned verbatim by the MCP tool.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("structuredContent")]
     public JsonElement? StructuredContent { get; set; }
+
+    /// <summary>Tool names discovered by client-side tool search, preserved so replay restores the original tool-reference content. References do not grant execution permission.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("toolReferences")]
+    public string[]? ToolReferences { get; set; }
 
     /// <summary>MCP Apps UI resource content for rendering in a sandboxed iframe.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -12152,7 +12970,7 @@ public sealed partial class ToolExecutionCompleteResult
 
 /// <summary>Experimental shell completion facts retained independently of the full tool result.</summary>
 /// <remarks>Nested data type for <c>ToolExecutionCompleteShellExecution</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class ToolExecutionCompleteShellExecution
 {
     /// <summary>Process exit code reported by the shell driver.</summary>
@@ -12219,7 +13037,7 @@ public sealed partial class ToolExecutionUsageTokenDetails
 
 /// <summary>Authoritative usage reported by a separately metered runtime-owned tool operation. May be present on a failed tool when the service reported usage before local result processing failed. Missing token counts or billing mean unavailable, not zero.</summary>
 /// <remarks>Nested data type for <c>ToolExecutionUsage</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class ToolExecutionUsage
 {
     /// <summary>Runtime-owned accounting order, preserved across session checkpoints and replay.</summary>
@@ -12317,6 +13135,11 @@ public sealed partial class SandboxDecisionDataPolicyResolved : SandboxDecisionD
     [JsonPropertyName("allowOutbound")]
     public required bool AllowOutbound { get; set; }
 
+    /// <summary>Whether the system temporary directory is granted read-write automatically. False when the host set `allowTempStorage` to false. Omitted by runtimes that predate the option, which always grant it. The resolved path appears in `effectiveFilesystemPolicy.readwritePaths` when content capture is enabled.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("allowTempStorage")]
+    public bool? AllowTempStorage { get; set; }
+
     /// <summary>Process-containment implementation backing the sandbox.</summary>
     [JsonPropertyName("backend")]
     public required SandboxBackend Backend { get; set; }
@@ -12354,6 +13177,11 @@ public sealed partial class SandboxDecisionDataPolicyResolved : SandboxDecisionD
     /// <summary>Whether the macOS keychain was reachable from inside the sandbox. Always false on other platforms.</summary>
     [JsonPropertyName("keychainAccess")]
     public required bool KeychainAccess { get; set; }
+
+    /// <summary>Controls whose value the enterprise-managed policy decided, as opposed to the user's own setting. Omitted when no control was managed.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("managedControls")]
+    public SandboxManagedControl[]? ManagedControls { get; set; }
 
     /// <summary>Whether the resolved policy is fully active or degraded.</summary>
     [JsonPropertyName("outcome")]
@@ -13088,7 +13916,7 @@ public partial class SystemNotification
 
 /// <summary>No trusted Assisted Permissions assessment is available, including for historical events.</summary>
 /// <remarks>The <c>unavailable</c> variant of <see cref="AssistedApprovalAssessment"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistedApprovalAssessmentUnavailable : AssistedApprovalAssessment
 {
     /// <inheritdoc />
@@ -13098,7 +13926,7 @@ public sealed partial class AssistedApprovalAssessmentUnavailable : AssistedAppr
 
 /// <summary>The request did not reach the Assisted Permissions judge.</summary>
 /// <remarks>The <c>not-run</c> variant of <see cref="AssistedApprovalAssessment"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistedApprovalAssessmentNotRun : AssistedApprovalAssessment
 {
     /// <inheritdoc />
@@ -13112,21 +13940,21 @@ public sealed partial class AssistedApprovalAssessmentNotRun : AssistedApprovalA
 
 /// <summary>A deterministic runtime or policy gate prevented automatic approval without consulting the judge.</summary>
 /// <remarks>The <c>excluded</c> variant of <see cref="AssistedApprovalAssessment"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistedApprovalAssessmentExcluded : AssistedApprovalAssessment
 {
     /// <inheritdoc />
     [JsonIgnore]
     public override string Status => "excluded";
 
-    /// <summary>Machine-readable exclusion reason. Current runtimes emit `managed-approval-required`, `sandbox-bypass`, `extension-permission-access`, `action-too-long`, `authorization-history-incomplete`, `path-not-authorized`, or `content-excluded`; consumers must tolerate future strings.</summary>
+    /// <summary>Machine-readable exclusion reason. Current runtimes emit `managed-approval-required`, `sandbox-bypass`, `extension-permission-access`, `action-too-long`, `credential-minting`, `credential-exposure`, `authorization-history-incomplete`, `path-not-authorized`, or `content-excluded`; consumers must tolerate future strings.</summary>
     [JsonPropertyName("reason")]
     public required string Reason { get; set; }
 }
 
 /// <summary>The Assisted Permissions judge returned a usable verdict.</summary>
 /// <remarks>The <c>completed</c> variant of <see cref="AssistedApprovalAssessment"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistedApprovalAssessmentCompleted : AssistedApprovalAssessment
 {
     /// <inheritdoc />
@@ -13145,12 +13973,17 @@ public sealed partial class AssistedApprovalAssessmentCompleted : AssistedApprov
 
 /// <summary>The judge path produced no usable verdict.</summary>
 /// <remarks>The <c>failed</c> variant of <see cref="AssistedApprovalAssessment"/>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class AssistedApprovalAssessmentFailed : AssistedApprovalAssessment
 {
     /// <inheritdoc />
     [JsonIgnore]
     public override string Status => "failed";
+
+    /// <summary>Runtime-authored explanation of the failure when the runtime knows more than `reason`, such as the model error the judge call returned or how to make a judge model available. Absent when `reason` says everything known.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("message")]
+    public string? Message { get; set; }
 
     /// <summary>Machine-readable failure reason. Current runtimes emit `timeout`, `abort`, `empty_response`, `model_error`, `parse_error`, or `context_too_large`; consumers must tolerate future strings.</summary>
     [JsonPropertyName("reason")]
@@ -13159,7 +13992,7 @@ public sealed partial class AssistedApprovalAssessmentFailed : AssistedApprovalA
 
 /// <summary>Canonical runtime-owned Assisted Permissions assessment for one permission request. This assessment is advisory; `permission.completed` remains the authoritative final permission decision.</summary>
 /// <remarks>Polymorphic base type discriminated by <c>status</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonPolymorphic(
     TypeDiscriminatorPropertyName = "status",
     UnknownDerivedTypeHandling = JsonUnknownDerivedTypeHandling.FallBackToBaseType)]
@@ -13211,9 +14044,9 @@ public sealed partial class PermissionRequestShellPossibleUrl
     public required string Url { get; set; }
 }
 
-/// <summary>A sandbox filesystem policy edit that would let a blocked operation run inside the sandbox instead of outside it. Offered only on a sandbox escalation request whose denial adding this path lifts, and only when managed policy permits the grant. A host accepts it with session.sandbox.grantPathForRequest, which adds the path to the session's sandbox policy and re-runs the operation sandboxed; a host that persists sandbox settings may also save the path there.</summary>
+/// <summary>A sandbox filesystem policy edit that would let a blocked operation run inside the sandbox instead of outside it. Offered only on a sandbox escalation request whose denial adding this path lifts, and only when managed policy permits the grant. A host accepts it with session.sandbox.grantPathForRequest, which adds the path to the session's sandbox policy and re-runs the operation sandboxed. A host that persists sandbox settings must save the optional policy spelling when present; otherwise it must escape every literal `$` in the concrete path as `$$` before saving that path.</summary>
 /// <remarks>Nested data type for <c>PermissionSandboxPathGrant</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionSandboxPathGrant
 {
     /// <summary>Which access the grant confers, and so which policy list the path is added to.</summary>
@@ -13228,6 +14061,11 @@ public sealed partial class PermissionSandboxPathGrant
     /// <summary>Absolute path to add to the sandbox filesystem policy.</summary>
     [JsonPropertyName("path")]
     public required string Path { get; set; }
+
+    /// <summary>Policy spelling to persist for the grant. This can differ from path when a managed allowlist names the same location through an environment expression. Hosts that persist sandbox settings must save this value when present. When it is absent, they must escape every literal `$` in path as `$$` before saving path so the policy grammar does not interpret it as an environment reference.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("persistedPath")]
+    public string? PersistedPath { get; set; }
 
     /// <summary>readonlyPaths entries the grant removes, exactly as written in the policy, because a read-only entry for the same location would otherwise keep the path read-only. A host that persists the path must remove these entries from its stored readonlyPaths too.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -13285,6 +14123,11 @@ public sealed partial class PermissionRequestShell : PermissionRequest
     [JsonPropertyName("possibleUrls")]
     public required PermissionRequestShellPossibleUrl[] PossibleUrls { get; set; }
 
+    /// <summary>True when the runtime would have run the request without asking because the only work still needing approval is read-only. The full command can also do things existing approvals already cover, such as running an approved command, which may have side effects, so this does not mean the whole command is side-effect-free. The runtime asks the permission handler instead so the host can apply its own policy, for example approving without a prompt. Such a request has canOfferSessionApproval false, and the runtime treats a session, location or permanent approval of it as approve-once. Unlike the per-command readOnly in commands, this is the runtime's verdict for the request.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("readOnly")]
+    public bool? ReadOnly { get; set; }
+
     /// <summary>True when the tool is asking to run this command outside the sandbox, either because the command detaches and cannot be sandboxed at all, or because a sandboxed run looked blocked (host opted in via sandbox.allowBypass). The model cannot ask for this; only the tool raises it. This is a request, not a grant: the command runs unsandboxed only if the user approves this permission request. Hosts should highlight the elevated risk in the approval UI.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("requestSandboxBypass")]
@@ -13301,19 +14144,19 @@ public sealed partial class PermissionRequestShell : PermissionRequest
     public bool? RequestSandboxPermissive { get; set; }
 
     /// <summary>Runtime-resolved canonical object each possiblePaths entry names, keyed by the requested spelling, used for authorization identity checks. Internal and experimental; clients should continue to display possiblePaths.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("resolvedPaths")]
     public IDictionary<string, string>? ResolvedPaths { get; set; }
 
     /// <summary>Runtime-resolved canonical working directory the command runs in, used for authorization identity checks. Internal and experimental; clients should not display it.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("resolvedWorkingDirectory")]
     public string? ResolvedWorkingDirectory { get; set; }
 
     /// <summary>Sandbox policy edit that would let the command run inside the sandbox. Only present when requestSandboxBypass is true.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("sandboxPathGrant")]
     public PermissionSandboxPathGrant? SandboxPathGrant { get; set; }
@@ -13411,13 +14254,13 @@ public sealed partial class PermissionRequestWrite : PermissionRequest
     public string? RequestSandboxBypassReason { get; set; }
 
     /// <summary>Runtime-resolved canonical path used for authorization identity checks. Internal and experimental; clients should continue to display fileName.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("resolvedPath")]
     public string? ResolvedPath { get; set; }
 
     /// <summary>Sandbox policy edit that would let the write run inside the sandbox. Only present when requestSandboxBypass is true.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("sandboxPathGrant")]
     public PermissionSandboxPathGrant? SandboxPathGrant { get; set; }
@@ -13464,13 +14307,13 @@ public sealed partial class PermissionRequestRead : PermissionRequest
     public string? RequestSandboxBypassReason { get; set; }
 
     /// <summary>Runtime-resolved canonical path used for authorization identity checks. Internal and experimental; clients should continue to display path.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("resolvedPath")]
     public string? ResolvedPath { get; set; }
 
     /// <summary>Sandbox policy edit that would let the read run inside the sandbox. Only present when requestSandboxBypass is true.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("sandboxPathGrant")]
     public PermissionSandboxPathGrant? SandboxPathGrant { get; set; }
@@ -13495,7 +14338,7 @@ public sealed partial class PermissionRequestMcp : PermissionRequest
     public JsonElement? Args { get; set; }
 
     /// <summary>Advisory runtime permission recommendation. The SDK host remains responsible for deciding the request and may reject it.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("permissionRecommendation")]
     public PermissionRecommendation? PermissionRecommendation { get; set; }
@@ -13597,9 +14440,15 @@ public sealed partial class PermissionApprovalEvaluation
 
 /// <summary>Assisted-approval judge information attached to a permission request. Present only in assisted mode; its absence means the judge did not evaluate the request. The `recommendation` conveys the judge's disposition for this request.</summary>
 /// <remarks>Nested data type for <c>PermissionAssistedApproval</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class PermissionAssistedApproval
 {
+    /// <summary>Zero-based indexes into the shell request's `commandSegments` that a `requireApproval` recommendation identified as needing approval, validated by the runtime against that request. Absent when the recommendation did not attribute approval to specific segments; the whole command then needs approval.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("approvalRequiredCommandSegments")]
+    public long[]? ApprovalRequiredCommandSegments { get; set; }
+
     /// <summary>Runtime reason and judge-call metadata. Absent on older events; missing metadata means unknown, not that the judge was skipped.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("evaluation")]
@@ -13628,6 +14477,12 @@ public sealed partial class PermissionAssistedApproval
     /// <summary>The assisted-approval safety judge's outcome for this request.</summary>
     [JsonPropertyName("recommendation")]
     public required AssistedApprovalRecommendation Recommendation { get; set; }
+
+    /// <summary>True when the runtime shares a note the user gives with their answer (`userFeedback` in the decision context) with GitHub through the feedback upload, after asking the user's consent, instead of restricted telemetry. Set only for GitHub staff whose account does not allow restricted telemetry. Hosts that collect Assisted Permissions feedback show their feedback field when this is true.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("userFeedbackUpload")]
+    public bool? UserFeedbackUpload { get; set; }
 }
 
 /// <summary>Memory operation permission request.</summary>
@@ -13644,7 +14499,7 @@ public sealed partial class PermissionRequestMemory : PermissionRequest
     public PermissionRequestMemoryAction? Action { get; set; }
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -13798,6 +14653,11 @@ public sealed partial class PermissionRequestWorkflow : PermissionRequest
     [JsonPropertyName("approvalKey")]
     public required string ApprovalKey { get; set; }
 
+    /// <summary>Validated arguments supplied to the workflow run; omitted when none were supplied.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("args")]
+    public JsonElement? Args { get; set; }
+
     /// <summary>Whether this workflow is eligible for persistent approval.</summary>
     [JsonPropertyName("canPersistApproval")]
     public required bool CanPersistApproval { get; set; }
@@ -13873,23 +14733,24 @@ public sealed partial class PermissionRequestWorkflow : PermissionRequest
     public string? ToolCallId { get; set; }
 }
 
-/// <summary>Extension permission access request.</summary>
-/// <remarks>The <c>extension-permission-access</c> variant of <see cref="PermissionRequest"/>.</remarks>
-public sealed partial class PermissionRequestExtensionPermissionAccess : PermissionRequest
+/// <summary>Request approval before starting an extension process.</summary>
+/// <remarks>The <c>extension-launch</c> variant of <see cref="PermissionRequest"/>.</remarks>
+public sealed partial class PermissionRequestExtensionLaunch : PermissionRequest
 {
     /// <inheritdoc />
     [JsonIgnore]
-    public override string Kind => "extension-permission-access";
+    public override string Kind => "extension-launch";
 
-    /// <summary>Capabilities the extension is requesting.</summary>
+    /// <summary>Contribution descriptions retained from historical capability-consent records. Absent for new launch requests.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("capabilities")]
-    public required string[] Capabilities { get; set; }
+    public string[]? Capabilities { get; set; }
 
-    /// <summary>Name of the extension requesting permission access.</summary>
+    /// <summary>Source-qualified identity of the extension to launch.</summary>
     [JsonPropertyName("extensionName")]
     public required string ExtensionName { get; set; }
 
-    /// <summary>Tool call ID that triggered this permission request.</summary>
+    /// <summary>Tool call that initiated the launch, when applicable.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("toolCallId")]
     public string? ToolCallId { get; set; }
@@ -13932,7 +14793,7 @@ public sealed partial class PermissionRequestExtensionEnvAccess : PermissionRequ
 [JsonDerivedType(typeof(PermissionRequestHook), "hook")]
 [JsonDerivedType(typeof(PermissionRequestExtensionManagement), "extension-management")]
 [JsonDerivedType(typeof(PermissionRequestWorkflow), "workflow")]
-[JsonDerivedType(typeof(PermissionRequestExtensionPermissionAccess), "extension-permission-access")]
+[JsonDerivedType(typeof(PermissionRequestExtensionLaunch), "extension-launch")]
 [JsonDerivedType(typeof(PermissionRequestExtensionEnvAccess), "extension-env-access")]
 public partial class PermissionRequest
 {
@@ -13956,7 +14817,7 @@ public sealed partial class PermissionPromptRequestCommands : PermissionPromptRe
     public override string Kind => "commands";
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -13982,6 +14843,11 @@ public sealed partial class PermissionPromptRequestCommands : PermissionPromptRe
     [JsonPropertyName("managedApprovalRequired")]
     public bool? ManagedApprovalRequired { get; set; }
 
+    /// <summary>True when the runtime would have run the command without asking because the only work still needing approval is read-only: every listed command is read-only. The full command can also do things existing approvals already cover, such as running an approved command, which may have side effects, so this does not mean the whole command is side-effect-free. The runtime asks the permission handler instead so the host can apply its own policy, for example approving without a prompt. Distinct from the per-command readOnly of a shell permission request.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("readOnly")]
+    public bool? ReadOnly { get; set; }
+
     /// <summary>True when the shell command is requesting sandbox escalation. This is a request, not a grant.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("requestSandboxBypass")]
@@ -13998,7 +14864,7 @@ public sealed partial class PermissionPromptRequestCommands : PermissionPromptRe
     public bool? RequestSandboxPermissive { get; set; }
 
     /// <summary>Sandbox policy edit that would let the command run inside the sandbox. Only present when requestSandboxBypass is true.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("sandboxPathGrant")]
     public PermissionSandboxPathGrant? SandboxPathGrant { get; set; }
@@ -14023,7 +14889,7 @@ public sealed partial class PermissionPromptRequestWrite : PermissionPromptReque
     public override string Kind => "write";
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14060,7 +14926,7 @@ public sealed partial class PermissionPromptRequestWrite : PermissionPromptReque
     public string? NewFileContents { get; set; }
 
     /// <summary>Runtime-resolved canonical path used for authorization identity checks. Internal and experimental; clients should continue to display fileName.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("resolvedPath")]
     public string? ResolvedPath { get; set; }
@@ -14080,7 +14946,7 @@ public sealed partial class PermissionPromptRequestRead : PermissionPromptReques
     public override string Kind => "read";
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14099,7 +14965,7 @@ public sealed partial class PermissionPromptRequestRead : PermissionPromptReques
     public required string Path { get; set; }
 
     /// <summary>Runtime-resolved canonical path used for authorization identity checks. Internal and experimental; clients should continue to display path.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("resolvedPath")]
     public string? ResolvedPath { get; set; }
@@ -14124,7 +14990,7 @@ public sealed partial class PermissionPromptRequestMcp : PermissionPromptRequest
     public JsonElement? Args { get; set; }
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14135,7 +15001,7 @@ public sealed partial class PermissionPromptRequestMcp : PermissionPromptRequest
     public bool? CanOfferServerWideApproval { get; set; }
 
     /// <summary>Advisory runtime permission recommendation. The host remains responsible for deciding the request and may reject it.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("permissionRecommendation")]
     public PermissionRecommendation? PermissionRecommendation { get; set; }
@@ -14172,7 +15038,7 @@ public sealed partial class PermissionPromptRequestUrl : PermissionPromptRequest
     public override string Kind => "url";
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14185,6 +15051,11 @@ public sealed partial class PermissionPromptRequestUrl : PermissionPromptRequest
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("managedApprovalRequired")]
     public bool? ManagedApprovalRequired { get; set; }
+
+    /// <summary>Wildcard pattern covering the registrable domain of the URL and its subdomains, for example https://*.example.com for https://api.example.com/x. The runtime computes it from the Public Suffix List, keeping the URL's scheme and non-default port, so every host offers the same scope. Absent when no parent-domain approval can be offered safely (IP addresses, private-network names, public suffixes) and for sandbox-bypass requests. Hosts may offer it as a broader alternative to approving the exact origin for the running session and, when the user chooses it, return it as the domain of an approve-for-session response. It is session-only: the runtime matches it by registrable domain, so a subdomain the Public Suffix List lists as a separate owner (for example a bucket under s3.amazonaws.com) is not covered, and the runtime never persists it. Do not offer it as a permanent approval; an approve-permanently response carrying this exact pattern is kept for the session only and writes nothing to settings. The pattern also matches the registrable domain itself.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("parentDomainPattern")]
+    public string? ParentDomainPattern { get; set; }
 
     /// <summary>Immediately preceding URL when this prompt is for a redirect target.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -14225,7 +15096,7 @@ public sealed partial class PermissionPromptRequestMemory : PermissionPromptRequ
     public PermissionRequestMemoryAction? Action { get; set; }
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14274,7 +15145,7 @@ public sealed partial class PermissionPromptRequestCustomTool : PermissionPrompt
     public JsonElement? Args { get; set; }
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14306,7 +15177,7 @@ public sealed partial class PermissionPromptRequestPath : PermissionPromptReques
     public required PermissionPromptRequestPathAccessKind AccessKind { get; set; }
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14316,7 +15187,7 @@ public sealed partial class PermissionPromptRequestPath : PermissionPromptReques
     public required string[] Paths { get; set; }
 
     /// <summary>Canonical directory candidates that can be granted for file-tool read access in this logical session. Present only for read path prompts.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("readOnlyDirectories")]
     public string[]? ReadOnlyDirectories { get; set; }
@@ -14336,7 +15207,7 @@ public sealed partial class PermissionPromptRequestHook : PermissionPromptReques
     public override string Kind => "hook";
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14370,7 +15241,7 @@ public sealed partial class PermissionPromptRequestExtensionManagement : Permiss
     public override string Kind => "extension-management";
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14402,8 +15273,13 @@ public sealed partial class PermissionPromptRequestWorkflow : PermissionPromptRe
     [JsonPropertyName("approvalKey")]
     public required string ApprovalKey { get; set; }
 
+    /// <summary>Validated arguments supplied to the workflow run; omitted when none were supplied.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("args")]
+    public JsonElement? Args { get; set; }
+
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14479,29 +15355,36 @@ public sealed partial class PermissionPromptRequestWorkflow : PermissionPromptRe
     public string? ToolCallId { get; set; }
 }
 
-/// <summary>Extension permission access prompt.</summary>
-/// <remarks>The <c>extension-permission-access</c> variant of <see cref="PermissionPromptRequest"/>.</remarks>
-public sealed partial class PermissionPromptRequestExtensionPermissionAccess : PermissionPromptRequest
+/// <summary>Approval to run extension code and access the session before its process starts.</summary>
+/// <remarks>The <c>extension-launch</c> variant of <see cref="PermissionPromptRequest"/>.</remarks>
+public sealed partial class PermissionPromptRequestExtensionLaunch : PermissionPromptRequest
 {
     /// <inheritdoc />
     [JsonIgnore]
-    public override string Kind => "extension-permission-access";
+    public override string Kind => "extension-launch";
 
-    /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    /// <summary>Assisted-approval information retained for this request, when present.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
 
-    /// <summary>Capabilities the extension is requesting.</summary>
+    /// <summary>Contribution descriptions retained from historical capability-consent records. Absent for new launch requests.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("capabilities")]
-    public required string[] Capabilities { get; set; }
+    public string[]? Capabilities { get; set; }
 
-    /// <summary>Name of the extension requesting permission access.</summary>
+    /// <summary>Source-qualified identity of the extension to launch.</summary>
     [JsonPropertyName("extensionName")]
     public required string ExtensionName { get; set; }
 
-    /// <summary>Tool call ID that triggered this permission request.</summary>
+    /// <summary>True when the runtime verified that a remembered consent covers this extension's current installation and requested access, but did not apply it because the session is unattended. Absent otherwise.</summary>
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("rememberedConsent")]
+    public bool? RememberedConsent { get; set; }
+
+    /// <summary>Tool call that initiated the launch, when applicable.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("toolCallId")]
     public string? ToolCallId { get; set; }
@@ -14516,7 +15399,7 @@ public sealed partial class PermissionPromptRequestExtensionEnvAccess : Permissi
     public override string Kind => "extension-env-access";
 
     /// <summary>Assisted-approval judge information for this request; present only in assisted mode.</summary>
-    [Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+    [Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("assistedApproval")]
     public PermissionAssistedApproval? AssistedApproval { get; set; }
@@ -14551,7 +15434,7 @@ public sealed partial class PermissionPromptRequestExtensionEnvAccess : Permissi
 [JsonDerivedType(typeof(PermissionPromptRequestHook), "hook")]
 [JsonDerivedType(typeof(PermissionPromptRequestExtensionManagement), "extension-management")]
 [JsonDerivedType(typeof(PermissionPromptRequestWorkflow), "workflow")]
-[JsonDerivedType(typeof(PermissionPromptRequestExtensionPermissionAccess), "extension-permission-access")]
+[JsonDerivedType(typeof(PermissionPromptRequestExtensionLaunch), "extension-launch")]
 [JsonDerivedType(typeof(PermissionPromptRequestExtensionEnvAccess), "extension-env-access")]
 public partial class PermissionPromptRequest
 {
@@ -14632,6 +15515,7 @@ public sealed partial class UserToolSessionApprovalMcp : UserToolSessionApproval
     public required string ServerName { get; set; }
 
     /// <summary>Optional MCP tool name, or null for all tools on the server.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("toolName")]
     public string? ToolName { get; set; }
 }
@@ -14686,15 +15570,15 @@ public sealed partial class UserToolSessionApprovalWorkflow : UserToolSessionApp
     public string? ApprovalKey { get; set; }
 }
 
-/// <summary>Session-scoped tool-approval rule for an extension's permission-gated capability access, keyed by extension name.</summary>
-/// <remarks>The <c>extension-permission-access</c> variant of <see cref="UserToolSessionApproval"/>.</remarks>
-public sealed partial class UserToolSessionApprovalExtensionPermissionAccess : UserToolSessionApproval
+/// <summary>Reusable launch approval for one source-qualified extension identity.</summary>
+/// <remarks>The <c>extension-launch</c> variant of <see cref="UserToolSessionApproval"/>.</remarks>
+public sealed partial class UserToolSessionApprovalExtensionLaunch : UserToolSessionApproval
 {
     /// <inheritdoc />
     [JsonIgnore]
-    public override string Kind => "extension-permission-access";
+    public override string Kind => "extension-launch";
 
-    /// <summary>Extension name.</summary>
+    /// <summary>Source-qualified identity of the approved extension.</summary>
     [JsonPropertyName("extensionName")]
     public required string ExtensionName { get; set; }
 }
@@ -14729,7 +15613,7 @@ public sealed partial class UserToolSessionApprovalExtensionEnvAccess : UserTool
 [JsonDerivedType(typeof(UserToolSessionApprovalCustomTool), "custom-tool")]
 [JsonDerivedType(typeof(UserToolSessionApprovalExtensionManagement), "extension-management")]
 [JsonDerivedType(typeof(UserToolSessionApprovalWorkflow), "workflow")]
-[JsonDerivedType(typeof(UserToolSessionApprovalExtensionPermissionAccess), "extension-permission-access")]
+[JsonDerivedType(typeof(UserToolSessionApprovalExtensionLaunch), "extension-launch")]
 [JsonDerivedType(typeof(UserToolSessionApprovalExtensionEnvAccess), "extension-env-access")]
 public partial class UserToolSessionApproval
 {
@@ -14798,6 +15682,7 @@ public sealed partial class PermissionResultCancelled : PermissionResult
 public sealed partial class PermissionRule
 {
     /// <summary>Argument value matched against the request, or null when the rule kind has no argument (e.g. 'read', 'write', 'memory').</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("argument")]
     public string? Argument { get; set; }
 
@@ -14828,7 +15713,7 @@ public sealed partial class PermissionResultDeniedNoApprovalRuleAndCouldNotReque
     public override string Kind => "denied-no-approval-rule-and-could-not-request-from-user";
 }
 
-/// <summary>Permission response variant denied in an interactive user prompt, with optional feedback and force-reject flag.</summary>
+/// <summary>Permission response variant for a rejection given in answer to a permission prompt, with optional feedback and force-reject flag. A person or an automated responder, such as the Assisted Permissions judge or a host policy, may have given it; the completion's `decisionSource` says which.</summary>
 /// <remarks>The <c>denied-interactively-by-user</c> variant of <see cref="PermissionResult"/>.</remarks>
 public sealed partial class PermissionResultDeniedInteractivelyByUser : PermissionResult
 {
@@ -14836,7 +15721,7 @@ public sealed partial class PermissionResultDeniedInteractivelyByUser : Permissi
     [JsonIgnore]
     public override string Kind => "denied-interactively-by-user";
 
-    /// <summary>Optional feedback from the user explaining the denial.</summary>
+    /// <summary>Optional feedback explaining the denial, from whoever gave it.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("feedback")]
     public string? Feedback { get; set; }
@@ -14905,6 +15790,56 @@ public partial class PermissionResult
     public virtual string Kind { get; set; } = string.Empty;
 }
 
+
+/// <summary>Runtime-advertised image support for a legacy ask_user request. Absent when the request cannot accept images.</summary>
+/// <remarks>Nested data type for <c>UserInputImageAttachmentConstraints</c>.</remarks>
+public sealed partial class UserInputImageAttachmentConstraints
+{
+    /// <summary>
+    /// MIME types accepted by this request. Images must have readable nonzero
+    /// dimensions; GIF and WebP images must not exceed 2,000 pixels per side.
+    /// </summary>
+    [JsonPropertyName("allowedMimeTypes")]
+    public required string[] AllowedMimeTypes { get; set; }
+
+    /// <summary>Maximum decoded byte length of each image.</summary>
+    [JsonPropertyName("maxBytesPerImage")]
+    public required long MaxBytesPerImage { get; set; }
+
+    /// <summary>Maximum number of images accepted in one answer.</summary>
+    [JsonPropertyName("maxCount")]
+    public required long MaxCount { get; set; }
+}
+
+/// <summary>An inline image supplied in an answer to a legacy ask_user request that advertises image support.</summary>
+/// <remarks>Nested data type for <c>UserInputImageAttachment</c>.</remarks>
+public sealed partial class UserInputImageAttachment
+{
+    /// <summary>Nonempty image bytes encoded as strict padded standard base64, without a data URL prefix or whitespace.</summary>
+    [RegularExpression("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$")]
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Safe for generated string properties: JSON Schema minLength/maxLength map to string length validation, not reflection over trimmed Count members")]
+    [MinLength(4)]
+    [JsonPropertyName("data")]
+    public required string Data { get; set; }
+
+    /// <summary>Optional description of the image.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("description")]
+    public string? Description { get; set; }
+
+    /// <summary>Optional client-facing name of the image.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("displayName")]
+    public string? DisplayName { get; set; }
+
+    /// <summary>MIME type of the image, matching an advertised allowed MIME type.</summary>
+    [JsonPropertyName("mimeType")]
+    public required string MimeType { get; set; }
+
+    /// <summary>Attachment type. Always image.</summary>
+    [JsonPropertyName("type")]
+    public required string Type { get; set; }
+}
 
 /// <summary>JSON Schema describing the form fields to present to the user (form mode only).</summary>
 /// <remarks>Nested data type for <c>ElicitationRequestedSchema</c>.</remarks>
@@ -15183,7 +16118,12 @@ public sealed partial class HumanResponseRecordedResponseAskUser : HumanResponse
     [JsonIgnore]
     public override string ResponseKind => "ask_user";
 
-    /// <summary>Exact answer content accepted from the user.</summary>
+    /// <summary>How the person refused the question; absent for an accepted answer.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("action")]
+    public HumanResponseAskUserAction? Action { get; set; }
+
+    /// <summary>Exact answer content accepted from the user; empty when the person refused the question.</summary>
     [JsonPropertyName("content")]
     public required IDictionary<string, JsonElement> Content { get; set; }
 
@@ -15208,7 +16148,7 @@ public sealed partial class HumanResponseRecordedResponseUserInput : HumanRespon
     [JsonPropertyName("allowFreeform")]
     public bool? AllowFreeform { get; set; }
 
-    /// <summary>Exact selected or free-form answer submitted by the user.</summary>
+    /// <summary>Exact selected or free-form answer submitted by the user; empty when the person dismissed the question.</summary>
     [JsonPropertyName("answer")]
     public required string Answer { get; set; }
 
@@ -15216,6 +16156,11 @@ public sealed partial class HumanResponseRecordedResponseUserInput : HumanRespon
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("choices")]
     public string[]? Choices { get; set; }
+
+    /// <summary>True when the person dismissed the question instead of answering it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("dismissed")]
+    public bool? Dismissed { get; set; }
 
     /// <summary>Exact question displayed to the user.</summary>
     [JsonPropertyName("question")]
@@ -15259,7 +16204,7 @@ public sealed partial class HumanResponseRecordedResponseExitPlanMode : HumanRes
     [JsonPropertyName("recommendedAction")]
     public required ExitPlanModeAction RecommendedAction { get; set; }
 
-    /// <summary>Action selected by the user, when applicable.</summary>
+    /// <summary>Action the runtime applied for an approved plan: the user's selection, or the default an approval without one applies.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonPropertyName("selectedAction")]
     public ExitPlanModeAction? SelectedAction { get; set; }
@@ -15269,7 +16214,7 @@ public sealed partial class HumanResponseRecordedResponseExitPlanMode : HumanRes
     public required string Summary { get; set; }
 }
 
-/// <summary>Exact runtime-owned question or reviewed plan paired with the typed response that settled it.</summary>
+/// <summary>Exact runtime-owned question or reviewed plan paired with the typed response that settled it. A refusal records the question without an answer and never grants authority.</summary>
 /// <remarks>Polymorphic base type discriminated by <c>responseKind</c>.</remarks>
 [JsonPolymorphic(
     TypeDiscriminatorPropertyName = "responseKind",
@@ -15393,6 +16338,7 @@ public sealed partial class CustomAgentsUpdatedAgent
     public required string Source { get; set; }
 
     /// <summary>List of tool names available to this agent, or null when all tools are available.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("tools")]
     public string[]? Tools { get; set; }
 
@@ -15406,6 +16352,7 @@ public sealed partial class CustomAgentsUpdatedAgent
 public sealed partial class McpServerMetadata
 {
     /// <summary>Non-empty natural-language guidance for using the server, or null when the server omitted instructions or advertised an empty string.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonPropertyName("instructions")]
     public string? Instructions { get; set; }
 }
@@ -15474,14 +16421,14 @@ public sealed partial class ExtensionsLoadedExtension
     [JsonPropertyName("source")]
     public required ExtensionsLoadedExtensionSource Source { get; set; }
 
-    /// <summary>Current status: running, disabled, failed, or starting.</summary>
+    /// <summary>Current status: running, dormant, disabled, failed, or starting.</summary>
     [JsonPropertyName("status")]
     public required ExtensionsLoadedExtensionStatus Status { get; set; }
 }
 
 /// <summary>A single action within a canvas declaration, with its name, optional description, and optional input schema.</summary>
 /// <remarks>Nested data type for <c>CanvasRegistryChangedCanvasAction</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CanvasRegistryChangedCanvasAction
 {
     /// <summary>Action description.</summary>
@@ -15501,7 +16448,7 @@ public sealed partial class CanvasRegistryChangedCanvasAction
 
 /// <summary>A single canvas declaration in `session.canvas.registry_changed`, including provider IDs, display metadata, input schema, and actions.</summary>
 /// <remarks>Nested data type for <c>CanvasRegistryChangedCanvas</c>.</remarks>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 public sealed partial class CanvasRegistryChangedCanvas
 {
     /// <summary>Actions the agent or host may invoke.</summary>
@@ -15890,6 +16837,67 @@ public readonly struct Verbosity : IEquatable<Verbosity>
         public override void Write(Utf8JsonWriter writer, Verbosity value, JsonSerializerOptions options)
         {
             GeneratedStringEnumJson.WriteValue(writer, value.Value, typeof(Verbosity));
+        }
+    }
+}
+
+/// <summary>Data loss prevention (DLP) block reported by the model provider's exact error code. Resending the same conversation is blocked again; rewind to the user.message whose messageId equals the error's originatingMessageId.</summary>
+[JsonConverter(typeof(Converter))]
+[DebuggerDisplay("{Value,nq}")]
+public readonly struct DlpBlockKind : IEquatable<DlpBlockKind>
+{
+    private readonly string? _value;
+
+    /// <summary>Initializes a new instance of the <see cref="DlpBlockKind"/> struct.</summary>
+    /// <param name="value">The value to associate with this <see cref="DlpBlockKind"/>.</param>
+    [JsonConstructor]
+    public DlpBlockKind(string value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+        _value = value;
+    }
+
+    /// <summary>Gets the value associated with this <see cref="DlpBlockKind"/>.</summary>
+    public string Value => _value ?? string.Empty;
+
+    /// <summary>The provider's DLP policy blocked the prompt (provider code `prompt_dlp_blocked`).</summary>
+    public static DlpBlockKind PromptDlpBlocked { get; } = new("prompt_dlp_blocked");
+
+    /// <summary>The provider blocked restricted content included inline in the request (provider code `inline_restricted`).</summary>
+    public static DlpBlockKind InlineRestricted { get; } = new("inline_restricted");
+
+    /// <summary>Returns a value indicating whether two <see cref="DlpBlockKind"/> instances are equivalent.</summary>
+    public static bool operator ==(DlpBlockKind left, DlpBlockKind right) => left.Equals(right);
+
+    /// <summary>Returns a value indicating whether two <see cref="DlpBlockKind"/> instances are not equivalent.</summary>
+    public static bool operator !=(DlpBlockKind left, DlpBlockKind right) => !(left == right);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is DlpBlockKind other && Equals(other);
+
+    /// <inheritdoc />
+    public bool Equals(DlpBlockKind other) => string.Equals(Value, other.Value, StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc />
+    public override int GetHashCode() => StringComparer.OrdinalIgnoreCase.GetHashCode(Value);
+
+    /// <inheritdoc />
+    public override string ToString() => Value;
+
+    /// <summary>Provides a <see cref="JsonConverter{DlpBlockKind}"/> for serializing <see cref="DlpBlockKind"/> instances.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public sealed class Converter : JsonConverter<DlpBlockKind>
+    {
+        /// <inheritdoc />
+        public override DlpBlockKind Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            return new(GeneratedStringEnumJson.ReadValue(ref reader, typeToConvert));
+        }
+
+        /// <inheritdoc />
+        public override void Write(Utf8JsonWriter writer, DlpBlockKind value, JsonSerializerOptions options)
+        {
+            GeneratedStringEnumJson.WriteValue(writer, value.Value, typeof(DlpBlockKind));
         }
     }
 }
@@ -16869,7 +17877,7 @@ public readonly struct AutoTierSwitchFailureReason : IEquatable<AutoTierSwitchFa
 }
 
 /// <summary>Permission mode for the session.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct PermissionMode : IEquatable<PermissionMode>
@@ -17184,7 +18192,7 @@ public readonly struct AiCreditsStatus : IEquatable<AiCreditsStatus>
 }
 
 /// <summary>The neutral kind of a model provider — the model analog of `AccountKind`. A model provider is the live, entitled source a model came from; central code never branches on this beyond a single dispatch.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct ModelProviderKind : IEquatable<ModelProviderKind>
@@ -17832,6 +18840,74 @@ public readonly struct ProviderQuotaQuantityKind : IEquatable<ProviderQuotaQuant
         public override void Write(Utf8JsonWriter writer, ProviderQuotaQuantityKind value, JsonSerializerOptions options)
         {
             GeneratedStringEnumJson.WriteValue(writer, value.Value, typeof(ProviderQuotaQuantityKind));
+        }
+    }
+}
+
+/// <summary>How the provider resolved the sensitivity label for one model request.</summary>
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
+[JsonConverter(typeof(Converter))]
+[DebuggerDisplay("{Value,nq}")]
+public readonly struct SensitivityLabelOutcome : IEquatable<SensitivityLabelOutcome>
+{
+    private readonly string? _value;
+
+    /// <summary>Initializes a new instance of the <see cref="SensitivityLabelOutcome"/> struct.</summary>
+    /// <param name="value">The value to associate with this <see cref="SensitivityLabelOutcome"/>.</param>
+    [JsonConstructor]
+    public SensitivityLabelOutcome(string value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+        _value = value;
+    }
+
+    /// <summary>Gets the value associated with this <see cref="SensitivityLabelOutcome"/>.</summary>
+    public string Value => _value ?? string.Empty;
+
+    /// <summary>The request inherited the sensitivity label carried in `label`.</summary>
+    public static SensitivityLabelOutcome Inherited { get; } = new("inherited");
+
+    /// <summary>The request's sources carried no sensitivity labels.</summary>
+    public static SensitivityLabelOutcome NoSourceLabels { get; } = new("no_source_labels");
+
+    /// <summary>The request's sources were labeled, but no label applies to the request.</summary>
+    public static SensitivityLabelOutcome NoApplicableLabel { get; } = new("no_applicable_label");
+
+    /// <summary>The provider could not determine the label; `failure` may describe why.</summary>
+    public static SensitivityLabelOutcome Indeterminate { get; } = new("indeterminate");
+
+    /// <summary>Returns a value indicating whether two <see cref="SensitivityLabelOutcome"/> instances are equivalent.</summary>
+    public static bool operator ==(SensitivityLabelOutcome left, SensitivityLabelOutcome right) => left.Equals(right);
+
+    /// <summary>Returns a value indicating whether two <see cref="SensitivityLabelOutcome"/> instances are not equivalent.</summary>
+    public static bool operator !=(SensitivityLabelOutcome left, SensitivityLabelOutcome right) => !(left == right);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is SensitivityLabelOutcome other && Equals(other);
+
+    /// <inheritdoc />
+    public bool Equals(SensitivityLabelOutcome other) => string.Equals(Value, other.Value, StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc />
+    public override int GetHashCode() => StringComparer.OrdinalIgnoreCase.GetHashCode(Value);
+
+    /// <inheritdoc />
+    public override string ToString() => Value;
+
+    /// <summary>Provides a <see cref="JsonConverter{SensitivityLabelOutcome}"/> for serializing <see cref="SensitivityLabelOutcome"/> instances.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public sealed class Converter : JsonConverter<SensitivityLabelOutcome>
+    {
+        /// <inheritdoc />
+        public override SensitivityLabelOutcome Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            return new(GeneratedStringEnumJson.ReadValue(ref reader, typeToConvert));
+        }
+
+        /// <inheritdoc />
+        public override void Write(Utf8JsonWriter writer, SensitivityLabelOutcome value, JsonSerializerOptions options)
+        {
+            GeneratedStringEnumJson.WriteValue(writer, value.Value, typeof(SensitivityLabelOutcome));
         }
     }
 }
@@ -18659,7 +19735,7 @@ public readonly struct CompletionReceiptStopReason : IEquatable<CompletionReceip
 }
 
 /// <summary>Kind of turn for which HydraFusion routing is running.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct FusionTurnKind : IEquatable<FusionTurnKind>
@@ -18721,7 +19797,7 @@ public readonly struct FusionTurnKind : IEquatable<FusionTurnKind>
 }
 
 /// <summary>Server-recommended routing behavior for a later HydraFusion turn.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct FusionFollowUpAction : IEquatable<FusionFollowUpAction>
@@ -18783,7 +19859,7 @@ public readonly struct FusionFollowUpAction : IEquatable<FusionFollowUpAction>
 }
 
 /// <summary>Validated HydraFusion execution pattern.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct FusionPattern : IEquatable<FusionPattern>
@@ -18848,7 +19924,7 @@ public readonly struct FusionPattern : IEquatable<FusionPattern>
 }
 
 /// <summary>HydraFusion phase kind.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct FusionPhaseKind : IEquatable<FusionPhaseKind>
@@ -18925,7 +20001,7 @@ public readonly struct FusionPhaseKind : IEquatable<FusionPhaseKind>
 }
 
 /// <summary>Conversation scope in which a HydraFusion phase executes.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct FusionConversationScope : IEquatable<FusionConversationScope>
@@ -19053,7 +20129,7 @@ public readonly struct UserMessageAgentMode : IEquatable<UserMessageAgentMode>
     }
 }
 
-/// <summary>Why the binary data is absent: it exceeded the inline size limit, or its asset was unavailable.</summary>
+/// <summary>Why the binary data is absent: it exceeded the inline size limit, its asset was unavailable, or its image format was unsupported.</summary>
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct OmittedBinaryOmittedReason : IEquatable<OmittedBinaryOmittedReason>
@@ -19077,6 +20153,9 @@ public readonly struct OmittedBinaryOmittedReason : IEquatable<OmittedBinaryOmit
 
     /// <summary>The referenced binary asset could not be found (e.g. a truncated log).</summary>
     public static OmittedBinaryOmittedReason AssetUnavailable { get; } = new("asset_unavailable");
+
+    /// <summary>The image format or MIME label is not accepted by the model.</summary>
+    public static OmittedBinaryOmittedReason UnsupportedFormat { get; } = new("unsupported_format");
 
     /// <summary>Returns a value indicating whether two <see cref="OmittedBinaryOmittedReason"/> instances are equivalent.</summary>
     public static bool operator ==(OmittedBinaryOmittedReason left, OmittedBinaryOmittedReason right) => left.Equals(right);
@@ -19432,7 +20511,7 @@ public readonly struct ModelCallFailureTransport : IEquatable<ModelCallFailureTr
 }
 
 /// <summary>Content-safe activity observed while a HydraFusion phase is running.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct FusionPhaseActivityKind : IEquatable<FusionPhaseActivityKind>
@@ -19497,7 +20576,7 @@ public readonly struct FusionPhaseActivityKind : IEquatable<FusionPhaseActivityK
 }
 
 /// <summary>How a durable phase checkpoint contributes its exact message to canonical root history.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 internal readonly struct FusionProjectionMode : IEquatable<FusionProjectionMode>
@@ -19562,7 +20641,7 @@ internal readonly struct FusionProjectionMode : IEquatable<FusionProjectionMode>
 }
 
 /// <summary>Durable outcome status of a HydraFusion phase.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct FusionPhaseStatus : IEquatable<FusionPhaseStatus>
@@ -19688,7 +20767,7 @@ public readonly struct AssistantMessageToolRequestType : IEquatable<AssistantMes
 }
 
 /// <summary>The system that produced a citation.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct CitationProvider : IEquatable<CitationProvider>
@@ -19840,6 +20919,9 @@ public readonly struct AssistantUsageApiEndpoint : IEquatable<AssistantUsageApiE
 
     /// <summary>WebSocket Responses API endpoint.</summary>
     public static AssistantUsageApiEndpoint WsResponses { get; } = new("ws:/responses");
+
+    /// <summary>Gemini Interactions API endpoint.</summary>
+    public static AssistantUsageApiEndpoint Interactions { get; } = new("/interactions");
 
     /// <summary>Returns a value indicating whether two <see cref="AssistantUsageApiEndpoint"/> instances are equivalent.</summary>
     public static bool operator ==(AssistantUsageApiEndpoint left, AssistantUsageApiEndpoint right) => left.Equals(right);
@@ -20947,7 +22029,7 @@ public readonly struct ToolShellOutputStream : IEquatable<ToolShellOutputStream>
 }
 
 /// <summary>Kind of file mutation committed by a built-in editing tool.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct ToolExecutionCompleteFileEditKind : IEquatable<ToolExecutionCompleteFileEditKind>
@@ -21653,6 +22735,67 @@ public readonly struct SandboxEnforcementPoint : IEquatable<SandboxEnforcementPo
         public override void Write(Utf8JsonWriter writer, SandboxEnforcementPoint value, JsonSerializerOptions options)
         {
             GeneratedStringEnumJson.WriteValue(writer, value.Value, typeof(SandboxEnforcementPoint));
+        }
+    }
+}
+
+/// <summary>Sandbox control whose value the enterprise-managed policy decided.</summary>
+[JsonConverter(typeof(Converter))]
+[DebuggerDisplay("{Value,nq}")]
+public readonly struct SandboxManagedControl : IEquatable<SandboxManagedControl>
+{
+    private readonly string? _value;
+
+    /// <summary>Initializes a new instance of the <see cref="SandboxManagedControl"/> struct.</summary>
+    /// <param name="value">The value to associate with this <see cref="SandboxManagedControl"/>.</param>
+    [JsonConstructor]
+    public SandboxManagedControl(string value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+        _value = value;
+    }
+
+    /// <summary>Gets the value associated with this <see cref="SandboxManagedControl"/>.</summary>
+    public string Value => _value ?? string.Empty;
+
+    /// <summary>The managed policy forced the sandbox on.</summary>
+    public static SandboxManagedControl Enabled { get; } = new("enabled");
+
+    /// <summary>The managed policy forbade per-command sandbox bypass.</summary>
+    public static SandboxManagedControl AllowBypass { get; } = new("allow_bypass");
+
+    /// <summary>Returns a value indicating whether two <see cref="SandboxManagedControl"/> instances are equivalent.</summary>
+    public static bool operator ==(SandboxManagedControl left, SandboxManagedControl right) => left.Equals(right);
+
+    /// <summary>Returns a value indicating whether two <see cref="SandboxManagedControl"/> instances are not equivalent.</summary>
+    public static bool operator !=(SandboxManagedControl left, SandboxManagedControl right) => !(left == right);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is SandboxManagedControl other && Equals(other);
+
+    /// <inheritdoc />
+    public bool Equals(SandboxManagedControl other) => string.Equals(Value, other.Value, StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc />
+    public override int GetHashCode() => StringComparer.OrdinalIgnoreCase.GetHashCode(Value);
+
+    /// <inheritdoc />
+    public override string ToString() => Value;
+
+    /// <summary>Provides a <see cref="JsonConverter{SandboxManagedControl}"/> for serializing <see cref="SandboxManagedControl"/> instances.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public sealed class Converter : JsonConverter<SandboxManagedControl>
+    {
+        /// <inheritdoc />
+        public override SandboxManagedControl Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            return new(GeneratedStringEnumJson.ReadValue(ref reader, typeToConvert));
+        }
+
+        /// <inheritdoc />
+        public override void Write(Utf8JsonWriter writer, SandboxManagedControl value, JsonSerializerOptions options)
+        {
+            GeneratedStringEnumJson.WriteValue(writer, value.Value, typeof(SandboxManagedControl));
         }
     }
 }
@@ -22928,7 +24071,7 @@ public readonly struct SystemNotificationWorkflowCompletedStatus : IEquatable<Sy
 }
 
 /// <summary>Usable verdict returned by the Assisted Permissions judge.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct AssistedApprovalCompletedRecommendation : IEquatable<AssistedApprovalCompletedRecommendation>
@@ -23051,7 +24194,7 @@ public readonly struct PermissionSandboxPathGrantAccess : IEquatable<PermissionS
 }
 
 /// <summary>Advisory recommendation the runtime attaches to a permission request whose origin it can vouch for by construction. Unlike the auto-approval judge this does not depend on auto mode and does not evaluate what the tool call does; its absence simply means the runtime has no opinion and the request follows the host's normal approval flow.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct PermissionRecommendation : IEquatable<PermissionRecommendation>
@@ -23356,6 +24499,12 @@ public readonly struct PermissionApprovalEvaluationReasonCode : IEquatable<Permi
     /// <summary>An action field exceeded the judge input limit.</summary>
     public static PermissionApprovalEvaluationReasonCode ActionTooLong { get; } = new("action-too-long");
 
+    /// <summary>The action would grant login or privilege to whoever holds a key, which always requires explicit approval.</summary>
+    public static PermissionApprovalEvaluationReasonCode CredentialMinting { get; } = new("credential-minting");
+
+    /// <summary>An automation started the turn, and the command would use a live credential from a credential store, which requires explicit approval.</summary>
+    public static PermissionApprovalEvaluationReasonCode CredentialExposure { get; } = new("credential-exposure");
+
     /// <summary>The script path was not authorized for inspection.</summary>
     public static PermissionApprovalEvaluationReasonCode PathNotAuthorized { get; } = new("path-not-authorized");
 
@@ -23474,7 +24623,7 @@ public readonly struct PermissionApprovalEvaluationReasonCode : IEquatable<Permi
 }
 
 /// <summary>Why the assisted-approval judge produced no usable recommendation. Present only alongside an `error` recommendation, where the human-readable reason is a fixed string and therefore cannot distinguish these cases. Intended to make a judge failure reportable by a consumer that has no access to the host's logs.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct AssistedApprovalJudgeFailureReason : IEquatable<AssistedApprovalJudgeFailureReason>
@@ -23545,7 +24694,7 @@ public readonly struct AssistedApprovalJudgeFailureReason : IEquatable<AssistedA
 }
 
 /// <summary>Outcome of the assisted-approval safety judge for a permission request. Present only in assisted mode; its absence means the judge did not evaluate the request.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct AssistedApprovalRecommendation : IEquatable<AssistedApprovalRecommendation>
@@ -23930,7 +25079,7 @@ public readonly struct PermissionDecisionSource : IEquatable<PermissionDecisionS
 }
 
 /// <summary>Direction stored in a historical extractor claim. Current runtimes do not apply it.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct PermissionMessageAuthorizationPolarity : IEquatable<PermissionMessageAuthorizationPolarity>
@@ -24440,7 +25589,7 @@ public readonly struct McpHeadersRefreshCompletedOutcome : IEquatable<McpHeaders
 }
 
 /// <summary>Lifecycle phase for a Rust-owned ephemeral query stream.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct UIEphemeralQueryPhase : IEquatable<UIEphemeralQueryPhase>
@@ -24706,7 +25855,7 @@ public readonly struct AutoModeResolvedReasoningBucket : IEquatable<AutoModeReso
 }
 
 /// <summary>Current phase of organization-required plugin preparation.</summary>
-[Experimental(global::GitHub.Copilot.Diagnostics.Experimental)]
+[Experimental(global::Microsoft.Copilot.Diagnostics.Experimental)]
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct ManagedPluginProgressPhase : IEquatable<ManagedPluginProgressPhase>
@@ -25108,6 +26257,67 @@ public readonly struct HumanResponseActor : IEquatable<HumanResponseActor>
     }
 }
 
+/// <summary>How the person refused a built-in `ask_user` question instead of answering it.</summary>
+[JsonConverter(typeof(Converter))]
+[DebuggerDisplay("{Value,nq}")]
+public readonly struct HumanResponseAskUserAction : IEquatable<HumanResponseAskUserAction>
+{
+    private readonly string? _value;
+
+    /// <summary>Initializes a new instance of the <see cref="HumanResponseAskUserAction"/> struct.</summary>
+    /// <param name="value">The value to associate with this <see cref="HumanResponseAskUserAction"/>.</param>
+    [JsonConstructor]
+    public HumanResponseAskUserAction(string value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+        _value = value;
+    }
+
+    /// <summary>Gets the value associated with this <see cref="HumanResponseAskUserAction"/>.</summary>
+    public string Value => _value ?? string.Empty;
+
+    /// <summary>The person explicitly declined the question.</summary>
+    public static HumanResponseAskUserAction Decline { get; } = new("decline");
+
+    /// <summary>The person dismissed the question.</summary>
+    public static HumanResponseAskUserAction Cancel { get; } = new("cancel");
+
+    /// <summary>Returns a value indicating whether two <see cref="HumanResponseAskUserAction"/> instances are equivalent.</summary>
+    public static bool operator ==(HumanResponseAskUserAction left, HumanResponseAskUserAction right) => left.Equals(right);
+
+    /// <summary>Returns a value indicating whether two <see cref="HumanResponseAskUserAction"/> instances are not equivalent.</summary>
+    public static bool operator !=(HumanResponseAskUserAction left, HumanResponseAskUserAction right) => !(left == right);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is HumanResponseAskUserAction other && Equals(other);
+
+    /// <inheritdoc />
+    public bool Equals(HumanResponseAskUserAction other) => string.Equals(Value, other.Value, StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc />
+    public override int GetHashCode() => StringComparer.OrdinalIgnoreCase.GetHashCode(Value);
+
+    /// <inheritdoc />
+    public override string ToString() => Value;
+
+    /// <summary>Provides a <see cref="JsonConverter{HumanResponseAskUserAction}"/> for serializing <see cref="HumanResponseAskUserAction"/> instances.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public sealed class Converter : JsonConverter<HumanResponseAskUserAction>
+    {
+        /// <inheritdoc />
+        public override HumanResponseAskUserAction Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            return new(GeneratedStringEnumJson.ReadValue(ref reader, typeToConvert));
+        }
+
+        /// <inheritdoc />
+        public override void Write(Utf8JsonWriter writer, HumanResponseAskUserAction value, JsonSerializerOptions options)
+        {
+            GeneratedStringEnumJson.WriteValue(writer, value.Value, typeof(HumanResponseAskUserAction));
+        }
+    }
+}
+
 /// <summary>Terminal status a workflow run committed. A settled run is never `pending` or `running`, so those two members of the run-status domain are deliberately absent.</summary>
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
@@ -25397,7 +26607,7 @@ public readonly struct McpServerStatus : IEquatable<McpServerStatus>
     }
 }
 
-/// <summary>Discovery source.</summary>
+/// <summary>Extension provenance.</summary>
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct ExtensionsLoadedExtensionSource : IEquatable<ExtensionsLoadedExtensionSource>
@@ -25427,6 +26637,9 @@ public readonly struct ExtensionsLoadedExtensionSource : IEquatable<ExtensionsLo
 
     /// <summary>Extension discovered from the current session's state directory.</summary>
     public static ExtensionsLoadedExtensionSource Session { get; } = new("session");
+
+    /// <summary>Standalone extension supplied by the SDK host through extensionPaths.</summary>
+    public static ExtensionsLoadedExtensionSource Explicit { get; } = new("explicit");
 
     /// <summary>Returns a value indicating whether two <see cref="ExtensionsLoadedExtensionSource"/> instances are equivalent.</summary>
     public static bool operator ==(ExtensionsLoadedExtensionSource left, ExtensionsLoadedExtensionSource right) => left.Equals(right);
@@ -25464,7 +26677,7 @@ public readonly struct ExtensionsLoadedExtensionSource : IEquatable<ExtensionsLo
     }
 }
 
-/// <summary>Current status: running, disabled, failed, or starting.</summary>
+/// <summary>Current status: running, dormant, disabled, failed, or starting.</summary>
 [JsonConverter(typeof(Converter))]
 [DebuggerDisplay("{Value,nq}")]
 public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLoadedExtensionStatus>
@@ -25485,6 +26698,9 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 
     /// <summary>The extension process is running.</summary>
     public static ExtensionsLoadedExtensionStatus Running { get; } = new("running");
+
+    /// <summary>The extension is enabled and discoverable but not yet requested.</summary>
+    public static ExtensionsLoadedExtensionStatus Dormant { get; } = new("dormant");
 
     /// <summary>The extension is installed but disabled.</summary>
     public static ExtensionsLoadedExtensionStatus Disabled { get; } = new("disabled");
@@ -25534,6 +26750,7 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSourceGenerationOptions(
     JsonSerializerDefaults.Web,
     AllowOutOfOrderMetadataProperties = true,
+    MaxDepth = JsonRpc.MaxIncomingMessageDepth,
     NumberHandling = JsonNumberHandling.AllowReadingFromString,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(AbortData))]
@@ -25696,6 +26913,20 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(HumanResponseRecordedResponseAskUser))]
 [JsonSerializable(typeof(HumanResponseRecordedResponseExitPlanMode))]
 [JsonSerializable(typeof(HumanResponseRecordedResponseUserInput))]
+[JsonSerializable(typeof(IdeAddFileReferenceData))]
+[JsonSerializable(typeof(IdeAddFileReferenceEvent))]
+[JsonSerializable(typeof(IdeConnectedInfo))]
+[JsonSerializable(typeof(IdeConnectionChangedData))]
+[JsonSerializable(typeof(IdeConnectionChangedEvent))]
+[JsonSerializable(typeof(IdeElicitationCompleteData))]
+[JsonSerializable(typeof(IdeElicitationCompleteEvent))]
+[JsonSerializable(typeof(IdeFileReference))]
+[JsonSerializable(typeof(IdePosition))]
+[JsonSerializable(typeof(IdeRange))]
+[JsonSerializable(typeof(IdeSelection))]
+[JsonSerializable(typeof(IdeSelectionChangedData))]
+[JsonSerializable(typeof(IdeSelectionChangedEvent))]
+[JsonSerializable(typeof(IdeSelectionRange))]
 [JsonSerializable(typeof(InstructionUpdateData))]
 [JsonSerializable(typeof(InstructionUpdateEvent))]
 [JsonSerializable(typeof(ManagedPermissionsContext))]
@@ -25759,8 +26990,8 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(PermissionPromptRequestCommands))]
 [JsonSerializable(typeof(PermissionPromptRequestCustomTool))]
 [JsonSerializable(typeof(PermissionPromptRequestExtensionEnvAccess))]
+[JsonSerializable(typeof(PermissionPromptRequestExtensionLaunch))]
 [JsonSerializable(typeof(PermissionPromptRequestExtensionManagement))]
-[JsonSerializable(typeof(PermissionPromptRequestExtensionPermissionAccess))]
 [JsonSerializable(typeof(PermissionPromptRequestHook))]
 [JsonSerializable(typeof(PermissionPromptRequestMcp))]
 [JsonSerializable(typeof(PermissionPromptRequestMemory))]
@@ -25775,8 +27006,8 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(PermissionRequest))]
 [JsonSerializable(typeof(PermissionRequestCustomTool))]
 [JsonSerializable(typeof(PermissionRequestExtensionEnvAccess))]
+[JsonSerializable(typeof(PermissionRequestExtensionLaunch))]
 [JsonSerializable(typeof(PermissionRequestExtensionManagement))]
-[JsonSerializable(typeof(PermissionRequestExtensionPermissionAccess))]
 [JsonSerializable(typeof(PermissionRequestHook))]
 [JsonSerializable(typeof(PermissionRequestMcp))]
 [JsonSerializable(typeof(PermissionRequestMemory))]
@@ -25817,6 +27048,7 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(ProviderQuotaBudgetMetadata))]
 [JsonSerializable(typeof(ProviderQuotaState))]
 [JsonSerializable(typeof(ResponsesReasoning))]
+[JsonSerializable(typeof(ResponsesTextFormat))]
 [JsonSerializable(typeof(SamplingCompletedData))]
 [JsonSerializable(typeof(SamplingCompletedEvent))]
 [JsonSerializable(typeof(SamplingRequestedData))]
@@ -25832,6 +27064,8 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(SandboxDecisionDataSpawnCompleted))]
 [JsonSerializable(typeof(SandboxDecisionEvent))]
 [JsonSerializable(typeof(SandboxFilesystemPolicyDetails))]
+[JsonSerializable(typeof(SensitivityLabel))]
+[JsonSerializable(typeof(SensitivityLabelFailure))]
 [JsonSerializable(typeof(SessionAutoModeResolvedData))]
 [JsonSerializable(typeof(SessionAutoModeResolvedEvent))]
 [JsonSerializable(typeof(SessionAutoTierRecommendationData))]
@@ -25862,6 +27096,8 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(SessionCompactionCompleteEvent))]
 [JsonSerializable(typeof(SessionCompactionStartData))]
 [JsonSerializable(typeof(SessionCompactionStartEvent))]
+[JsonSerializable(typeof(SessionCompactionSummarizedData))]
+[JsonSerializable(typeof(SessionCompactionSummarizedEvent))]
 [JsonSerializable(typeof(SessionCompletionReceiptData))]
 [JsonSerializable(typeof(SessionCompletionReceiptEvent))]
 [JsonSerializable(typeof(SessionContextChangedData))]
@@ -25880,6 +27116,8 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(SessionExtensionsAttachmentsPushedEvent))]
 [JsonSerializable(typeof(SessionExtensionsLoadedData))]
 [JsonSerializable(typeof(SessionExtensionsLoadedEvent))]
+[JsonSerializable(typeof(SessionFeedbackNudgeData))]
+[JsonSerializable(typeof(SessionFeedbackNudgeEvent))]
 [JsonSerializable(typeof(SessionFusionCompletedData))]
 [JsonSerializable(typeof(SessionFusionCompletedEvent))]
 [JsonSerializable(typeof(SessionFusionResolvedData))]
@@ -25944,12 +27182,16 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(SessionRemoteSteerableChangedEvent))]
 [JsonSerializable(typeof(SessionResumeData))]
 [JsonSerializable(typeof(SessionResumeEvent))]
+[JsonSerializable(typeof(SessionSandboxStateChangedData))]
+[JsonSerializable(typeof(SessionSandboxStateChangedEvent))]
 [JsonSerializable(typeof(SessionScheduleCancelledData))]
 [JsonSerializable(typeof(SessionScheduleCancelledEvent))]
 [JsonSerializable(typeof(SessionScheduleCreatedData))]
 [JsonSerializable(typeof(SessionScheduleCreatedEvent))]
 [JsonSerializable(typeof(SessionScheduleRearmedData))]
 [JsonSerializable(typeof(SessionScheduleRearmedEvent))]
+[JsonSerializable(typeof(SessionSensitivityLabelObservationData))]
+[JsonSerializable(typeof(SessionSensitivityLabelObservationEvent))]
 [JsonSerializable(typeof(SessionSessionLimitsChangedData))]
 [JsonSerializable(typeof(SessionSessionLimitsChangedEvent))]
 [JsonSerializable(typeof(SessionShutdownData))]
@@ -26033,7 +27275,6 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(ToolExecutionCompleteContentResourceLink))]
 [JsonSerializable(typeof(ToolExecutionCompleteContentResourceLinkIcon))]
 [JsonSerializable(typeof(ToolExecutionCompleteContentShellExit))]
-[JsonSerializable(typeof(ToolExecutionCompleteContentTerminal))]
 [JsonSerializable(typeof(ToolExecutionCompleteContentText))]
 [JsonSerializable(typeof(ToolExecutionCompleteData))]
 [JsonSerializable(typeof(ToolExecutionCompleteError))]
@@ -26053,8 +27294,6 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(ToolExecutionCompleteUIResourceMetaUIPermissionsClipboardWrite))]
 [JsonSerializable(typeof(ToolExecutionCompleteUIResourceMetaUIPermissionsGeolocation))]
 [JsonSerializable(typeof(ToolExecutionCompleteUIResourceMetaUIPermissionsMicrophone))]
-[JsonSerializable(typeof(ToolExecutionPartialResultData))]
-[JsonSerializable(typeof(ToolExecutionPartialResultEvent))]
 [JsonSerializable(typeof(ToolExecutionProgressData))]
 [JsonSerializable(typeof(ToolExecutionProgressEvent))]
 [JsonSerializable(typeof(ToolExecutionStartData))]
@@ -26069,6 +27308,7 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(ToolSearchActivatedEvent))]
 [JsonSerializable(typeof(ToolShellOutputData))]
 [JsonSerializable(typeof(ToolShellOutputEvent))]
+[JsonSerializable(typeof(ToolTurnBudget))]
 [JsonSerializable(typeof(ToolUserRequestedData))]
 [JsonSerializable(typeof(ToolUserRequestedEvent))]
 [JsonSerializable(typeof(UiEphemeralQueryData))]
@@ -26086,6 +27326,8 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(UsageMetricsTokenDetail))]
 [JsonSerializable(typeof(UserInputCompletedData))]
 [JsonSerializable(typeof(UserInputCompletedEvent))]
+[JsonSerializable(typeof(UserInputImageAttachment))]
+[JsonSerializable(typeof(UserInputImageAttachmentConstraints))]
 [JsonSerializable(typeof(UserInputRequestedData))]
 [JsonSerializable(typeof(UserInputRequestedEvent))]
 [JsonSerializable(typeof(UserMessageData))]
@@ -26094,8 +27336,8 @@ public readonly struct ExtensionsLoadedExtensionStatus : IEquatable<ExtensionsLo
 [JsonSerializable(typeof(UserToolSessionApprovalCommands))]
 [JsonSerializable(typeof(UserToolSessionApprovalCustomTool))]
 [JsonSerializable(typeof(UserToolSessionApprovalExtensionEnvAccess))]
+[JsonSerializable(typeof(UserToolSessionApprovalExtensionLaunch))]
 [JsonSerializable(typeof(UserToolSessionApprovalExtensionManagement))]
-[JsonSerializable(typeof(UserToolSessionApprovalExtensionPermissionAccess))]
 [JsonSerializable(typeof(UserToolSessionApprovalMcp))]
 [JsonSerializable(typeof(UserToolSessionApprovalMemory))]
 [JsonSerializable(typeof(UserToolSessionApprovalRead))]

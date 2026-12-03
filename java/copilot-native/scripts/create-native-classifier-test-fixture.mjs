@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { crc32 } from "node:zlib";
 
 import { readPinnedNativeVersion } from "./validate-native-artifact.mjs";
 
@@ -79,17 +80,6 @@ export function writeStoredZip(outputPath, entries) {
     outputPath,
     Buffer.concat([...localRecords, centralDirectory, endOfCentralDirectory]),
   );
-}
-
-function crc32(buffer) {
-  let crc = 0xffffffff;
-  for (const byte of buffer) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
 }
 
 function main() {

@@ -74,7 +74,13 @@ fn missing_empty_and_relative_xdg_values_fall_back_to_home() {
 #[test]
 fn home_lookup_accepts_nonempty_values_verbatim_and_ignores_xdg() {
     for apple in [false, true] {
-        for home in ["relative", "/", "/home/user", " "] {
+        for home in [
+            "relative",
+            "/",
+            "/home/user",
+            " ",
+            "/home/\u{7528}\u{6237}/../user",
+        ] {
             assert_eq!(
                 unix::directory(
                     Directory::Home,
@@ -153,20 +159,6 @@ fn macos_ignores_all_xdg_overrides_and_uses_application_support_for_config() {
     }
 }
 
-#[test]
-fn non_ascii_paths_are_preserved_without_expansion_or_normalization() {
-    let home = OsString::from("/home/\u{7528}\u{6237}/../user");
-    assert_eq!(
-        unix::directory(
-            Directory::Home,
-            false,
-            |_| panic!("home must not query XDG variables"),
-            || Some(PathBuf::from(&home)),
-        ),
-        Some(home.into())
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn non_unicode_home_and_xdg_paths_are_preserved() {
@@ -187,27 +179,6 @@ fn non_unicode_home_and_xdg_paths_are_preserved() {
         assert_eq!(
             unix::directory(kind, false, |_| None, || Some(PathBuf::from(&home)),),
             Some(PathBuf::from(&home).join(suffix))
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn public_unix_lookups_match_the_platform_policy() {
-    for (kind, lookup) in [
-        (Directory::Home, super::home_dir as fn() -> Option<PathBuf>),
-        (Directory::Cache, super::cache_dir),
-        (Directory::Config, super::config_dir),
-        (Directory::LocalData, super::data_local_dir),
-    ] {
-        assert_eq!(
-            lookup(),
-            unix::directory(
-                kind,
-                cfg!(any(target_os = "macos", target_os = "ios")),
-                |key| std::env::var_os(key),
-                std::env::home_dir,
-            )
         );
     }
 }

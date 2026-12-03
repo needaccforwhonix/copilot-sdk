@@ -6,35 +6,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use github_copilot_sdk::session::Session;
-use github_copilot_sdk::session_management::{
-    SessionManagementConfigureRequest, SessionManagementCreateHostRequest,
-    SessionManagementCreateResult, SessionManagementScope,
+use copilot_sdk::session::Session;
+use copilot_sdk::session_management::{
+    SessionManagementCreateHostRequest, SessionManagementCreateResult,
 };
-use github_copilot_sdk::{Client, Error, ErrorKind, SessionConfig, SessionCreationHandler};
+use copilot_sdk::{Client, CreateSessionOptions, Error, ErrorKind, SessionCreationHandler};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
-
-#[test]
-fn session_management_scope_uses_the_canonical_typed_wire_values() {
-    for (scope, wire) in [
-        (SessionManagementScope::All, "all"),
-        (SessionManagementScope::InProcess, "in-process"),
-    ] {
-        let request = SessionManagementConfigureRequest {
-            scope: Some(scope),
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            json!({ "scope": wire })
-        );
-    }
-}
 
 async fn write_frame(writer: &mut DuplexStream, message: Value) {
     let body = serde_json::to_vec(&message).unwrap();
@@ -77,12 +59,18 @@ impl Fixture {
     async fn new() -> Self {
         let (client_write, mut reader) = duplex(8192);
         let (mut writer, client_read) = duplex(8192);
-        let client = Client::from_streams(client_read, client_write, std::env::temp_dir()).unwrap();
+        let client = Client::from_streams(
+            copilot_sdk::ClientMode::CodingAgent,
+            client_read,
+            client_write,
+            std::env::temp_dir(),
+        )
+        .unwrap();
         let create = tokio::spawn({
             let client = client.clone();
             async move {
                 client
-                    .create_session(SessionConfig::default())
+                    .create_session(CreateSessionOptions::default())
                     .await
                     .unwrap()
             }

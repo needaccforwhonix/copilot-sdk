@@ -16,7 +16,6 @@ import type {
     AgentModelPolicy,
     AttachmentExtensionContext as GeneratedExtensionContextAttachment,
     AutoTier,
-    ModelProviderRef,
     PermissionMode,
     PermissionRequest as GeneratedPermissionRequest,
     PermissionRequestedData as GeneratedPermissionRequestedData,
@@ -24,37 +23,58 @@ import type {
     ReasoningSummary,
     SessionLimitsConfig,
     SessionEvent as GeneratedSessionEvent,
+    UserInputImageAttachmentConstraints,
 } from "./generated/session-events.js";
 import type { CopilotSession } from "./session.js";
 import type { JsonValue } from "./workflow.js";
 import type {
     ExtensionLaunchProviderHandler as GeneratedExtensionLaunchProvider,
+    ExtensionSources,
+    FusionTier,
     AutopilotOptions,
     GitHubTokenAcquireRequest,
     GitHubTokenAcquireResult,
     GitHubTelemetryNotification,
     HostDiagnostics,
-    ModelBillingTokenPrices,
+    HostPolicyPreCheckRequest,
+    HostPolicyPreCheckResult,
+    Model,
+    ModelCapabilitiesOverride,
     DiagnosticsConfiguration,
     LifecycleDiagnosticsConfiguration,
     OpenCanvasInstance,
+    NamedProviderConfig as GeneratedNamedProviderConfig,
+    ProviderConfigType,
+    ProtocolExternalToolExposure,
     ProtocolExternalToolNamespace,
     CurrentToolMetadata,
+    NetworkAuthenticateBasicRequest,
+    NetworkAuthenticateBasicResult,
     NetworkAuthenticateNegotiateRequest,
     NetworkResolveProxyRequest,
     NetworkScope,
     SandboxConfig,
     SessionManagementCreateHostRequest,
     SessionManagementCreateResult,
+    SessionLifecycleMode,
+    UIUserInputResponse,
 } from "./generated/rpc.js";
 import type { ToolSet } from "./toolSet.js";
 export type {
+    NetworkAuthenticateBasicRequest,
+    NetworkAuthenticateBasicResult,
     NetworkAuthenticateNegotiateRequest,
     NetworkResolveProxyRequest,
     NetworkScope,
 } from "./generated/rpc.js";
 export type { RemoteSessionMode } from "./generated/rpc.js";
+export type { ExtensionSources } from "./generated/rpc.js";
 export type { AutopilotOptions } from "./generated/rpc.js";
+export type { SessionLifecycleMode } from "./generated/rpc.js";
+export type {
+    UserInputImageAttachment,
+    UserInputImageAttachmentConstraints,
+} from "./generated/session-events.js";
 export type { CurrentToolMetadata } from "./generated/rpc.js";
 export type { SandboxConfig, SandboxConfigSource } from "./generated/rpc.js";
 export type {
@@ -112,6 +132,8 @@ export type {
     GitHubTelemetryEvent,
     GitHubTelemetryClientInfo,
     HostDiagnostics,
+    HostPolicyPreCheckRequest,
+    HostPolicyPreCheckResult,
     HostErrorReportingStatus,
     InstallationConfirmationRequest,
     InstallationConfirmationResponse,
@@ -136,8 +158,9 @@ export type GitHubTokenProviderResult = GitHubTokenAcquireResult;
 /**
  * Acquires a GitHub token for one session.
  *
- * A token result must include `expiresIn`: the positive number of seconds of
- * remaining lifetime when the callback completes. Production GitHub tokens
+ * A token result must include `expiresIn`: the number of seconds of remaining
+ * lifetime when the callback completes. More than one hour must still remain
+ * after the runtime validates the token. Production GitHub tokens
  * typically last eight hours. Initial cancellation, callback errors, and
  * invalid token responses reject session creation or resume instead of falling
  * back to ambient authentication.
@@ -146,6 +169,24 @@ export type GitHubTokenProvider = (
     args: GitHubTokenProviderArgs
 ) => GitHubTokenProviderResult | Promise<GitHubTokenProviderResult>;
 export type {
+    Model,
+    AdaptiveThinkingSupport,
+    ModelCapabilities,
+    ModelCapabilitiesSupports,
+    ModelCapabilitiesLimits,
+    ModelCapabilitiesLimitsVision,
+    ModelCapabilitiesOverride,
+    ModelCapabilitiesOverrideSupports,
+    ModelCapabilitiesOverrideLimits,
+    ModelCapabilitiesOverrideLimitsVision,
+    ModelPolicy,
+    ModelPolicyState,
+    ModelBilling,
+    ModelBillingPromo,
+    ModelPickerCategory,
+    ModelPickerPriceCategory,
+    ModelMessage,
+    ModelWarningText,
     ModelBillingTokenPrices,
     ModelBillingTokenPricesLongContext,
 } from "./generated/rpc.js";
@@ -155,6 +196,7 @@ export type SessionEvent =
 export type { AutoTier, ReasoningSummary } from "./generated/session-events.js";
 export type {
     CurrentModel,
+    FusionTier,
     ModelSwitchAutoTierResult,
     ModelSwitchAutoTierStatus,
 } from "./generated/rpc.js";
@@ -208,9 +250,9 @@ export type TraceContextProvider = () => TraceContext | Promise<TraceContext>;
 /**
  * Configuration for OpenTelemetry instrumentation.
  *
- * When provided via {@link CopilotClientOptions.telemetry}, the SDK sets
- * the corresponding environment variables on the spawned CLI process so
- * that the CLI's built-in OTel exporter is configured automatically.
+ * When provided via {@link CopilotClientOptions.observability.telemetry}, the SDK sets
+ * the corresponding startup configuration on the owned runtime, including
+ * in-process hosts, without changing the application's environment.
  */
 export interface TelemetryConfig {
     /** OTLP HTTP endpoint URL for trace/metric export. Sets OTEL_EXPORTER_OTLP_ENDPOINT. */
@@ -232,94 +274,77 @@ export interface TelemetryConfig {
  * Construct via the factory functions on {@link RuntimeConnection}.
  */
 export type RuntimeConnection =
-    | StdioRuntimeConnection
+    | SpawnedStdioRuntimeConnection
     | InProcessRuntimeConnection
-    | TcpRuntimeConnection
-    | UriRuntimeConnection;
+    | SpawnedTcpRuntimeConnection
+    | TcpRuntimeConnection;
 
 /**
  * Shared shape for the transports that spawn a runtime **child process**
- * ({@link StdioRuntimeConnection} and {@link TcpRuntimeConnection}).
+ * ({@link SpawnedStdioRuntimeConnection} and {@link SpawnedTcpRuntimeConnection}).
  */
-export interface ChildProcessRuntimeConnection {
-    /** Path to the runtime executable. When omitted, the bundled runtime is used. */
+export interface ChildProcessRuntimeConnection extends OwnedRuntimeOptions {
     readonly path?: string;
     /** Extra command-line arguments to pass to the runtime process. */
     readonly args?: readonly string[];
     /**
      * Environment variables for the spawned runtime child process, replacing the
-     * inherited environment. Cannot be combined with
-     * {@link CopilotClientOptions.env}; setting both throws when the client is
-     * constructed. When omitted, the client-level env (or `process.env`) is used.
+     * inherited environment. Omit to inherit `process.env`; an empty map starts
+     * with no inherited variables. The SDK still adds its managed runtime settings.
      */
-    readonly env?: Record<string, string>;
+    readonly env?: Record<string, string | undefined>;
+    /** Working directory for the child process. Omit to inherit the current directory. */
+    readonly workingDirectory?: string;
 }
 
 /**
  * Spawns a runtime child process and communicates over its stdin/stdout.
- * This is the default if no {@link CopilotClientOptions.connection} is set.
+ * Select this explicitly when the runtime needs a separate process.
  */
-export interface StdioRuntimeConnection extends ChildProcessRuntimeConnection {
-    readonly kind: "stdio";
+export interface SpawnedStdioRuntimeConnection extends ChildProcessRuntimeConnection {
+    readonly kind: "spawned-stdio";
 }
 
 /**
  * Hosts the runtime in-process by loading the native runtime library and speaking
  * JSON-RPC over its C ABI (FFI), instead of spawning a runtime child process. The
- * native host spawns the CLI worker itself. Construct via
+ * native runtime runs in the application's process. Construct via
  * {@link RuntimeConnection.forInProcess}.
  *
- * @experimental The in-process (FFI) transport is experimental and its behavior may
- * change. Typed authentication and {@link CopilotClientOptions.baseDirectory}
- * are scoped to this host. Client-level `env`, `workingDirectory` and
- * `telemetry` are unsupported; set working directories
- * on individual sessions.
+ * This is the default transport. Typed authentication, {@link CopilotClientOptions.observability.telemetry} and
+ * {@link OwnedRuntimeOptions.baseDirectory} are host-scoped.
+ * `env` and `workingDirectory` are unsupported; use
+ * per-session working directories.
  */
-export interface InProcessRuntimeConnection {
+export interface InProcessRuntimeConnection extends OwnedRuntimeOptions {
     readonly kind: "inprocess";
-    /**
-     * Schedule the supplied native action exactly once on the host's UI thread
-     * (the process main thread on macOS), completing only after it returns.
-     * The action can block while native UI is open. No authentication data crosses
-     * this callback. Other in-process clients can share this process-wide capability.
-     *
-     * Required for OneAuth interactive authentication on macOS. This general-purpose
-     * scheduler may also be used for other runtime-owned native UI operations.
-     * Temporary OneAuth workaround; this API may be removed if no longer needed.
-     * @experimental
-     */
     readonly runOnUiThread?: (action: () => void) => void | Promise<void>;
 }
 
 /**
  * Spawns a runtime child process that listens on a TCP socket and connects to it.
  */
-export interface TcpRuntimeConnection extends ChildProcessRuntimeConnection {
-    readonly kind: "tcp";
+export interface SpawnedTcpRuntimeConnection extends ChildProcessRuntimeConnection {
+    readonly kind: "spawned-tcp";
     /**
      * TCP port to listen on. `0` (the default) auto-allocates a free port.
      * If the chosen port is already in use, startup fails.
      */
     readonly port?: number;
-    /**
-     * Optional shared secret the SDK sends to the spawned runtime to authenticate
-     * the TCP connection. When omitted, a UUID is generated automatically so the
-     * loopback listener is safe by default.
-     */
     readonly connectionToken?: string;
 }
 
 /**
- * Connects to an already-running runtime at the specified URL. The SDK does not
- * spawn a process in this mode.
+ * Connects to an already-running runtime over plaintext TCP without owning its lifetime.
  */
-export interface UriRuntimeConnection {
-    readonly kind: "uri";
+export interface TcpRuntimeConnection {
+    readonly kind: "tcp";
     /**
-     * URL of the runtime to connect to. Accepts `"port"`, `"host:port"`, or a
-     * full URL (`"http://host:port"`).
+     * Hostname or IP address, without a scheme, port, path, or IPv6 brackets.
      */
-    readonly url: string;
+    readonly host: string;
+    /** TCP port, from 1 through 65535. */
+    readonly port: number;
     /** Optional shared secret to authenticate the connection. */
     readonly connectionToken?: string;
 }
@@ -328,52 +353,81 @@ export interface UriRuntimeConnection {
 export const RuntimeConnection = {
     /**
      * Spawn a runtime child process and communicate over its stdin/stdout.
-     * This is the default if no {@link CopilotClientOptions.connection} is set.
      */
-    forStdio(
-        opts: { path?: string; args?: readonly string[]; env?: Record<string, string> } = {}
-    ): StdioRuntimeConnection {
-        return { kind: "stdio", path: opts.path, args: opts.args, env: opts.env };
+    forSpawnedStdio(opts: ChildProcessRuntimeConnection = {}): SpawnedStdioRuntimeConnection {
+        return {
+            kind: "spawned-stdio",
+            path: opts.path,
+            args: opts.args,
+            env: opts.env,
+            workingDirectory: opts.workingDirectory,
+            baseDirectory: opts.baseDirectory,
+            sessionIdleTimeoutSeconds: opts.sessionIdleTimeoutSeconds,
+        };
     },
     /**
      * Spawn a runtime child process that listens on a TCP socket and connect to it.
      */
-    forTcp(
-        opts: {
-            port?: number;
-            connectionToken?: string;
-            path?: string;
-            args?: readonly string[];
-            env?: Record<string, string>;
-        } = {}
-    ): TcpRuntimeConnection {
+    forSpawnedTcp(
+        opts: ChildProcessRuntimeConnection & { port?: number; connectionToken?: string } = {}
+    ): SpawnedTcpRuntimeConnection {
         return {
-            kind: "tcp",
-            port: opts.port,
-            connectionToken: opts.connectionToken,
+            kind: "spawned-tcp",
             path: opts.path,
             args: opts.args,
             env: opts.env,
+            workingDirectory: opts.workingDirectory,
+            baseDirectory: opts.baseDirectory,
+            sessionIdleTimeoutSeconds: opts.sessionIdleTimeoutSeconds,
+            port: opts.port,
+            connectionToken: opts.connectionToken,
         };
     },
     /**
-     * Connect to an already-running runtime at the given URL. The SDK does not
-     * spawn a process in this mode.
+     * Connect to an already-running runtime over plaintext TCP without owning its lifetime.
      */
-    forUri(url: string, opts: { connectionToken?: string } = {}): UriRuntimeConnection {
-        return { kind: "uri", url, connectionToken: opts.connectionToken };
+    forTcp(
+        host: string,
+        port: number,
+        opts: { connectionToken?: string } = {}
+    ): TcpRuntimeConnection {
+        return { kind: "tcp", host, port, connectionToken: opts.connectionToken };
     },
     /**
      * Host the runtime in-process over the native runtime library's C ABI (FFI).
      *
-     * @experimental Runtime configuration from `gitHubToken` and
+     * The default when no connection or environment override is supplied.
+     * Runtime configuration from `github.token`, `observability.telemetry` and
      * `baseDirectory` is scoped to this host, not the process environment.
-     * Client-level `env`, `telemetry` and `workingDirectory` are unsupported.
+     * Client-level `env` and `workingDirectory` are unsupported.
      */
     forInProcess(
-        options: Pick<InProcessRuntimeConnection, "runOnUiThread"> = {}
+        options: Pick<
+            InProcessRuntimeConnection,
+            "runOnUiThread" | "baseDirectory" | "sessionIdleTimeoutSeconds"
+        > = {}
     ): InProcessRuntimeConnection {
-        return { kind: "inprocess", ...options };
+        return { ...options, kind: "inprocess" };
+    },
+    /**
+     * Resolves the SDK/deployment default at factory-call time, without starting a runtime.
+     * Honors COPILOT_SDK_DEFAULT_CONNECTION (stdio/inprocess, case-insensitive);
+     * unset or empty uses the installed SDK's default. Invalid values throw.
+     * Use a concrete factory when the hosting mode must be fixed.
+     */
+    forDefault(
+        options: OwnedRuntimeOptions = {}
+    ): SpawnedStdioRuntimeConnection | InProcessRuntimeConnection {
+        const value = process.env.COPILOT_SDK_DEFAULT_CONNECTION;
+        if (value?.toLowerCase() === "stdio") {
+            return RuntimeConnection.forSpawnedStdio(options);
+        }
+        if (!value || value.toLowerCase() === "inprocess") {
+            return RuntimeConnection.forInProcess(options);
+        }
+        throw new Error(
+            `Invalid COPILOT_SDK_DEFAULT_CONNECTION value '${value}'. Expected 'inprocess', 'stdio', or unset.`
+        );
     },
 } as const;
 
@@ -392,7 +446,7 @@ export type InternalRuntimeConnection = RuntimeConnection | ParentProcessRuntime
 /**
  * Controls SDK defaults for ambient features.
  *
- * - `"copilot-cli"` (default): Defaults equivalent to Copilot CLI. Useful when
+ * - `"coding-agent"`: Defaults equivalent to Copilot CLI. Useful when
  *   building a coding agent that shares sessions with Copilot CLI. Do not use
  *   this mode for server-based multi-user applications — the default coding
  *   agent has tools and capabilities that operate across sessions and can
@@ -401,7 +455,7 @@ export type InternalRuntimeConnection = RuntimeConnection | ParentProcessRuntime
  *   opt into anything it needs. Required for any scenario where CLI-like
  *   ambient behavior is unsafe (e.g. multi-user servers).
  */
-export type CopilotClientMode = "empty" | "copilot-cli";
+export type CopilotClientMode = "empty" | "coding-agent";
 
 /**
  * Identity of the integrating application, declared once on the `server.connect`
@@ -437,7 +491,7 @@ export interface CopilotClientInfo {
 /** Host application's Microsoft Entra registration. @experimental */
 export type EntraAuthConfig = Pick<
     import("./generated/rpc.js").EntraAuthConfig,
-    "clientId" | "matsAppName"
+    "clientId" | "matsAppName" | "oneAuthApplicationId"
 >;
 
 /** Host-owned Entra identity or resource acquisition. @experimental */
@@ -494,138 +548,32 @@ export interface CopilotClientOptions {
     entra?: EntraAuthOptions;
     /**
      * How to connect to the Copilot runtime. When omitted, defaults to
-     * {@link RuntimeConnection.forStdio} with the bundled runtime.
+     * {@link RuntimeConnection.forDefault}, which uses in-process hosting unless overridden.
      */
-    connection?: RuntimeConnection;
-
+    runtime?: RuntimeConnection;
     /**
      * Selects the SDK defaulting strategy. See {@link CopilotClientMode}.
      *
      * When set to `"empty"`, the SDK validates that the app has supplied the
-     * required configuration ({@link CopilotClientOptions.baseDirectory} or
+     * required configuration ({@link CopilotClientOptions.runtime.baseDirectory} or
      * {@link CopilotClientOptions.sessionFs}, plus
-     * {@link SessionConfigBase.availableTools} on each session) and translates
-     * session creation requests into runtime options that flip tool filter
-     * precedence to deny-wins so exclusions are expressible.
+     * {@link SessionOptionsBase.tools.availableTools} on each session).
      *
-     * @default "copilot-cli"
+     * Required; select `"coding-agent"` or `"empty"` explicitly.
      */
-    mode?: CopilotClientMode;
-
-    /**
-     * Working directory for the runtime process.
-     * If not set, inherits the current process's working directory.
-     */
-    workingDirectory?: string;
-
-    /**
-     * Base directory for Copilot data (session state, config, etc.).
-     * Sets the COPILOT_HOME environment variable on the spawned runtime.
-     * In-process hosts also keep their runtime cache in this directory's `cache` subdirectory.
-     * When not set, the runtime defaults to ~/.copilot.
-     * Ignored when connecting to an existing runtime via {@link RuntimeConnection.forUri}.
-     */
-    baseDirectory?: string;
-
-    /**
-     * Absolute paths to trusted plugin directories bundled by the host.
-     * When non-empty, the complete set is registered with the runtime during
-     * startup before any sessions can be created.
-     */
-    builtinPluginDirectories?: readonly string[];
-
-    /**
-     * Connection-level extension launch profile provider.
-     * When set, the client registers the provider during startup before any
-     * session can be created.
-     *
-     * @experimental
-     */
-    extensionLaunchProvider?: ExtensionLaunchProvider;
-
+    mode: CopilotClientMode;
+    plugins?: ClientPluginOptions;
+    extensions?: ClientExtensionOptions;
     /**
      * Network callbacks through which the SDK host decides the runtime's proxies and supplies its
      * Kerberos tokens. Registered before sessions start.
      * @experimental
      */
     network?: NetworkConfig;
-
-    /**
-     * Connection-global human review for experimental installation operations.
-     * Does not register or enable installation capabilities on the runtime.
-     * @experimental
-     */
-    installationConfirmationHandler?: InstallationConfirmationHandler;
-
-    /**
-     * Log level for the Copilot runtime. When omitted, the runtime uses its
-     * own default (currently `"info"`).
-     */
-    logLevel?: "none" | "error" | "warning" | "info" | "debug" | "all";
-
-    /**
-     * Environment variables to pass to the runtime process. If not set, inherits process.env.
-     * Unsupported with {@link RuntimeConnection.forInProcess}; use typed client/session options.
-     */
-    env?: Record<string, string | undefined>;
-
-    /**
-     * GitHub token to use for authentication.
-     * When provided, the token is passed to the runtime via environment variable.
-     * This takes priority over other authentication methods.
-     */
-    gitHubToken?: string;
-
-    /**
-     * Whether to use the logged-in user for authentication.
-     * When true, the runtime will attempt to use stored OAuth tokens or gh CLI auth.
-     * When false, only explicit tokens such as gitHubToken are used; environment variable
-     * tokens (COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN) are ignored.
-     * @default true (but defaults to false when gitHubToken is provided)
-     */
-    useLoggedInUser?: boolean;
-
-    /**
-     * Custom handler for listing available models.
-     * When provided, client.listModels() calls this handler instead of
-     * querying the runtime. Useful in BYOK mode to return models
-     * available from your custom provider.
-     */
-    onListModels?: () => Promise<ModelInfo[]> | ModelInfo[];
-
-    /**
-     * OpenTelemetry configuration for the runtime process.
-     * When provided, the corresponding OTel environment variables are set
-     * on the spawned runtime.
-     */
-    telemetry?: TelemetryConfig;
-
-    /**
-     * Advanced: callback that returns the current W3C Trace Context for distributed
-     * trace propagation.  Most users do not need this — the {@link telemetry} config
-     * alone is sufficient to collect traces from the CLI.
-     *
-     * This callback is only useful when your application creates its own
-     * OpenTelemetry spans and you want them to appear in the **same** distributed
-     * trace as the CLI's spans.  The SDK calls this before `session.create`,
-     * `session.resume`, and `session.send` RPCs to inject `traceparent`/`tracestate`
-     * into the request.
-     *
-     * @example
-     * ```typescript
-     * import { propagation, context } from "@opentelemetry/api";
-     *
-     * const client = new CopilotClient({
-     *   onGetTraceContext: () => {
-     *     const carrier: Record<string, string> = {};
-     *     propagation.inject(context.active(), carrier);
-     *     return carrier;
-     *   },
-     * });
-     * ```
-     */
-    onGetTraceContext?: TraceContextProvider;
-
+    installations?: ClientInstallationOptions;
+    observability?: ClientObservabilityOptions;
+    github?: ClientGitHubOptions;
+    models?: ClientModelOptions;
     /**
      * Custom session filesystem provider.
      * When provided, the client registers as the session filesystem provider
@@ -633,52 +581,18 @@ export interface CopilotClientOptions {
      * instead of the server's default local filesystem storage.
      */
     sessionFs?: SessionFsConfig;
-
     /**
-     * Custom handler for outbound model-layer requests (experimental).
-     *
-     * When provided, the client registers as the runtime's request handler
-     * on connection: every outbound model-layer request the runtime would
-     * otherwise have issued itself — plain HTTP, streaming SSE, and
-     * WebSocket — is dispatched back to the handler over JSON-RPC. The
-     * handler returns the response verbatim, exactly as if the runtime had
-     * issued the request itself.
-     *
-     * Subclass {@link CopilotRequestHandler} and override the hooks you need;
-     * an instance that overrides nothing is a transparent pass-through.
-     *
-     * v1 notes:
-     * - HTTP (buffered and streaming SSE) and WebSocket transports are all
-     *   intercepted. The handler receives a `transport` discriminator on the
-     *   {@link CopilotRequestContext} for both.
-     * - The handler is set process-globally on the runtime; the same
-     *   handler is invoked for every session created on this client.
-     *
+     * Resolves storage for filesystem requests without an active SDK session handle.
+     * Requires {@link sessionFs}. Providers on existing session handles take precedence.
+     * The SDK calls this resolver per request. Return the same backing storage for each session ID.
+     */
+    resolveSessionFsProvider?: (sessionId: string) => SessionFsProvider;
+    /**
+     * Progress and repository confirmation for remote handoff.
+     * Supply callbackId in sessions.open to correlate these callbacks.
      * @experimental
      */
-    requestHandler?: CopilotRequestHandler;
-
-    /**
-     * Experimental. Receives GitHub telemetry events the runtime forwards to
-     * this connection. When set, the client opts each session it creates or
-     * resumes into telemetry forwarding and dispatches each
-     * `gitHubTelemetry.event` notification to this connection-global handler;
-     * each {@link GitHubTelemetryNotification} carries its originating
-     * `sessionId`.
-     *
-     * @experimental
-     */
-    onGitHubTelemetry?: (notification: GitHubTelemetryNotification) => void | Promise<void>;
-
-    /**
-     * Server-wide idle timeout for sessions in seconds.
-     * Sessions without activity for this duration are automatically cleaned up.
-     * Set to 0 or omit to disable (sessions live indefinitely).
-     * Ignored when connecting to an existing runtime via {@link RuntimeConnection.forUri}.
-     * @default undefined (disabled)
-     */
-    sessionIdleTimeoutSeconds?: number;
-
+    sessionHandoff?: import("./generated/rpc.js").ClientGlobalApiHandlers["sessionHandoff"];
     /**
      * Identity of the integrating application, forwarded to the runtime on the
      * `server.connect` handshake. Declaring it lets the telemetry the runtime
@@ -688,7 +602,6 @@ export interface CopilotClientOptions {
      * attribution.
      */
     clientInfo?: CopilotClientInfo;
-
     /**
      * @internal Hook used by `joinSession()` to construct a client that talks
      * to its parent process over stdio. Not part of the public API.
@@ -701,9 +614,10 @@ export type ExtensionLaunchProvider = GeneratedExtensionLaunchProvider;
 
 /**
  * Network callbacks through which the SDK host takes over parts of the runtime's networking, for
- * example when the runtime runs in WSL or a container and should use VS Code's proxy settings and
- * the host's Kerberos tickets. Each registered callback replaces the runtime's own handling for the
- * traffic in {@link NetworkConfig.scope}; without it, the runtime handles that part itself.
+ * example when the runtime runs in WSL or a container and should use VS Code's proxy settings, proxy
+ * credentials and the host's Kerberos tickets. Each registered callback replaces the runtime's own
+ * handling for the traffic in {@link NetworkConfig.scope}; without it, the runtime handles that part
+ * itself.
  *
  * Each callback receives a `signal` that aborts when the runtime stops waiting: it cancels the
  * request (for example when its wait times out) or the connection closes. The SDK then stops
@@ -740,7 +654,8 @@ export interface NetworkConfig {
     /**
      * Returns a fresh, single-use base64 SPNEGO token without the `Negotiate ` prefix for a proxy's Negotiate
      * challenge, or `undefined` when unavailable. The runtime then does not look up Kerberos credentials
-     * itself, so a missing token or a failing callback fails the request.
+     * itself, so a missing token or a failing callback fails the request, unless the proxy also offers
+     * Basic and {@link NetworkConfig.authenticateBasic} supplies credentials.
      * The SPN uses the platform-independent `service/host[@REALM]` form; validate it before issuing
      * credentials. Never log or persist tokens.
      */
@@ -748,6 +663,27 @@ export interface NetworkConfig {
         request: NetworkAuthenticateNegotiateRequest,
         signal: AbortSignal
     ) => Promise<string | undefined>;
+    /**
+     * Returns credentials for a proxy's Basic challenge, or `undefined` when unavailable, which fails the
+     * request with the proxy's challenge. Applies to requests the runtime tunnels through the proxy
+     * (`https` and `wss`). The runtime remembers the answer for that proxy and uses it for later
+     * connections, until the proxy rejects it; then it calls again with `request.previousRejected` set,
+     * so answer with different credentials, for example by asking the user, or with `undefined`. A later
+     * connection sends the answer without waiting for a challenge, unless the runtime may try Negotiate
+     * with that proxy first. A connection submits at most three sets of credentials. While a call is
+     * pending, other requests through that proxy wait for its answer.
+     * When a proxy offers both Negotiate and Basic, the runtime prefers Negotiate and answers with Basic
+     * when Negotiate is unavailable or the proxy rejects it.
+     * `request.realm` comes from the proxy, so treat it as untrusted text. An empty user name also counts
+     * as unavailable; the user name must not contain a colon, neither the user name nor the password may
+     * contain control characters, and an omitted password means an empty one. The runtime does not time
+     * the callback out: a request whose own deadline passes stops waiting, but the answer is still
+     * remembered. Never log or persist credentials.
+     */
+    authenticateBasic?: (
+        request: NetworkAuthenticateBasicRequest,
+        signal: AbortSignal
+    ) => Promise<NetworkAuthenticateBasicResult | undefined>;
 }
 /**
  * Configuration for creating a session
@@ -770,6 +706,11 @@ export type ToolResultObject = {
     error?: string;
     sessionLog?: string;
     toolTelemetry?: ToolTelemetry;
+    /**
+     * When true, bypasses spill-to-file processing for this result.
+     * False or omitted uses the session's normal large-output policy.
+     */
+    skipLargeOutputProcessing?: boolean;
     /**
      * Names of tools returned by a tool-search tool.
      */
@@ -930,6 +871,16 @@ export interface ToolInvocation {
      * @experimental
      */
     requestId?: string;
+    /**
+     * Report progress for this call while it runs. The runtime emits a
+     * `tool.execution_progress` session event with this call's `toolCallId` and
+     * `message` verbatim. Progress for a call that has already completed is
+     * dropped, and delivery failures never fail the tool call. After the handler
+     * finishes, this does nothing.
+     *
+     * @experimental
+     */
+    reportProgress?: (message: string) => Promise<void>;
 }
 
 export type ToolHandler<TArgs = unknown> = (
@@ -966,15 +917,23 @@ export interface ResponseSchema<T = unknown> extends ZodSchema<T> {
  */
 export interface Tool<TArgs = unknown> {
     name: string;
+    title?: string;
     description?: string;
     parameters?: ZodSchema<TArgs> | Record<string, unknown>;
     handler?: ToolHandler<TArgs>;
     /**
      * When true, explicitly indicates this tool is intended to override a built-in tool
-     * of the same name. If not set and the name clashes with a built-in tool, the runtime
-     * will return an error.
+     * of the same name, or to act as an ordinary external tool if there is no match.
+     * If neither this nor `onlyOverridesBuiltInTool` is set and the name clashes with a
+     * built-in tool, the runtime will return an error.
      */
     overridesBuiltInTool?: boolean;
+    /**
+     * Replace a same-named built-in enabled for this session and executing model (before
+     * allow/exclude filters); otherwise ignore this tool.
+     * Takes precedence over `overridesBuiltInTool` and does not require it.
+     */
+    onlyOverridesBuiltInTool?: boolean;
     /**
      * When true, the tool can execute without a permission prompt.
      */
@@ -986,6 +945,18 @@ export interface Tool<TArgs = unknown> {
      * Optional; defaults to `"auto"`.
      */
     defer?: "auto" | "never";
+    /**
+     * Controls how agents receive this tool.
+     *
+     * `"automatic"` preserves normal selection: the default agent receives the
+     * tool, unrestricted custom agents inherit it, and custom agents with tool
+     * lists receive it only when listed. `"explicit"` exposes the tool only to
+     * custom agents whose `tools` list names it. This is not an execution
+     * permission.
+     *
+     * Defaults to `"automatic"`.
+     */
+    exposure?: ToolExposure;
     /**
      * Opaque, host-defined metadata associated with the tool definition.
      *
@@ -1005,6 +976,13 @@ export interface Tool<TArgs = unknown> {
      * continue from.
      */
     isTerminal?: boolean;
+    /**
+     * When true, declares that repeating a call with the same arguments has no
+     * additional effect beyond the first call, as is true of any tool without
+     * side effects. The runtime may use this to decide that a call whose outcome
+     * was lost can be safely repeated. It does not affect permission checks.
+     */
+    idempotent?: boolean;
     /**
      * Groups this tool with related tools for model tool discovery.
      *
@@ -1029,6 +1007,7 @@ export interface Tool<TArgs = unknown> {
  * @experimental
  */
 export type ToolNamespace = ProtocolExternalToolNamespace;
+export type ToolExposure = ProtocolExternalToolExposure;
 
 /**
  * Helper to define a tool with Zod schema and get type inference for the handler.
@@ -1037,14 +1016,18 @@ export type ToolNamespace = ProtocolExternalToolNamespace;
 export function defineTool<T = unknown>(
     name: string,
     config: {
+        title?: string;
         description?: string;
         parameters?: ZodSchema<T> | Record<string, unknown>;
         handler?: ToolHandler<T>;
         overridesBuiltInTool?: boolean;
+        onlyOverridesBuiltInTool?: boolean;
         skipPermission?: boolean;
         defer?: "auto" | "never";
+        exposure?: ToolExposure;
         metadata?: Record<string, unknown>;
         isTerminal?: boolean;
+        idempotent?: boolean;
         namespace?: ToolNamespace;
     }
 ): Tool<T> {
@@ -1263,6 +1246,22 @@ export interface ElicitationResult {
     action: "accept" | "decline" | "cancel";
     /** Form values submitted by the user (present when action is "accept"). */
     content?: Record<string, ElicitationFieldValue | undefined>;
+    /** Private negotiated extensions; never put image bytes in primitive content. */
+    _meta?: Record<string, unknown>;
+}
+
+/**
+ * Result an {@link ElicitationHandler} returns: the {@link ElicitationResult},
+ * optionally labeled with who answered (see {@link createAttributedResult}).
+ */
+export interface ElicitationHandlerResult extends ElicitationResult {
+    /**
+     * Who answered and how. When it says a person answered interactively
+     * (`source: "human_response"`, `responseCapability: "interactive"`), the
+     * runtime counts the answer as the person's own authority for Assisted
+     * Permissions, but only from the session's owning connection.
+     */
+    decisionContext?: PermissionDecisionContext;
 }
 
 /**
@@ -1280,6 +1279,10 @@ export interface ElicitationParams {
  * with session context. Mirrors the single-argument pattern of {@link CommandContext}.
  */
 export interface ElicitationContext {
+    /** Authoritative pending request ID when dispatched by the runtime. */
+    requestId?: string;
+    /** Request metadata, including negotiated built-in ask_user image constraints. */
+    _meta?: Record<string, unknown>;
     /** Identifier of the session that triggered the elicitation request. */
     sessionId: string;
     /** Message describing what information is needed from the user. */
@@ -1296,11 +1299,11 @@ export interface ElicitationContext {
 
 /**
  * Handler invoked when the server dispatches an elicitation request to this client.
- * Return an {@link ElicitationResult} with the user's response.
+ * Return an {@link ElicitationHandlerResult} with the user's response.
  */
 export type ElicitationHandler = (
     context: ElicitationContext
-) => Promise<ElicitationResult> | ElicitationResult;
+) => Promise<ElicitationHandlerResult> | ElicitationHandlerResult;
 
 /**
  * Options for the `input()` convenience method.
@@ -1549,10 +1552,11 @@ export type PermissionRequestResult = PermissionDecisionRequest["result"] | { ki
 
 /**
  * A {@link PermissionRequestResult} annotated with the
- * {@link PermissionDecisionContext} describing how and where the decision was
- * reached. The context is informational only — it never changes permission
- * behavior. Supplying it lets the runtime attribute auto-approval telemetry to
- * the responding surface.
+ * {@link PermissionDecisionContext} describing who decided and how. When the
+ * context says a person decided, the runtime records the decision as the
+ * person's (`permission.completed.decisionSource = "human_response"`), but only
+ * from the session's owning connection; an answer from any other connection
+ * settles without that authority.
  */
 export interface AttributedPermissionResult {
     kind: "attributed";
@@ -1570,12 +1574,11 @@ export function isAttributedPermissionResult(
 }
 
 /**
- * Pair a permission decision with the context describing how and where it was
- * made, so the runtime can attribute auto-approval telemetry.
+ * Pair a permission decision with the context describing who decided and how.
+ * Equivalent to {@link createAttributedResult} for permission decisions.
  *
  * Passing an already-attributed result replaces the previous context rather
- * than nesting it. The context is informational only and never changes
- * permission behavior.
+ * than nesting it.
  */
 export function createAttributedPermissionResult(
     result: PermissionRequestResult | AttributedPermissionResult,
@@ -1586,11 +1589,71 @@ export function createAttributedPermissionResult(
 }
 
 /**
+ * Label any prompt handler's result with who answered and how: a permission
+ * decision, a user-input answer, a plan review, or an elicitation answer.
+ *
+ * Label a person's answer with `source: "human_response"` and
+ * `responseCapability: "interactive"`, including when they decline or dismiss
+ * the prompt, so the runtime can count it as their own authority for Assisted
+ * Permissions. The runtime decides which answers carry authority, and accepts
+ * the label only from the session's owning connection; any other answer still
+ * settles, without it. Leave automated answers unlabeled or label them with a
+ * non-human `source`.
+ *
+ * Passing an already-labeled result replaces the previous label.
+ *
+ * @example
+ * ```typescript
+ * onUserInputRequest: async (request) =>
+ *     createAttributedResult(
+ *         { answer: await askPerson(request.question), wasFreeform: true },
+ *         { source: "human_response", responseCapability: "interactive", surface: "sdk", outcome: "prompted_user" }
+ *     ),
+ * ```
+ */
+export function createAttributedResult(
+    result: PermissionRequestResult | AttributedPermissionResult,
+    decisionContext: PermissionDecisionContext
+): AttributedPermissionResult;
+export function createAttributedResult<
+    T extends UserInputResponse | ExitPlanModeResult | ElicitationHandlerResult,
+>(result: T, decisionContext: PermissionDecisionContext): T & PromptDecisionLabel;
+export function createAttributedResult(
+    result:
+        | PermissionRequestResult
+        | AttributedPermissionResult
+        | UserInputResponse
+        | ExitPlanModeResult
+        | ElicitationHandlerResult,
+    decisionContext: PermissionDecisionContext
+): AttributedPermissionResult | (object & PromptDecisionLabel) {
+    if ("kind" in result && typeof result.kind === "string") {
+        return createAttributedPermissionResult(
+            result as PermissionRequestResult | AttributedPermissionResult,
+            decisionContext
+        );
+    }
+    return { ...result, decisionContext };
+}
+
+/** The label {@link createAttributedResult} adds to a non-permission prompt answer. */
+export interface PromptDecisionLabel {
+    decisionContext: PermissionDecisionContext;
+}
+
+/**
  * Context supplied with a permission request callback.
  */
 export interface PermissionHandlerInvocation {
     sessionId: string;
+    /** Identifier of the pending request that the handler will answer. */
+    requestId?: string;
     managedSettingsEnabled?: boolean;
+    /**
+     * Program invocation owning this permission request; absent for ordinary requests.
+     * @experimental
+     */
+    programToolCallId?: string;
     /**
      * Canonical runtime-owned Assisted Permissions assessment.
      *
@@ -1649,6 +1712,8 @@ export const defaultJoinSessionPermissionHandler: PermissionHandler =
  * Legacy question-and-answer request from the `ask_user` tool.
  */
 export interface UserInputRequest {
+    /** Runtime-advertised image support. Absent when images are unsupported. */
+    imageAttachmentConstraints?: UserInputImageAttachmentConstraints;
     /**
      * The question to ask the user
      */
@@ -1676,16 +1741,14 @@ export interface UserInputRequest {
 /**
  * Response to a user input request
  */
-export interface UserInputResponse {
+export interface UserInputResponse extends UIUserInputResponse {
     /**
-     * The user's answer
+     * Who answered and how (see {@link createAttributedResult}). When it says a
+     * person answered interactively, the runtime counts the answer as the
+     * person's own authority for Assisted Permissions, but only from the
+     * session's owning connection.
      */
-    answer: string;
-
-    /**
-     * Whether the answer was freeform (not from choices)
-     */
-    wasFreeform: boolean;
+    decisionContext?: PermissionDecisionContext;
 }
 
 /**
@@ -1695,6 +1758,49 @@ export type UserInputHandler = (
     request: UserInputRequest,
     invocation: { sessionId: string }
 ) => Promise<UserInputResponse> | UserInputResponse;
+
+/**
+ * A password or other answer that a shell command run by the agent asks for,
+ * for example `sudo -A`, `ssh`, or `git` over HTTPS. The answer goes only to
+ * the program that asked: it is not shown to the model and is not recorded in
+ * session events.
+ */
+export interface ShellAuthenticationRequest {
+    /** Identifies the request. A cancellation for it carries the same id. */
+    requestId: string;
+    /** The program that asked: `sudo`, `ssh`, or `git`. */
+    program: string;
+    /** The prompt text the program supplied. */
+    prompt: string;
+    /**
+     * `secret` for a password or passphrase (mask the input), `text` for a
+     * visible answer such as a user name, or `confirm` for a yes/no question
+     * such as an ssh host-key check.
+     */
+    inputKind: "secret" | "text" | "confirm";
+    /** The shell command that triggered the prompt. */
+    command: string;
+    /** The command's working directory. */
+    cwd: string;
+}
+
+/**
+ * Answer to a {@link ShellAuthenticationRequest}. Answer a `confirm` request with
+ * `"yes"`, or cancel it to decline.
+ */
+export type ShellAuthenticationResponse =
+    | { action: "accept"; value: string }
+    | { action: "cancel" };
+
+/**
+ * Handler for shell authentication requests. `signal` aborts when the answer is no
+ * longer needed, for example because the command ended or the prompt timed
+ * out; close the input when it does.
+ */
+export type ShellAuthenticationHandler = (
+    request: ShellAuthenticationRequest,
+    invocation: { sessionId: string; signal: AbortSignal }
+) => Promise<ShellAuthenticationResponse> | ShellAuthenticationResponse;
 
 /**
  * Request to exit plan mode and continue with a selected action.
@@ -1726,6 +1832,13 @@ export interface ExitPlanModeResult {
     selectedAction?: string;
     /** Optional feedback provided by the user. */
     feedback?: string;
+    /**
+     * Who answered and how (see {@link createAttributedResult}). When it says a
+     * person answered interactively, the runtime counts the review as the
+     * person's own for Assisted Permissions, but only from the session's
+     * owning connection.
+     */
+    decisionContext?: PermissionDecisionContext;
 }
 
 /**
@@ -2266,6 +2379,13 @@ interface MCPServerConfigBase {
      * Optional timeout in milliseconds for tool calls to this server.
      */
     timeout?: number;
+    /**
+     * Controls whether this server's tools may be deferred behind tool search.
+     * `"auto"` lets the runtime defer them when tool search is enabled.
+     * `"never"` keeps them in the initial tool list, even when tool search is enabled.
+     * `undefined` (the default) lets the runtime decide.
+     */
+    deferTools?: "auto" | "never";
 }
 
 /**
@@ -2313,6 +2433,8 @@ export type MCPServerConfig = MCPStdioServerConfig | MCPHTTPServerConfig;
  * Configuration for a custom agent.
  */
 export interface CustomAgentConfig {
+    /** Maximum logical model turns per request as a local subagent. Overrides the inherited limit. */
+    maxToolTurns?: number;
     /** Declarative hook actions keyed by event name, active only for this agent. */
     hooks?: Record<string, Record<string, unknown>[]>;
     /**
@@ -2349,7 +2471,7 @@ export interface CustomAgentConfig {
      * List of skill names to preload into this agent's context.
      * When set, the full content of each listed skill is eagerly injected into
      * the agent's context at startup. Skills are resolved by name from the
-     * session's configured skill directories (`skillDirectories`).
+     * session's configured skill directories (`skills.directories`).
      * When omitted, no skills are injected (opt-in model).
      */
     skills?: string[];
@@ -2628,10 +2750,12 @@ export interface CanvasProviderIdentity {
  *
  * These settings apply to the built-in Copilot API provider only. They live
  * under their own namespace because a single session can host multiple
- * providers (CAPI alongside BYOK via {@link ProviderConfig}), so transport and
+ * providers (CAPI alongside BYOK via {@link NamedProviderConfig}), so transport and
  * provider-level choices are conceptually per-provider rather than global.
  */
 export interface CapiSessionOptions {
+    /** Enables Copilot API models independently of GitHub identity. */
+    enabled?: boolean;
     /**
      * Routing preference used when the session model is `auto`.
      * Requires a runtime with Auto tier support and V2 Auto routing.
@@ -2644,8 +2768,32 @@ export interface CapiSessionOptions {
      *
      * To change the preference on a live session, call
      * {@link CopilotSession.setAutoTier} instead.
+     *
+     * For Copilot Fusion, prefer {@link fusionTier}. The `balance`,
+     * `hydrafusion` and `hydrafusion-max` identifiers it replaces remain
+     * accepted but are deprecated.
      */
     autoTier?: AutoTier;
+
+    /**
+     * Copilot Fusion tier used when the session model is `fusion` or `auto`,
+     * matching the CLI's `--fusion-tier`: `standard`, `high` or `max`.
+     *
+     * The runtime resolves the tier to the Auto routing preference it stands
+     * for, using the same runtime-owned bindings as the CLI, and then applies it
+     * exactly like {@link autoTier}, so `session.rpc.model.getCurrent()` and
+     * `session.model_change` events report that preference as `autoTier`;
+     * `getCurrent()` also reports the resolved tier as `fusionTier` once the
+     * session's Auto tier metadata is known.
+     * Cannot be combined with {@link autoTier}.
+     *
+     * To change the tier on a live session, call
+     * {@link CopilotSession.setFusionTier} instead.
+     *
+     * @experimental Part of an experimental Auto routing surface and may
+     * change or be removed in a future release.
+     */
+    fusionTier?: FusionTier;
 
     /**
      * Whether to use the WebSocket transport for the CAPI Responses API.
@@ -2726,7 +2874,7 @@ export const DisableBypassPermissionsModes = {
 
 /**
  * Permissions-only managed policy injected by the host via
- * {@link SessionConfigBase.managedSettings}.
+ * {@link SessionOptionsBase.policy.managedSettings}.
  *
  * Rule strings use the same vocabulary the runtime accepts for fetched managed
  * policy (e.g. `"Read(**)"`, `"Shell(git push *)"`); malformed rules are
@@ -2768,7 +2916,7 @@ export interface ManagedSettingsPermissions {
  * Host-injected enterprise managed settings. The first supported contract is
  * permissions-only; unknown sibling keys are rejected by the runtime.
  *
- * @see {@link SessionConfigBase.managedSettings}
+ * @see {@link SessionOptionsBase.policy.managedSettings}
  */
 export interface ManagedSettings {
     /** Managed permission policy for the session. */
@@ -2790,7 +2938,7 @@ export type AskUserVariant = "legacy" | "elicitation";
  * each call must finish within 30 seconds. Errors thrown by a provider are
  * never shown to the model.
  *
- * Supply a provider with {@link SessionConfigBase.skillProvider}. Providers
+ * Supply a provider with {@link SessionOptionsBase.skills.provider}. Providers
  * aren't supported for cloud sessions.
  *
  * @experimental Session-scoped skill providers are experimental and may change
@@ -2838,55 +2986,31 @@ export interface SkillProviderCallOptions {
 }
 
 /**
- * Shared configuration fields used by both {@link SessionConfig} (for
- * creating a new session) and {@link ResumeSessionConfig} (for resuming
+ * Shared configuration fields used by both {@link CreateSessionOptions} (for
+ * creating a new session) and {@link ResumeSessionOptions} (for resuming
  * an existing one).
  */
-export interface SessionConfigBase {
+export interface SessionOptionsBase {
     /**
-     * Whether the model may request multiple tool calls per response. Defaults to true.
-     * False sends a provider hint, not an execution guarantee: all returned calls
-     * are still handled and handlers may run concurrently. Re-supply on cold resume.
+     * Controls local session end hooks. `"interactive"` defers them to shutdown;
+     * `"per-turn"` runs them after each completed turn.
+     * Omission inherits the host default, which is `"interactive"` for SDK-owned hosts.
+     * Applied at creation and cold resume; ignored for resident and cloud sessions.
+     * Not persisted; supply it again on cold resume.
      */
-    allowMultipleToolCalls?: boolean;
-    /** Exact model IDs allowed by the host. Omission preserves runtime policy. */
-    allowedModels?: string[];
+    sessionLifecycleMode?: SessionLifecycleMode;
+    inference?: SessionInferenceOptions;
+    policy?: SessionPolicyOptions;
     /**
      * Client name to identify the application using the SDK.
      * Included in the User-Agent header for API requests.
      */
     clientName?: string;
-
     /**
      * Model to use for this session
      */
     model?: string;
-
-    /**
-     * Reasoning effort level for models that support it.
-     * Only valid for models where capabilities.supports.reasoningEffort is true.
-     * Use client.listModels() to check supported values for each model.
-     */
-    reasoningEffort?: ReasoningEffort;
-
-    /**
-     * Reasoning summary mode for models that support configurable reasoning summaries.
-     * Use "none" to suppress summary output regardless of whether reasoning is enabled.
-     */
-    reasoningSummary?: ReasoningSummary;
-
-    /**
-     * Controls whether the session enables experimental features.
-     * Defaults to `false` in `"empty"` mode; otherwise the runtime decides when unset.
-     */
-    enableExperimentalMode?: boolean;
-
-    /**
-     * Context window tier for models that support it. Use "long_context" to pin
-     * the session to the long-context tier; omit or use "default" otherwise.
-     */
-    contextTier?: ContextTier;
-
+    experiments?: SessionExperimentOptions;
     /**
      * Enables session-scoped MCP diagnostic capture at the requested level.
      *
@@ -2897,759 +3021,75 @@ export interface SessionConfigBase {
      * diagnostic level.
      */
     diagnostics?: DiagnosticsConfiguration;
-
     /**
      * Enables the experimental runtime lifecycle diagnostic read and persistence surfaces.
      * @internal
      */
     lifecycleDiagnostics?: LifecycleDiagnosticsConfiguration;
-
-    /** Per-property overrides for model capabilities, deep-merged over runtime defaults. */
-    modelCapabilities?: ModelCapabilitiesOverride;
-
-    /**
-     * Configuration for handling large tool outputs. When a tool produces
-     * output exceeding the configured size, the output is written to a temp
-     * file and a reference is returned to the model instead of the full
-     * payload.
-     */
-    largeOutput?: LargeToolOutputConfig;
-
+    tools?: SessionToolOptions;
     /**
      * Override the default configuration directory location.
      * When specified, the session will use this directory for storing config and state.
      */
     configDirectory?: string;
-
     /**
      * Enables runtime discovery of supported configuration. Explicitly supplied
-     * configuration takes precedence over discovered values.
+     * configuration takes precedence over discovered values. Explicit feature roots
+     * retain their independent discovery rules.
      *
      * @default false
      */
     enableConfigDiscovery?: boolean;
-
+    canvases?: SessionCanvasOptions;
+    extensions?: SessionExtensionOptions;
     /**
-     * Tools exposed to the CLI server. Tools without a handler are declaration-only
-     * and must be resolved by the consumer via pending external tool request RPCs.
+     * Selects extension discovery sources without enabling extensions or other configuration.
+     * Omission or `{}` uses existing defaults. Warm resumes cannot change overrides;
+     * cold omission restores defaults. Requires a supporting runtime.
      */
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    tools?: Tool<any>[];
-
+    extensionSources?: ExtensionSources;
     /**
-     * Canvases contributed by this session participant. The declaring
-     * connection becomes the live provider for `canvas.open|focus|close|reload`
-     * and `canvas.action.invoke` dispatches targeting each canvas's `id` for
-     * the lifetime of the connection. Re-declaring the same id on resume
-     * replaces the prior declaration.
+     * Standalone extension.mjs, extension.cjs or extension.js modules supplied and trusted by the host.
+     * Discovered entries and filesystem aliases are unsupported; exact discovered overlaps fail per entry.
+     * Relative entries resolve against this request's working directory and remain fixed.
+     * Does not enable extensions or grant trust. Re-supply on owning resume;
+     * omission or an empty list removes previous explicit entries. Requires a supporting runtime.
      */
-    canvases?: Canvas[];
-
-    /**
-     * Renderer-side opt-in: when true, the runtime surfaces canvas agent tools
-     * (`list_canvas_capabilities`, `open_canvas`, `invoke_canvas_action`) to
-     * the model for this connection. Default off so SDK callers that cannot
-     * display canvases stay clean.
-     */
-    requestCanvasRenderer?: boolean;
-
-    /**
-     * Extension surface opt-in: when true, the runtime wires extension
-     * management tools and per-extension tool dispatch onto the session for
-     * this connection. Default off so callers that do not expose extensions
-     * stay clean.
-     */
-    requestExtensions?: boolean;
-
-    /**
-     * Optional override path to a `copilot-sdk/` folder to inject into
-     * extension subprocesses for this session in place of the bundled SDK.
-     * When unset or invalid (missing folder or missing `index.js` /
-     * `extension.js`), the runtime falls back to the bundled SDK without
-     * throwing. Takes precedence over any server-level default.
-     *
-     * Only honored on session create and resume — extensions joining via
-     * `joinSession` cannot override the SDK path, because the extension
-     * subprocess has already been forked by the host with the SDK the host
-     * chose. `JoinSessionConfig` omits this field for that reason.
-     */
-    extensionSdkPath?: string;
-
-    /**
-     * Stable extension identity for canvas providers on this connection. When
-     * set, the runtime uses `${source}:${name}` as the agent-facing extension
-     * id instead of a reconnect-specific connection id.
-     */
-    extensionInfo?: ExtensionInfo;
-
-    /**
-     * Stable identity for a host/SDK connection that supplies built-in
-     * canvases. When set, the runtime uses `id` verbatim as the agent-facing
-     * canvas extension id, so canvases declared on a control connection survive
-     * reconnect and CLI restart. Honored on session create and resume.
-     */
-    canvasProvider?: CanvasProviderIdentity;
-
-    /**
-     * Slash commands registered for this session.
-     * When the CLI has a TUI, each command appears as `/name` for the user to invoke.
-     * The handler is called when the user executes the command.
-     */
-    commands?: CommandDefinition[];
-
+    extensionPaths?: string[];
+    interaction?: SessionInteractionOptions;
     /**
      * System message configuration
      * Controls how the system prompt is constructed
      */
     systemMessage?: SystemMessageConfig;
-
-    /**
-     * Override for the runtime's built-in tool-search behavior.
-     *
-     * To also override the tool-search tool's implementation, register a
-     * {@link Tool} named `tool_search_tool` with `overridesBuiltInTool: true` in
-     * {@link SessionConfigBase.tools}.
-     */
-    toolSearch?: ToolSearchConfig;
-
-    /**
-     * Image generation opt-in. Re-supply after runtime restart.
-     * @experimental This API may change or be removed in a future release.
-     */
-    imageGeneration?: ImageGenerationConfig;
-
-    /**
-     * List of tool names to allow. When specified, only these tools will be available.
-     *
-     * Supports source-qualified filter patterns (`builtin:*`, `builtin:<name>`,
-     * `mcp:*`, `mcp:<name>`, `custom:*`, `custom:<name>`) as well as the bare
-     * name form (exact match across any source). Build this list with
-     * {@link ToolSet} for type safety and readable intent.
-     *
-     * Composes with {@link excludedTools}: a tool is enabled when it matches
-     * `availableTools` (or `availableTools` is unset) AND it does not match
-     * `excludedTools`. This lets you express "everything matching X except Y".
-     */
-    availableTools?: string[] | ToolSet;
-
-    /**
-     * List of tool names to disable. Supports the same pattern syntax as
-     * {@link availableTools}.
-     *
-     * Always takes precedence over {@link availableTools}: a tool listed here
-     * is disabled even if it also matches `availableTools`.
-     */
-    excludedTools?: string[] | ToolSet;
-
-    /**
-     * Names of built-in agents to exclude from the session. Excluded built-in
-     * agents are hidden from discovery and cannot be selected or invoked unless
-     * a custom agent with the same name is configured.
-     */
-    excludedBuiltinAgents?: string[];
-
-    /**
-     * Built-in skill names to include in the session. In `mode: "empty"`,
-     * omitting this option excludes all runtime-bundled skills; specifying names
-     * opts those built-ins back in. Skills from other sources remain eligible.
-     */
-    includedBuiltinSkills?: string[];
-
-    /**
-     * Custom provider configuration (BYOK - Bring Your Own Key).
-     * When specified, uses the provided API endpoint instead of the Copilot API.
-     */
-    provider?: ProviderConfig;
-
-    /**
-     * Provider-scoped options for the built-in Copilot API (CAPI), such as
-     * opting out of the WebSocket Responses transport. See
-     * {@link CapiSessionOptions}.
-     */
-    capi?: CapiSessionOptions;
-
-    /**
-     * Named BYOK provider connections (transport + credentials), referenced by
-     * {@link models} entries via {@link NamedProviderConfig.name}.
-     *
-     * Unlike the singular {@link provider} — which makes the entire session BYOK
-     * and bypasses Copilot API authentication — named providers are **additive**:
-     * they coexist with Copilot API auth so models from CAPI and one or more BYOK
-     * providers can be mixed within a single session and across sub-agents.
-     * Combining `providers`/`models` with {@link provider} is rejected.
-     *
-     * @experimental This is part of an experimental multi-provider BYOK surface
-     * and may change or be removed in future SDK or CLI releases.
-     */
-    providers?: NamedProviderConfig[];
-
-    /**
-     * BYOK model definitions added to the session's selectable model list, each
-     * referencing a `providers[].name`. Each model surfaces under the
-     * provider-qualified selection id `providerName/id`, so BYOK ids never collide
-     * with — and cannot shadow — bare CAPI ids; duplicate selection ids are rejected.
-     *
-     * @experimental This is part of an experimental multi-provider BYOK surface
-     * and may change or be removed in future SDK or CLI releases.
-     */
-    models?: ProviderModelConfig[];
-
-    /**
-     * Enables or disables internal session telemetry for this session.
-     * `false` disables it; `true` enables it for eligible GitHub-authenticated sessions,
-     * including custom {@link provider} (BYOK) sessions. Omission preserves a resident
-     * session's choice; otherwise defaults to enabled. Host and account policies still
-     * determine whether telemetry can be uploaded.
-     * This is independent of the OpenTelemetry configuration in {@link CopilotClientOptions.telemetry}.
-     */
-    enableSessionTelemetry?: boolean;
-
-    /**
-     * Enables native model citations for supported providers.
-     *
-     * @experimental
-     */
-    enableCitations?: boolean;
-
-    /**
-     * Opt in to capturing file changes for session rewind and cumulative session
-     * diff. On create, capture starts with the first turn. On resume, this can
-     * enable tracking only when the session still has a valid baseline; it cannot
-     * reconstruct changes from earlier untracked turns.
-     */
-    enableFileChangeTracking?: boolean;
-
-    /**
-     * Limits applied to this session's current accounting window.
-     *
-     * @experimental
-     */
-    sessionLimits?: SessionLimitsConfig;
-
-    /**
-     * Autopilot policy. Omitted fields preserve resident values on warm resume;
-     * new sessions default to continuation enabled and at most five continuations.
-     * Does not change the session mode. Re-supply on cold resume.
-     *
-     * @experimental
-     */
-    autopilot?: AutopilotOptions;
-
-    /**
-     * When true, the runtime skips loading custom-instruction sources
-     * (e.g. `.github/copilot-instructions.md`, `AGENTS.md`, `CLAUDE.md`).
-     *
-     * Defaults to `false` (custom instructions are loaded). Under
-     * {@link CopilotClientOptions.mode} = `"empty"`, defaults to `true`; apps
-     * can pass `false` here to opt back in.
-     */
-    skipCustomInstructions?: boolean;
-
-    /**
-     * When true, custom agents default to local-only execution and are not
-     * dispatched to remote workers.
-     *
-     * Defaults to `false`. Under {@link CopilotClientOptions.mode} = `"empty"`,
-     * defaults to `true`; apps can pass `false` here to opt back in.
-     */
-    customAgentsLocalOnly?: boolean;
-
-    /**
-     * When true, the runtime instructs the agent to include a `Co-authored-by`
-     * trailer in commit messages it composes. Subagents inherit this setting.
-     *
-     * Defaults to `true`. Under {@link CopilotClientOptions.mode} = `"empty"`,
-     * defaults to `false`; apps can pass `true` here to opt back in.
-     */
-    coauthorEnabled?: boolean;
-
-    /**
-     * When true, the `manage_schedule` tool is exposed to the agent.
-     *
-     * Defaults to whatever the runtime exposes (typically gated to staff
-     * users). Under {@link CopilotClientOptions.mode} = `"empty"`, defaults to
-     * `false`; apps can pass `true` here to opt back in.
-     */
-    manageScheduleEnabled?: boolean;
-
-    /**
-     * Optional handler for permission requests from the server.
-     * When omitted, permission requests are surfaced as events and left pending for
-     * the consumer to resolve via the pending permission RPC.
-     */
-    onPermissionRequest?: PermissionHandler;
-
-    /**
-     * Optional handler for MCP OAuth requests from MCP servers.
-     * When provided, the SDK can satisfy MCP server OAuth requests with
-     * host-provided token data or cancellation.
-     */
-    onMcpAuthRequest?: McpAuthHandler;
-
-    /**
-     * Handler for user input requests from the agent.
-     * When provided with the default `legacy` {@link AskUserVariant}, enables the
-     * question-and-answer form of the `ask_user` tool.
-     */
-    onUserInputRequest?: UserInputHandler;
-
-    /**
-     * Selects the model-facing shape of the built-in `ask_user` tool.
-     *
-     * The default is `"legacy"`. To use `"elicitation"`, also provide
-     * {@link onElicitationRequest} so the host can answer structured forms.
-     * The runtime resolves this option when it creates or cold-resumes the session.
-     */
-    askUserVariant?: AskUserVariant;
-
-    /**
-     * Handler for elicitation requests from the agent.
-     * When provided, the server calls back to this client for form-based UI dialogs.
-     * Also enables the `elicitation` capability on the session.
-     */
-    onElicitationRequest?: ElicitationHandler;
-
-    /**
-     * Enable MCP Apps (SEP-1865) UI passthrough on this session.
-     *
-     * When `true` **and** the runtime has MCP Apps enabled (via the
-     * `MCP_APPS` feature flag or `COPILOT_MCP_APPS=true` environment
-     * override), the runtime adds the `mcp-apps` capability to the session,
-     * which causes it to advertise the `extensions.io.modelcontextprotocol/ui`
-     * extension to MCP servers (so they expose `_meta.ui.resourceUri` on
-     * tools) and to expose the `session.rpc.mcp.apps.{listTools,callTool,
-     * readResource,setHostContext,getHostContext,diagnose}` JSON-RPC methods.
-     *
-     * If the runtime gate is off, the opt-in is silently dropped server-side
-     * (the runtime logs a warning); the session is created normally but the
-     * MCP Apps surface is unavailable. Inspect the runtime's
-     * `capabilities.ui.mcpApps` on the create/resume response to detect this.
-     *
-     * SDK consumers MUST set this to `true` only when they have an iframe
-     * renderer that can display `ui://` MCP App bundles. Setting it without a
-     * renderer will cause MCP servers to register UI-enabled tool variants
-     * the consumer cannot display.
-     *
-     * @experimental This option is part of an experimental wire-protocol surface
-     * (SEP-1865) and may change or be removed in a future release.
-     *
-     * @default false
-     */
-    enableMcpApps?: boolean;
-
-    /**
-     * Configuration for the built-in GitHub MCP server.
-     *
-     * `disableFormDeferral` only applies to the built-in GitHub MCP server and
-     * only has an effect when MCP Apps and form-backed GitHub tools are enabled.
-     */
-    githubMcpToolConfig?: GitHubMcpToolConfig;
-
-    /**
-     * Handler for exit-plan-mode requests from the agent.
-     * When provided, enables `exitPlanMode.request` callbacks.
-     */
-    onExitPlanModeRequest?: ExitPlanModeHandler;
-
-    /**
-     * Handler for auto-mode-switch requests from the agent.
-     * When provided, enables `autoModeSwitch.request` callbacks.
-     */
-    onAutoModeSwitchRequest?: AutoModeSwitchHandler;
-
-    /**
-     * Opt in to runtime-owned recovery of an eligible active request using Auto.
-     * Requires `onAutoModeSwitchRequest` and a runtime acknowledgment in
-     * `session.capabilities.ui.autoModeRecovery`; unsupported enrollment rejects
-     * create/resume and detaches the session. Re-supply when resuming.
-     * Consent has no runtime deadline. The handler must not resend or rewind.
-     * @default false
-     */
-    autoModeRecovery?: boolean;
-
-    /**
-     * Hook handlers for intercepting session lifecycle events.
-     * When provided, enables hooks callback allowing custom logic at various points.
-     */
-    hooks?: SessionHooks;
-
+    agents?: SessionAgentOptions;
+    skills?: SessionSkillOptions;
+    github?: SessionGitHubOptions;
+    filesystem?: SessionFilesystemOptions;
+    execution?: SessionExecutionOptions;
+    instructions?: SessionInstructionOptions;
+    git?: SessionGitOptions;
+    permissions?: SessionPermissionOptions;
+    mcp?: SessionMcpOptions;
+    hooks?: SessionHookOptions;
     /**
      * Working directory for the session.
      * Tool operations will be relative to this directory.
      */
     workingDirectory?: string;
-
-    /**
-     * Additional directories the agent may access beyond the working directory.
-     * Relative paths are resolved against the session's working directory.
-     * Re-supply these directories when resuming a session.
-     */
-    additionalDirectories?: string[];
-
-    /**
-     * Enable streaming of assistant message and reasoning chunks.
-     * When true, ephemeral assistant.message_delta and assistant.reasoning_delta
-     * events are sent as the response is generated. Clients should accumulate
-     * deltaContent values to build the full response.
-     * @default false
-     */
-    streaming?: boolean;
-
-    /**
-     * Include sub-agent streaming events in the event stream. When true, streaming
-     * delta events from sub-agents (e.g., `assistant.message_delta`,
-     * `assistant.reasoning_delta`, `assistant.streaming_delta` with `agentId` set)
-     * are forwarded to this connection. When false, only non-streaming sub-agent
-     * events and `subagent.*` lifecycle events are forwarded; streaming deltas from
-     * sub-agents are suppressed.
-     * @default true
-     */
-    includeSubAgentStreamingEvents?: boolean;
-
-    /**
-     * Controls how MCP OAuth tokens are stored for this session.
-     * - `"persistent"` — tokens are stored in the OS keychain (shared across sessions)
-     * - `"in-memory"` — tokens are stored in memory and discarded when the session ends
-     *
-     * @default "in-memory"
-     */
-    mcpOAuthTokenStorage?: "persistent" | "in-memory";
-
-    /**
-     * OAuth Client ID Metadata Document URL identifying the host for MCP authorization.
-     * When unset, no host identity is supplied.
-     */
-    authClientIdMetadataUrl?: string;
-
-    /**
-     * MCP server configurations for the session.
-     * Keys are server names, values are server configurations.
-     */
-    mcpServers?: Record<string, MCPServerConfig>;
-
-    /**
-     * Custom agent configurations for the session.
-     */
-    customAgents?: CustomAgentConfig[];
-
-    /**
-     * Configuration for the default agent (the built-in agent that handles
-     * turns when no custom agent is selected).
-     * Use `excludedTools` to hide specific tools from the default agent while keeping
-     * them available to custom sub-agents.
-     */
-    defaultAgent?: DefaultAgentConfig;
-
-    /**
-     * Name of the custom agent to activate when the session starts.
-     * Must match the `name` of one of the agents in `customAgents`.
-     * Equivalent to calling `session.rpc.agent.select({ name })` after creation.
-     */
-    agent?: string;
-
-    /**
-     * Explicit discovery-only skill roots. No general filesystem access is granted.
-     * Available without `enableConfigDiscovery`; skill and managed disables still apply.
-     * Relative paths resolve once when supplied against the request's effective
-     * `workingDirectory`, and retained roots do not move when it changes.
-     * Null and omission are equivalent; `[]` clears only the explicit SDK contribution.
-     */
-    skillDirectories?: string[];
-
-    /**
-     * Supplies skills from the host's own storage instead of `SKILL.md` files on
-     * disk. Provider skills join the session's skill catalog alongside file-based
-     * skills. See {@link SkillProvider}.
-     *
-     * Supplying a provider enables skills unless `enableSkills` is set explicitly,
-     * so set `enableSkills: true` when the client runs in `"empty"` mode. With
-     * `enableSkills: false` the provider stays bound but receives no calls.
-     *
-     * The provider isn't persisted. Pass it again when resuming the session;
-     * resuming without one removes the provider's skills.
-     *
-     * @experimental Session-scoped skill providers are experimental and may change
-     * or be removed in future SDK or CLI releases.
-     */
-    skillProvider?: SkillProvider;
-
-    /**
-     * Explicit discovery-only agent roots, separate from `customAgents` objects.
-     * No general filesystem access is granted. Available without `enableConfigDiscovery`;
-     * source and managed disables still apply.
-     * Relative paths resolve once when supplied against the request's effective
-     * `workingDirectory`, and retained roots do not move when it changes.
-     * Null and omission are equivalent; `[]` clears only the explicit SDK contribution.
-     */
-    agentDirectories?: string[];
-
-    /**
-     * Explicit discovery-only file-hook roots, separate from callback `hooks`.
-     * No general filesystem access is granted. Available without `enableConfigDiscovery`
-     * or `enableFileHooks` (which controls repository-origin hooks only);
-     * hook and managed disables still apply.
-     * Relative paths resolve once when supplied against the request's effective
-     * `workingDirectory`, and retained roots do not move when it changes.
-     * Null and omission are equivalent; `[]` clears only the explicit SDK contribution.
-     */
-    hookDirectories?: string[];
-
-    /**
-     * Local filesystem paths to Open Plugins-format directories
-     * (https://open-plugins.com/) to load for this session.
-     *
-     * Relative paths resolve against `workingDirectory` (or the runtime cwd if
-     * unset); absolute paths are recommended. Invalid entries are logged and
-     * skipped.
-     *
-     * Treated as an explicit opt-in: plugin agents and rules load even when
-     * {@link SessionConfigBase.enableConfigDiscovery} is false. Loaded assets
-     * slot between project (cwd) sources and personal/home sources in the
-     * session-wide precedence order.
-     */
-    pluginDirectories?: string[];
-
-    /**
-     * Explicit discovery-only instruction roots using the existing SDK instruction formats.
-     * No general filesystem access is granted. Available without `enableConfigDiscovery`;
-     * instruction and managed disables still apply.
-     * Relative paths resolve once when supplied against the request's effective
-     * `workingDirectory`, and retained roots do not move when it changes.
-     * Null and omission are equivalent; `[]` clears only the explicit SDK contribution.
-     */
-    instructionDirectories?: string[];
-
-    /**
-     * List of skill names to disable.
-     */
-    disabledSkills?: string[];
-
-    /**
-     * Exact MCP server names to disable for this session. Disabled servers are not
-     * started or authenticated when creating or cold-resuming a session. Supplying
-     * this on a resident resume cannot stop servers that are already running.
-     */
-    disabledMcpServers?: string[];
-
-    /**
-     * Sandbox configuration applied before MCP servers or session tools start.
-     * Uses the same direct-host semantics and managed-policy validation as
-     * `session.rpc.options.update({ sandboxConfig })`. A policy conflict fails
-     * create or resume; an identical later update does not restart MCP servers.
-     * Re-supply on cold resume. Requires runtime-version support.
-     */
-    sandboxConfig?: SandboxConfig;
-
-    /**
-     * Infinite session configuration for persistent workspaces and automatic compaction.
-     * When enabled (default), sessions automatically manage context limits and persist state.
-     * Set to `{ enabled: false }` to disable.
-     */
-    infiniteSessions?: InfiniteSessionConfig;
-
-    /**
-     * Memory configuration for the session. When omitted, the runtime default applies.
-     */
-    memory?: MemoryConfiguration;
-
-    /**
-     * GitHub token for per-session authentication.
-     * When provided, the runtime resolves this token into a full GitHub identity
-     * (login, Copilot plan, endpoints) and stores it on the session. This enables
-     * multitenancy — different sessions can have different GitHub identities.
-     *
-     * This is independent of the client-level `gitHubToken` in {@link CopilotClientOptions},
-     * which authenticates the CLI process itself. The session-level token determines
-     * the identity used for content exclusion, model routing, and quota checks.
-     */
-    gitHubToken?: string;
-
-    /**
-     * Acquires short-lived GitHub credentials for this session on demand.
-     *
-     * Mutually exclusive with {@link SessionConfigBase.gitHubToken}. The
-     * callback receives the effective GitHub host, the session ID when known,
-     * and whether this is the initial acquisition or a refresh. Its opaque
-     * registration ID remains internal to the SDK.
-     */
-    gitHubTokenProvider?: GitHubTokenProvider;
-
-    /**
-     * Opt-in: when true, the runtime self-fetches enterprise managed settings
-     * (bypass-permissions policy) at session bootstrap using the session's
-     * `gitHubToken`. Requires {@link SessionConfigBase.gitHubToken} to be set;
-     * if omitted, the runtime is expected to reject session creation (fail-closed).
-     */
-    enableManagedSettings?: boolean;
-
-    /**
-     * Managed-setting paths this trusted host handles externally or does not
-     * support. Exact dotted paths exclude a setting and its descendants from
-     * fetched, device, and policy-helper policy (for example `"sandbox"` or
-     * `"permissions.disableBypassPermissionsMode"`). MCP allow/deny controls
-     * are `"allowedMcpServers"` and `"deniedMcpServers"`, not an `"mcp"` subtree.
-     * Wildcards and array indices are unsupported. Unknown paths are accepted
-     * for forward compatibility. Host-injected `managedSettings` and policy
-     * availability checks are unaffected.
-     *
-     * Not persisted: re-supply on resume; omission restores full enforcement.
-     * This does not enable self-fetching; use `enableManagedSettings: true`.
-     */
-    excludedManagedSettings?: string[];
-
-    /**
-     * When true, locked managed model controls are enforced for this session.
-     * Conflicting model changes are rejected, and locked startup values replace
-     * conflicting session options. Overridable managed defaults remain mutable.
-     */
-    enforceManagedModelDefaults?: boolean;
-
-    /**
-     * Declares that a human drives this session's conversation, enabling
-     * user-message analysis telemetry for user-authored messages. Automated
-     * messages remain excluded. Defaults to false for SDK sessions; ignored
-     * for cloud sessions and when resuming a session that is already active.
-     */
-    interactiveUser?: boolean;
-
-    /**
-     * Permission mode applied before the session's first turn: before
-     * `createSession` returns, and before a resume continues pending work.
-     * Uses the same checks as `session.rpc.permissions.setMode`; a mode that
-     * managed policy or session capabilities refuse leaves the current mode in
-     * place. `session.permissionModeResult` reports whether it was applied and
-     * the authoritative mode. Omit to keep the default mode on create, or the
-     * restored mode on resume. Not supported for cloud sessions.
-     */
-    permissionMode?: PermissionMode;
-
-    /**
-     * Host-injected enterprise managed settings for this session.
-     *
-     * Unlike {@link SessionConfigBase.enableManagedSettings} — which asks the
-     * runtime to *self-fetch* account/org and device policy — this field lets
-     * the host supply the managed policy directly. The runtime validates it
-     * with the same managed-permission parser it uses for fetched policy and
-     * composes it restrictively with any self-fetched (server) and
-     * device-managed (MDM) layers: `deny`/`ask` rules are unioned, every
-     * declared `allow` list must admit an operation, and bypass-mode
-     * restrictions are composed fail-closed.
-     *
-     * This is startup-only. It is **not** persisted: it must be re-supplied on
-     * {@link CopilotClient.resumeSession | resume}, where it replaces the prior
-     * injected layer (omitting it clears the layer, so warm and cold resume
-     * behave identically). It may be combined with `enableManagedSettings`;
-     * when both are supplied the injected, server, and device restrictions all
-     * apply.
-     *
-     * Requires a Copilot runtime whose RPC schema includes `managedSettings`.
-     * Older runtimes may ignore this additive field, so hosts must not rely on
-     * injected policy until they ship a compatible runtime.
-     */
-    managedSettings?: ManagedSettings;
-
-    /**
-     * When true, skips embedding-based retrieval for this session.
-     * Use in multitenant deployments to prevent cross-session information leakage
-     * through the shared embedding cache.
-     */
-    skipEmbeddingRetrieval?: boolean;
-
-    /**
-     * Controls how the embedding cache is stored for this session.
-     * - `"persistent"`: Embeddings are cached on disk and shared across sessions/restarts.
-     * - `"in-memory"`: Embeddings are cached in memory only and discarded when the session ends.
-     */
-    embeddingCacheStorage?: "persistent" | "in-memory";
-
-    /**
-     * Organization-level custom instructions to include in the system prompt.
-     * Allows hosts to inject organization-specific guidance without relying on
-     * filesystem-based instruction discovery.
-     */
-    organizationCustomInstructions?: string;
-
-    /**
-     * When true, enables on-demand discovery of instruction files (AGENTS.md,
-     * .github/copilot-instructions.md, etc.) after successful file views.
-     */
-    enableOnDemandInstructionDiscovery?: boolean;
-
-    /**
-     * When true, enables repository-origin file hooks from `.github/hooks/` and
-     * trusted repository-configured roots. Does not control explicit `hookDirectories`
-     * or the `hooks` callback parameter.
-     */
-    enableFileHooks?: boolean;
-
-    /**
-     * When true, enables git operations on the host filesystem (branch detection,
-     * file status, commit history). When false, no git context is surfaced in
-     * the system prompt.
-     */
-    enableHostGitOperations?: boolean;
-
-    /**
-     * When true, enables the cross-session store for search and retrieval
-     * across sessions. When false, session content is not written to or
-     * read from the shared session store.
-     */
-    enableSessionStore?: boolean;
-
-    /**
-     * When true, enables skill loading (including builtin skills and discovered
-     * skill directories). When false, no skills are loaded regardless of
-     * `skillDirectories` or `enableConfigDiscovery` settings.
-     */
-    enableSkills?: boolean;
-
-    /**
-     * Optional event handler that is registered on the session before the
-     * session.create RPC is issued. This guarantees that early events emitted
-     * by the CLI during session creation (e.g. session.start) are delivered to
-     * the handler.
-     *
-     * Equivalent to calling `session.on(handler)` immediately after creation,
-     * but executes earlier in the lifecycle so no events are missed.
-     */
-    onEvent?: SessionEventHandler;
-
-    /**
-     * Supplies a handler for session filesystem operations. This takes effect
-     * only if {@link CopilotClientOptions.sessionFs} is configured.
-     */
-    createSessionFsProvider?: (session: CopilotSession) => SessionFsProvider;
-
-    /**
-     * Feature-flag values resolved by the host for this session.
-     * Re-supply them when resuming after a runtime restart.
-     */
-    featureFlags?: Record<string, boolean>;
-
-    /**
-     * ExP assignment ("flight") data injected by a trusted integrator, in the
-     * same JSON shape the Copilot CLI fetches from the experimentation service
-     * (`CopilotExpAssignmentResponse`). When supplied, the runtime feeds it
-     * into the same feature-flag path as CLI-fetched assignments and stamps it
-     * onto telemetry and the CAPI request header. When absent, the session does
-     * not block on ExP. Intended for out-of-process integrators that fetch ExP
-     * data themselves; malformed payloads are dropped by the runtime
-     * (fail-open). Applies to both session creation and resume.
-     *
-     * @internal
-     */
-    expAssignments?: CopilotExpAssignmentResponse;
+    events?: SessionEventOptions;
+    plugins?: SessionPluginOptions;
+    state?: SessionStateOptions;
 }
 
 /**
  * Configuration for creating a new session via {@link CopilotClient.createSession}.
  */
-export interface SessionConfig extends SessionConfigBase {
+export interface CreateSessionOptions extends SessionOptionsBase {
     /**
      * Optional custom session ID. If not provided, the server generates one.
      */
     sessionId?: string;
-
     /**
      * Names the session at creation, as `session.name.set` would, and is validated the
      * same way: non-empty, no leading or trailing whitespace, at most 100 UTF-16 units,
@@ -3658,23 +3098,8 @@ export interface SessionConfig extends SessionConfigBase {
      * Local sessions only: cloud creation rejects it.
      */
     name?: string;
-
-    /**
-     * Grants trust to the canonical working directory during session creation.
-     * "session" applies only to this session; "user" persists the grant for later
-     * sessions. Omit to leave directory trust unchanged. Not available on resume.
-     */
-    trustWorkingDirectory?: WorkingDirectoryTrust;
-
-    /**
-     * Invalidates the process-wide custom-instruction discovery cache before
-     * creating this session. Use when instruction files changed in the same runtime.
-     * Other sessions in this runtime may observe updated instructions on later turns
-     * or discovery. This does not watch files or enable disabled instruction loading.
-     * @default false
-     */
-    refreshCustomInstructions?: boolean;
-
+    filesystem?: CreateSessionFilesystemOptions;
+    instructions?: CreateSessionInstructionOptions;
     /**
      * Creates a remote session in the cloud instead of a local session.
      * The optional repository is associated with the cloud session.
@@ -3686,7 +3111,7 @@ export interface SessionConfig extends SessionConfigBase {
  * Configuration for resuming an existing session via
  * {@link CopilotClient.resumeSession}.
  */
-export interface ResumeSessionConfig extends SessionConfigBase {
+export interface ResumeSessionOptions extends SessionOptionsBase {
     /**
      * Allow the runtime to recover a damaged transcript during resume.
      * Defaults to true in all modes. Set false to reject recovery.
@@ -3708,15 +3133,15 @@ export interface ResumeSessionConfig extends SessionConfigBase {
      * caller-supplied results via the corresponding low-level RPC methods. Resuming
      * does not re-emit restored permission requests or re-invoke permission handlers
      * or already-dispatched external tool callbacks.
+     * If a pending call was recorded as SDK-handler-backed and resume registers a
+     * handler for that tool, the abandoned callback is interrupted, never replayed.
+     * Handlerless calls remain pending. To supply an abandoned callback's result
+     * manually, resume without a handler for it. Older requests without recorded
+     * callback ownership also remain pending.
      * @default false
      */
     continuePendingWork?: boolean;
-    /**
-     * Snapshot of canvases that were already open when the session was suspended.
-     * When provided on resume, the runtime can rehydrate canvas state so consumers
-     * do not need to re-open canvases that were active before the previous shutdown.
-     */
-    openCanvases?: OpenCanvasInstance[];
+    canvases?: ResumeSessionCanvasOptions;
 }
 
 /** Transcript repair proposed during the most recent resume. */
@@ -3730,7 +3155,7 @@ export interface TranscriptRecovery {
 }
 
 /**
- * Options that only an extension join may supply, kept off {@link ResumeSessionConfig}
+ * Options that only an extension join may supply, kept off {@link ResumeSessionOptions}
  * because the runtime ignores them for every other kind of connection.
  *
  * @internal
@@ -3752,9 +3177,7 @@ export interface ExtensionJoinOptions {
  */
 export interface ProviderTokenArgs {
     /**
-     * Name of the BYOK provider needing a token. For the singular, whole-session
-     * {@link ProviderConfig} this is the implicit provider name (`"default"`); for
-     * {@link NamedProviderConfig} entries it is {@link NamedProviderConfig.name}.
+     * Configured {@link NamedProviderConfig.name} of the BYOK provider needing a token.
      *
      * The callback closes over its own token scope/audience; the runtime is
      * provider-agnostic and forwards only the provider name.
@@ -3799,128 +3222,11 @@ export type ProviderConfigModelProvider =
     | "llama_cpp";
 
 /**
- * Configuration for a custom API provider.
- */
-export interface ProviderConfig {
-    /**
-     * Provider type. Defaults to "openai" for generic OpenAI-compatible APIs.
-     */
-    type?: "openai" | "azure" | "anthropic";
-
-    /**
-     * API format (openai/azure only). Defaults to "completions".
-     */
-    wireApi?: "completions" | "responses";
-
-    /**
-     * Transport for OpenAI Responses requests. Defaults to "http".
-     *
-     * Set to "websockets" to deliver Responses API requests over a persistent
-     * WebSocket connection instead of HTTP. Useful for long-running,
-     * tool-call-heavy sessions that benefit from incremental
-     * `previous_response_id` continuations. Applies to OpenAI-compatible
-     * providers using `wireApi: "responses"`.
-     */
-    transport?: "http" | "websockets";
-
-    /**
-     * Product serving the model, such as "ollama" or "lm_studio", reported in
-     * telemetry as `model_provider`. Only affects telemetry.
-     */
-    modelProvider?: ProviderConfigModelProvider;
-
-    /**
-     * API endpoint URL
-     */
-    baseUrl: string;
-
-    /**
-     * API key. Optional for local providers like Ollama.
-     */
-    apiKey?: string;
-
-    /**
-     * Command run by the runtime before each provider request to obtain a fresh API key.
-     * Command failures fail the turn before sending a model request.
-     * Bearer authentication takes precedence; use {@link apiKey} for a static key.
-     */
-    apiKeyCommand?: string;
-
-    /**
-     * Bearer token for authentication. Sets the Authorization header directly.
-     * Use this for services requiring bearer token auth instead of API key.
-     * Takes precedence over apiKey when both are set.
-     */
-    bearerToken?: string;
-
-    /**
-     * Per-request bearer-token provider for managed-identity / on-demand auth.
-     * When set, the SDK keeps this function client-side (it is never serialized)
-     * and the runtime calls back into this client to acquire a token before each
-     * outbound request. The runtime does no caching of its own, so the callback
-     * owns token caching and refresh. When set alongside {@link apiKey},
-     * {@link apiKeyCommand}, or {@link bearerToken}, this callback takes precedence:
-     * the runtime applies its token as the `Authorization: Bearer` header for each
-     * request, without sending the static credential or running the command.
-     *
-     * @experimental
-     */
-    bearerTokenProvider?: BearerTokenProvider;
-
-    /**
-     * Azure-specific options
-     */
-    azure?: {
-        /**
-         * API version. When omitted, the runtime uses the GA versionless v1 route.
-         */
-        apiVersion?: string;
-    };
-
-    /**
-     * Custom HTTP headers to include in outbound provider requests.
-     */
-    headers?: Record<string, string>;
-
-    /**
-     * Well-known model name used by the runtime to look up agent configuration
-     * (tools, prompts, reasoning behavior) and default token limits. Also used
-     * as the wire model when {@link wireModel} is not set.
-     * Falls back to {@link SessionConfig.model}.
-     */
-    modelId?: string;
-
-    /**
-     * Model name sent to the provider API for inference. Use this when the
-     * provider's model name (e.g. an Azure deployment name or a custom
-     * fine-tune name) differs from {@link modelId}.
-     * Falls back to {@link modelId}, then {@link SessionConfig.model}.
-     */
-    wireModel?: string;
-
-    /**
-     * Overrides the resolved model's default max prompt tokens. The runtime
-     * triggers conversation compaction before sending a request when the
-     * prompt (system message, history, tool definitions, user message) would
-     * exceed this limit.
-     */
-    maxPromptTokens?: number;
-
-    /**
-     * Overrides the resolved model's default max output tokens. When hit, the
-     * model stops generating and returns a truncated response.
-     */
-    maxOutputTokens?: number;
-}
-
-/**
  * A named BYOK provider connection (transport + credentials only), referenced by
  * {@link ProviderModelConfig} entries via {@link NamedProviderConfig.name}.
  *
- * Unlike the singular, whole-session {@link ProviderConfig} — which bypasses
- * Copilot API authentication — named providers are **additive** and coexist with
- * Copilot API auth, so CAPI and BYOK models can be mixed within one session and
- * across sub-agents. See {@link SessionConfigBase.providers}.
+ * Connections coexist with GitHub identity. Copilot model availability is
+ * controlled independently by {@link CapiSessionOptions.enabled}.
  *
  * @experimental This type is part of an experimental multi-provider BYOK surface
  * and may change or be removed in future SDK or CLI releases.
@@ -3935,12 +3241,20 @@ export interface NamedProviderConfig {
     /**
      * Provider type. Defaults to "openai" for generic OpenAI-compatible APIs.
      */
-    type?: "openai" | "azure" | "anthropic";
+    type?: ProviderConfigType;
+
+    /**
+     * Runtime options for a local model. The SDK forwards these options unchanged.
+     */
+    localModel?: GeneratedNamedProviderConfig["localModel"];
 
     /**
      * Wire API format (openai/azure only). Defaults to "completions".
      */
     wireApi?: "completions" | "responses";
+
+    /** Transport. WebSockets require the OpenAI Responses API. Defaults to HTTP. */
+    transport?: "http" | "websockets";
 
     /**
      * Product serving this provider's models, such as "ollama" or "lm_studio",
@@ -3959,6 +3273,12 @@ export interface NamedProviderConfig {
     apiKey?: string;
 
     /**
+     * Command run before each request to obtain a fresh API key. Failure fails the
+     * request without static-key fallback. Bearer authentication takes precedence.
+     */
+    apiKeyCommand?: string;
+
+    /**
      * Bearer token for authentication. Sets the Authorization header directly.
      * Takes precedence over {@link apiKey} when both are set.
      */
@@ -3969,10 +3289,11 @@ export interface NamedProviderConfig {
      * When set, the SDK keeps this function client-side (it is never serialized)
      * and the runtime calls back into this client to acquire a token before each
      * outbound request. The runtime does no caching of its own, so the callback
-     * owns token caching and refresh. When set alongside {@link apiKey} /
+     * owns token caching and refresh. When set alongside {@link apiKey}, {@link apiKeyCommand}, or
      * {@link bearerToken}, this callback takes precedence: the runtime applies
      * the token it returns as the `Authorization: Bearer` header for each
-     * request and does not send the static credential.
+     * request and does not send the static credential or run the command.
+     * Callback failures fail the request without credential fallback.
      *
      * @experimental
      */
@@ -3992,7 +3313,7 @@ export interface NamedProviderConfig {
     /**
      * Custom HTTP headers to include in all outbound requests to the provider.
      */
-    headers?: Record<string, string>;
+    headers?: GeneratedNamedProviderConfig["headers"];
 }
 
 /**
@@ -4012,6 +3333,16 @@ export interface NamedProviderConfig {
  * and may change or be removed in future SDK or CLI releases.
  */
 export interface ProviderModelConfig {
+    /**
+     * Forward-compatible persisted on-device Auto annotation.
+     */
+    autoLocal?: JsonValue;
+
+    /**
+     * Provider-published model metadata, including live Auto routing annotations.
+     */
+    metadata?: Record<string, JsonValue | undefined>;
+
     /**
      * Provider-local model id, unique within its provider. The session-wide
      * selection id is the provider-qualified `provider/id`.
@@ -4064,12 +3395,14 @@ export interface ProviderModelConfig {
 /**
  * Message provenance, independent of delivery mode.
  */
-export type MessageSource = "user" | "system" | `agent-${string}`;
+export type MessageSource = "user" | "system" | `agent-${string}` | `automation-${string}`;
 
 /** Structured context contributed by an extension. */
 export type ExtensionContextAttachment = GeneratedExtensionContextAttachment;
 
 export interface MessageOptions {
+    /** Overrides the session's logical model-turn limit for this request. Not supported for immediate steering. */
+    maxToolTurns?: number;
     /**
      * The prompt/message to send
      */
@@ -4077,8 +3410,11 @@ export interface MessageOptions {
 
     /**
      * Optional message provenance. Omitted by default to preserve the runtime's
-     * default for user messages. Use "system" for application-generated context
-     * or `agent-${id}` for messages originating from an identified agent.
+     * default for user messages. Use "system" for application-generated context,
+     * `agent-${id}` for messages originating from an identified agent, or
+     * `automation-${id}` for turns sent on behalf of an automation the user
+     * configured, with a non-empty ID. An automation turn defines the session's
+     * task like a user message but carries no human authority.
      */
     source?: MessageSource;
 
@@ -4304,84 +3640,22 @@ export interface GetAuthStatusResponse {
     /** Whether the user is authenticated */
     isAuthenticated: boolean;
     /** Authentication type */
-    authType?: "user" | "env" | "gh-cli" | "hmac" | "api-key" | "token";
+    authType?:
+        | "user"
+        | "env"
+        | "gh-cli"
+        | "hmac"
+        | "api-key"
+        | "token"
+        | "account"
+        | "token-provider"
+        | "copilot-api-token";
     /** GitHub host URL */
     host?: string;
     /** User login name */
     login?: string;
     /** Human-readable status message */
     statusMessage?: string;
-}
-
-/**
- * Model capabilities and limits
- */
-export interface ModelCapabilities {
-    supports: {
-        vision: boolean;
-        /** Whether this model supports reasoning effort configuration */
-        reasoningEffort: boolean;
-    };
-    limits: {
-        max_prompt_tokens?: number;
-        max_output_tokens?: number;
-        max_context_window_tokens: number;
-        vision?: {
-            supported_media_types: string[];
-            max_prompt_images: number;
-            max_prompt_image_size: number;
-        };
-    };
-}
-
-/** Recursively makes all properties optional, preserving arrays as-is. */
-type DeepPartial<T> = T extends readonly (infer U)[]
-    ? DeepPartial<U>[]
-    : T extends object
-      ? { [K in keyof T]?: DeepPartial<T[K]> }
-      : T;
-
-/** Deep-partial override for model capabilities — every property at any depth is optional. */
-export type ModelCapabilitiesOverride = DeepPartial<ModelCapabilities>;
-
-/**
- * Model policy state
- */
-export interface ModelPolicy {
-    state: "enabled" | "disabled" | "unconfigured";
-    terms: string;
-}
-
-/**
- * Model billing information
- */
-export interface ModelBilling {
-    /** Billing cost multiplier relative to the base rate */
-    multiplier?: number;
-    /** Token-level pricing information for this model */
-    tokenPrices?: ModelBillingTokenPrices;
-}
-
-/**
- * Information about an available model
- */
-export interface ModelInfo {
-    /** Model identifier (e.g., "claude-sonnet-4.5") */
-    id: string;
-    /** Display name */
-    name: string;
-    /** Native serving provider, when attributed by the runtime. Absent for configured BYOK models. */
-    provider?: ModelProviderRef;
-    /** Model capabilities and limits */
-    capabilities: ModelCapabilities;
-    /** Policy state */
-    policy?: ModelPolicy;
-    /** Billing information */
-    billing?: ModelBilling;
-    /** Supported reasoning effort levels (only present if model supports reasoning effort) */
-    supportedReasoningEfforts?: ReasoningEffort[];
-    /** Default reasoning effort level (only present if model supports reasoning effort) */
-    defaultReasoningEffort?: ReasoningEffort;
 }
 
 // ============================================================================
@@ -4480,4 +3754,1008 @@ export interface ForegroundSessionInfo {
     sessionId?: string;
     /** Workspace path of the foreground session */
     workspacePath?: string;
+}
+
+/** Host-bundled plugins registered before sessions start; not limited to extensions. */
+export interface ClientPluginOptions {
+    /**
+     * Absolute paths to trusted plugin directories bundled by the host.
+     * When non-empty, the complete set is registered with the runtime during
+     * startup before any sessions can be created.
+     */
+    builtinDirectories?: readonly string[];
+}
+
+/** Connection-level extension launch integration. */
+export interface ClientExtensionOptions {
+    /**
+     * Connection-level extension launch profile provider.
+     * When set, the client registers the provider during startup before any
+     * session can be created.
+     *
+     * @experimental
+     */
+    launchProvider?: ExtensionLaunchProvider;
+}
+
+/** @experimental App-initiated, runtime-managed installation workflows for MCP servers, skills, and plugins. */
+export interface ClientInstallationOptions {
+    /**
+     * Connection-global human review for experimental installation operations.
+     * Does not register or enable installation capabilities on the runtime.
+     * @experimental
+     */
+    confirmationHandler?: InstallationConfirmationHandler;
+}
+
+/** Logs and OpenTelemetry; a trace-context callback does not enable an exporter. */
+export interface ClientObservabilityOptions {
+    /**
+     * Log level for the Copilot runtime. When omitted, the runtime uses its
+     * own default (currently `"info"`).
+     */
+    logLevel?: "none" | "error" | "warning" | "info" | "debug" | "all";
+    /**
+     * OpenTelemetry startup configuration for the owned runtime.
+     * Supports child-process and in-process hosts; omitted settings inherit
+     * the application environment and runtime policy still takes precedence.
+     */
+    telemetry?: TelemetryConfig;
+    /**
+     * Advanced: callback that returns the current W3C Trace Context for distributed
+     * trace propagation.  Most users do not need this — the {@link telemetry} config
+     * alone is sufficient to collect traces from the CLI.
+     *
+     * This callback is only useful when your application creates its own
+     * OpenTelemetry spans and you want them to appear in the **same** distributed
+     * trace as the CLI's spans.  The SDK calls this before `session.create`,
+     * `session.resume`, and `session.send` RPCs to inject `traceparent`/`tracestate`
+     * into the request.
+     *
+     * @example
+     * ```typescript
+     * import { propagation, context } from "@opentelemetry/api";
+     *
+     * const client = new CopilotClient({
+     *     observability: {
+     *         onGetTraceContext: () => {
+     *             const carrier: Record<string, string> = {};
+     *             propagation.inject(context.active(), carrier);
+     *             return carrier;
+     *         },
+     *     },
+     * });
+     * ```
+     */
+    onGetTraceContext?: TraceContextProvider;
+}
+
+/** Owned-runtime GitHub authentication and first-party telemetry forwarding; not per-session identity. */
+export interface ClientGitHubOptions {
+    /** GitHub.com OAuth app client ID for runtime-managed sign-in and Entra/EMU exchange. Omit both OAuth options to use the built-in app. */
+    clientId?: string;
+    /** Secret matching `clientId` for browser sign-in. Not required for Entra/EMU exchange or device sign-in. */
+    clientSecret?: string;
+    /**
+     * GitHub token to use for authentication.
+     * When provided, the token is passed to the runtime via environment variable.
+     * This takes priority over other authentication methods.
+     */
+    token?: string;
+    /**
+     * Whether to use the logged-in user for authentication.
+     * When true, the runtime will attempt to use stored OAuth tokens or gh CLI auth.
+     * When false, only explicit tokens such as github.token are used; environment variable
+     * tokens (COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN) are ignored.
+     * @default true (but defaults to false when github.token is provided)
+     */
+    useLoggedInUser?: boolean;
+    /**
+     * Experimental. Receives GitHub telemetry events the runtime forwards to
+     * this connection. When set, the client opts each session it creates or
+     * resumes into telemetry forwarding and dispatches each
+     * `gitHubTelemetry.event` notification to this connection-global handler;
+     * each {@link GitHubTelemetryNotification} carries its originating
+     * `sessionId`.
+     *
+     * @experimental
+     */
+    onTelemetry?: (notification: GitHubTelemetryNotification) => void | Promise<void>;
+}
+
+/** Host overrides for model discovery and model-request transport. */
+export interface ClientModelOptions {
+    /**
+     * Custom handler for listing available models.
+     * When provided, client.listModels() calls this handler instead of
+     * querying the runtime. Useful in BYOK mode to return models
+     * available from your custom provider.
+     */
+    onListModels?: () => Promise<Model[]> | Model[];
+    /**
+     * Custom handler for outbound model-layer requests (experimental).
+     *
+     * When provided, the client registers as the runtime's request handler
+     * on connection: every outbound model-layer request the runtime would
+     * otherwise have issued itself — plain HTTP, streaming SSE, and
+     * WebSocket — is dispatched back to the handler over JSON-RPC. The
+     * handler returns the response verbatim, exactly as if the runtime had
+     * issued the request itself.
+     *
+     * Subclass {@link CopilotRequestHandler} and override the hooks you need;
+     * an instance that overrides nothing is a transparent pass-through.
+     *
+     * v1 notes:
+     * - HTTP (buffered and streaming SSE) and WebSocket transports are all
+     *   intercepted. The handler receives a `transport` discriminator on the
+     *   {@link CopilotRequestContext} for both.
+     * - The handler is set process-globally on the runtime; the same
+     *   handler is invoked for every session created on this client.
+     *
+     * @experimental
+     */
+    requestHandler?: CopilotRequestHandler;
+}
+
+/** Settings for runtimes owned by this client. Attached TCP connections use the existing server's configuration. */
+export interface OwnedRuntimeOptions {
+    /**
+     * Base directory for Copilot data (session state, config, etc.).
+     * Sets the COPILOT_HOME environment variable on the spawned runtime.
+     * In-process hosts also keep their runtime cache in this directory's `cache` subdirectory.
+     * When not set, the runtime defaults to ~/.copilot.
+     * Unavailable when attaching to an existing runtime via {@link RuntimeConnection.forTcp}.
+     */
+    readonly baseDirectory?: string;
+    /**
+     * Server-wide idle timeout for sessions in seconds.
+     * Sessions without activity for this duration are automatically cleaned up.
+     * Set to 0 or omit to disable (sessions live indefinitely).
+     * Unavailable when attaching to an existing runtime via {@link RuntimeConnection.forTcp}.
+     * @default undefined (disabled)
+     */
+    readonly sessionIdleTimeoutSeconds?: number;
+}
+
+/** Model tuning and provider catalog. The selected model ID stays top-level. */
+export interface SessionInferenceOptions {
+    /**
+     * Whether the model may request multiple tool calls per response. Defaults to true.
+     * False sends a provider hint, not an execution guarantee: all returned calls
+     * are still handled and handlers may run concurrently. Re-supply on cold resume.
+     */
+    allowMultipleToolCalls?: boolean;
+    /**
+     * Reasoning effort level for models that support it.
+     * Only valid for models where capabilities.supports.reasoningEffort is true.
+     * Use client.listModels() to check supported values for each model.
+     */
+    reasoningEffort?: ReasoningEffort;
+    /**
+     * Reasoning summary mode for models that support configurable reasoning summaries.
+     * Use "none" to suppress summary output regardless of whether reasoning is enabled.
+     */
+    reasoningSummary?: ReasoningSummary;
+    /**
+     * Context window tier for models that support it. Use "long_context" to pin
+     * the session to the long-context tier; omit or use "default" otherwise.
+     */
+    contextTier?: ContextTier;
+    /** Per-property overrides for model capabilities, deep-merged over runtime defaults. */
+    capabilities?: ModelCapabilitiesOverride;
+    /**
+     * Named BYOK provider connections (transport + credentials), referenced by
+     * {@link models} entries via {@link NamedProviderConfig.name}.
+     *
+     * Connections do not disable GitHub identity. Copilot model availability is
+     * controlled separately by {@link CapiSessionOptions.enabled}.
+     *
+     * @experimental This is part of an experimental multi-provider BYOK surface
+     * and may change or be removed in future SDK or CLI releases.
+     */
+    providers?: readonly NamedProviderConfig[];
+    /**
+     * BYOK model definitions added to the session's selectable model list, each
+     * referencing a `providers[].name`. Each model surfaces under the
+     * provider-qualified selection id `providerName/id`, so BYOK ids never collide
+     * with — and cannot shadow — bare CAPI ids; duplicate selection ids are rejected.
+     *
+     * @experimental This is part of an experimental multi-provider BYOK surface
+     * and may change or be removed in future SDK or CLI releases.
+     */
+    models?: readonly ProviderModelConfig[];
+    /**
+     * Named connection for unqualified BYOK selections; requires github.capi.enabled=false.
+     * Does not select the initial model: use the direct session model option.
+     * Unregistered aliases use inferred metadata and session processing, without
+     * provider-wide model defaults. Omission creates no default and preserves it
+     * on resume; null clears it.
+     */
+    defaultProvider?: string | null;
+    /**
+     * Enables native model citations for supported providers.
+     *
+     * @experimental
+     */
+    enableCitations?: boolean;
+}
+
+/** Provider-neutral host/device policy. GitHub policy self-fetch is configured under github. */
+export interface SessionPolicyOptions {
+    /** Exact model IDs allowed by the host. Omission preserves runtime policy. */
+    allowedModels?: readonly string[];
+    /**
+     * Managed-setting paths this trusted host handles externally or does not
+     * support. Exact dotted paths exclude a setting and its descendants from
+     * fetched, device, and policy-helper policy (for example `"sandbox"` or
+     * `"permissions.disableBypassPermissionsMode"`). MCP allow/deny controls
+     * are `"allowedMcpServers"` and `"deniedMcpServers"`, not an `"mcp"` subtree.
+     * Wildcards and array indices are unsupported. Unknown paths are accepted
+     * for forward compatibility. Host-injected `policy.managedSettings` and policy
+     * availability checks are unaffected.
+     *
+     * Not persisted: re-supply on resume; omission restores full enforcement.
+     * This does not enable self-fetching; use `enableManagedSettings: true`.
+     */
+    excludedManagedSettings?: readonly string[];
+    /**
+     * When true, locked managed model controls are enforced for this session.
+     * Conflicting model changes are rejected, and locked startup values replace
+     * conflicting session options. Overridable managed defaults remain mutable.
+     */
+    enforceManagedModelDefaults?: boolean;
+    /**
+     * Host-injected enterprise managed settings for this session.
+     *
+     * Unlike {@link SessionOptionsBase.github.fetchManagedSettings} — which asks the
+     * runtime to *self-fetch* account/org and device policy — this field lets
+     * the host supply the managed policy directly. The runtime validates it
+     * with the same managed-permission parser it uses for fetched policy and
+     * composes it restrictively with any self-fetched (server) and
+     * device-managed (MDM) layers: `deny`/`ask` rules are unioned, every
+     * declared `allow` list must admit an operation, and bypass-mode
+     * restrictions are composed fail-closed.
+     *
+     * This is startup-only. It is **not** persisted: it must be re-supplied on
+     * {@link CopilotClient.resumeSession | resume}, where it replaces the prior
+     * injected layer (omitting it clears the layer, so warm and cold resume
+     * behave identically). It may be combined with `github.fetchManagedSettings`;
+     * when both are supplied the injected, server, and device restrictions all
+     * apply.
+     *
+     * Requires a Copilot runtime whose RPC schema includes `policy.managedSettings`.
+     * Older runtimes may ignore this additive field, so hosts must not rely on
+     * injected policy until they ship a compatible runtime.
+     */
+    managedSettings?: ManagedSettings;
+}
+
+/** Feature experimentation. Trusted ExP assignment injection remains internal. */
+export interface SessionExperimentOptions {
+    /**
+     * Controls whether the session enables experimental features.
+     * Defaults to `false` in `"empty"` mode; otherwise the runtime decides when unset.
+     */
+    enableExperimentalMode?: boolean;
+    /**
+     * Feature-flag values resolved by the host for this session.
+     * Re-supply them when resuming after a runtime restart.
+     */
+    flags?: Record<string, boolean>;
+    /**
+     * ExP assignment ("flight") data injected by a trusted integrator, in the
+     * same JSON shape the Copilot CLI fetches from the experimentation service
+     * (`CopilotExpAssignmentResponse`). When supplied, the runtime feeds it
+     * into the same feature-flag path as CLI-fetched assignments and stamps it
+     * onto telemetry and the CAPI request header. When absent, the session does
+     * not block on ExP. Intended for out-of-process integrators that fetch ExP
+     * data themselves; malformed payloads are dropped by the runtime
+     * (fail-open). Applies to both session creation and resume.
+     *
+     * @internal
+     */
+    assignments?: CopilotExpAssignmentResponse;
+}
+
+/** Tool definitions, exposure filters, discovery, and tool-specific behavior. Filters are not permission grants. */
+export interface SessionToolOptions {
+    /**
+     * Configuration for handling large tool outputs. When a tool produces
+     * output exceeding the configured size, the output is written to a temp
+     * file and a reference is returned to the model instead of the full
+     * payload.
+     */
+    largeOutput?: LargeToolOutputConfig;
+    /**
+     * Tools exposed to the CLI server. Tools without a handler are declaration-only
+     * and must be resolved by the consumer via pending external tool request RPCs.
+     */
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    definitions?: readonly Tool<any>[];
+    /**
+     * Override for the runtime's built-in tool-search behavior.
+     *
+     * To also override the tool-search tool's implementation, register a
+     * {@link Tool} named `tool_search_tool` with `overridesBuiltInTool: true` in
+     * {@link SessionOptionsBase.tools.definitions}.
+     */
+    search?: ToolSearchConfig;
+    /**
+     * Image generation opt-in. Re-supply after runtime restart.
+     * @experimental This API may change or be removed in a future release.
+     */
+    imageGeneration?: ImageGenerationConfig;
+    /**
+     * List of tool names to allow. When specified, only these tools will be available.
+     *
+     * Supports source-qualified filter patterns (`builtin:*`, `builtin:<name>`,
+     * `mcp:*`, `mcp:<name>`, `custom:*`, `custom:<name>`) as well as the bare
+     * name form (exact match across any source). Build this list with
+     * {@link ToolSet} for type safety and readable intent.
+     *
+     * Composes with {@link excludedTools}: a tool is enabled when it matches
+     * `tools.availableTools` (or `tools.availableTools` is unset) AND it does not match
+     * `tools.excludedTools`. This lets you express "everything matching X except Y".
+     */
+    availableTools?: readonly string[] | ToolSet;
+    /**
+     * List of tool names to disable. Supports the same pattern syntax as
+     * {@link availableTools}.
+     *
+     * Always takes precedence over {@link availableTools}: a tool listed here
+     * is disabled even if it also matches `tools.availableTools`.
+     */
+    excludedTools?: readonly string[] | ToolSet;
+    /**
+     * When true, the `manage_schedule` tool is exposed to the agent.
+     *
+     * Defaults to whatever the runtime exposes (typically gated to staff
+     * users). Under {@link CopilotClientOptions.mode} = `"empty"`, defaults to
+     * `false`; apps can pass `true` here to opt back in.
+     */
+    manageScheduleEnabled?: boolean;
+}
+
+/** Canvas declarations, renderer opt-in, and stable provider identity. */
+export interface SessionCanvasOptions {
+    /**
+     * Canvases contributed by this session participant. The declaring
+     * connection becomes the live provider for `canvas.open|focus|close|reload`
+     * and `canvas.action.invoke` dispatches targeting each canvas's `id` for
+     * the lifetime of the connection. Re-declaring the same id on resume
+     * replaces the prior declaration.
+     */
+    definitions?: readonly Canvas[];
+    /**
+     * Renderer-side opt-in: when true, the runtime surfaces canvas agent tools
+     * (`list_canvas_capabilities`, `open_canvas`, `invoke_canvas_action`) to
+     * the model for this connection. Default off so SDK callers that cannot
+     * display canvases stay clean.
+     */
+    requestRenderer?: boolean;
+    /**
+     * Stable identity for a host/SDK connection that supplies built-in
+     * canvases. When set, the runtime uses `id` verbatim as the agent-facing
+     * canvas extension id, so canvases declared on a control connection survive
+     * reconnect and CLI restart. Honored on session create and resume.
+     */
+    provider?: CanvasProviderIdentity;
+}
+
+/** Extension opt-in, SDK path, and identity; plugin loading is configured separately. */
+export interface SessionExtensionOptions {
+    /**
+     * Extension surface opt-in: when true, the runtime wires extension
+     * management tools and per-extension tool dispatch onto the session for
+     * this connection. Default off so callers that do not expose extensions
+     * stay clean.
+     */
+    enabled?: boolean;
+    /**
+     * Optional override path to a `copilot-sdk/` folder to inject into
+     * extension subprocesses for this session in place of the bundled SDK.
+     * When unset or invalid (missing folder or missing `index.js` /
+     * `extension.js`), the runtime falls back to the bundled SDK without
+     * throwing. Takes precedence over any server-level default.
+     *
+     * Only honored on session create and resume — extensions joining via
+     * `joinSession` cannot override the SDK path, because the extension
+     * subprocess has already been forked by the host with the SDK the host
+     * chose. `JoinSessionOptions` omits this field for that reason.
+     */
+    sdkPath?: string;
+    /**
+     * Stable extension identity for canvas providers on this connection. When
+     * set, the runtime uses `${source}:${name}` as the agent-facing extension
+     * id instead of a reconnect-specific connection id.
+     */
+    identity?: ExtensionInfo;
+}
+
+/** Human input, slash commands, and mode-switch interactions. */
+export interface SessionInteractionOptions {
+    /**
+     * Handler for passwords and other answers that shell commands run by the
+     * agent ask for. When provided, `sudo -A`, `ssh`, and `git` prompts reach
+     * this handler instead of failing for lack of a terminal. Cancel requests
+     * when nobody can answer, for example in autopilot.
+     */
+    onShellAuthenticationRequest?: ShellAuthenticationHandler;
+    /**
+     * Slash commands registered for this session.
+     * When the CLI has a TUI, each command appears as `/name` for the user to invoke.
+     * The handler is called when the user executes the command.
+     */
+    commands?: readonly CommandDefinition[];
+    /**
+     * Handler for user input requests from the agent.
+     * When provided with the default `legacy` {@link AskUserVariant}, enables the
+     * question-and-answer form of the `ask_user` tool.
+     */
+    onUserInputRequest?: UserInputHandler;
+    /**
+     * Selects the model-facing shape of the built-in `ask_user` tool.
+     *
+     * The default is `"legacy"`. To use `"elicitation"`, also provide
+     * {@link onElicitationRequest} so the host can answer structured forms.
+     * The runtime resolves this option when it creates or cold-resumes the session.
+     */
+    askUserVariant?: AskUserVariant;
+    /**
+     * Handler for elicitation requests from the agent.
+     * When provided, the server calls back to this client for form-based UI dialogs.
+     * Also enables the `elicitation` capability on the session.
+     */
+    onElicitationRequest?: ElicitationHandler;
+    /**
+     * Handler for exit-plan-mode requests from the agent.
+     * When provided, enables `exitPlanMode.request` callbacks.
+     */
+    onExitPlanModeRequest?: ExitPlanModeHandler;
+    /**
+     * Handler for auto-mode-switch requests from the agent.
+     * When provided, enables `autoModeSwitch.request` callbacks.
+     */
+    onAutoModeSwitchRequest?: AutoModeSwitchHandler;
+    /**
+     * Opt in to runtime-owned recovery of an eligible active request using Auto.
+     * Requires `interaction.onAutoModeSwitchRequest` and a runtime acknowledgment in
+     * `session.capabilities.ui.autoModeRecovery`; unsupported enrollment rejects
+     * create/resume and detaches the session. Re-supply when resuming.
+     * Consent has no runtime deadline. The handler must not resend or rewind.
+     * @default false
+     */
+    autoModeRecovery?: boolean;
+}
+
+/** Agent definitions, selection, and source filters. */
+export interface SessionAgentOptions {
+    /**
+     * Names of built-in agents to exclude from the session. Excluded built-in
+     * agents are hidden from discovery and cannot be selected or invoked unless
+     * a custom agent with the same name is configured.
+     */
+    excludedBuiltinAgents?: readonly string[];
+    /**
+     * Built-in subagent names to allow, subject to availability and
+     * {@link excludedBuiltinAgents}. An empty array disables all built-in
+     * subagents; custom agents remain available, including same-name agents.
+     * Omission uses defaults on create or cold resume and preserves the current
+     * allowlist on warm resume. Not persisted; re-supply on resume after restart.
+     */
+    includedBuiltinAgents?: readonly string[];
+    /**
+     * When true, custom agents default to local-only execution and are not
+     * dispatched to remote workers.
+     *
+     * Defaults to `false`. Under {@link CopilotClientOptions.mode} = `"empty"`,
+     * defaults to `true`; apps can pass `false` here to opt back in.
+     */
+    localDiscoveryOnly?: boolean;
+    /**
+     * Custom agent configurations for the session.
+     */
+    definitions?: readonly CustomAgentConfig[];
+    /**
+     * Configuration for the default agent (the built-in agent that handles
+     * turns when no custom agent is selected).
+     * Use `tools.excludedTools` to hide specific tools from the default agent while keeping
+     * them available to custom sub-agents.
+     */
+    default?: DefaultAgentConfig;
+    /**
+     * Name of the custom agent to activate when the session starts.
+     * Must match the `name` of one of the agents in `agents.definitions`.
+     * Equivalent to calling `session.rpc.agent.select({ name })` after creation.
+     */
+    selected?: string;
+    /**
+     * Explicit discovery-only agent roots, separate from `agents.definitions` objects.
+     * No general filesystem access is granted. Available without `enableConfigDiscovery`;
+     * source and managed disables still apply.
+     * Relative paths resolve once when supplied against the request's effective
+     * `workingDirectory`, and retained roots do not move when it changes.
+     * Null and omission are equivalent; `[]` clears only the explicit SDK contribution.
+     */
+    directories?: readonly string[];
+}
+
+/** Skill loading, sources, and provider callbacks. Reattach the provider on resume. */
+export interface SessionSkillOptions {
+    /**
+     * Built-in skill names to include in the session. In `mode: "empty"`,
+     * omitting this option excludes all runtime-bundled skills; specifying names
+     * opts those built-ins back in. Skills from other sources remain eligible.
+     */
+    includedBuiltinSkills?: readonly string[];
+    /**
+     * Explicit discovery-only skill roots. No general filesystem access is granted.
+     * Available without `enableConfigDiscovery`; skill and managed disables still apply.
+     * Relative paths resolve once when supplied against the request's effective
+     * `workingDirectory`, and retained roots do not move when it changes.
+     * Null and omission are equivalent; `[]` clears only the explicit SDK contribution.
+     */
+    directories?: readonly string[];
+    /**
+     * Supplies skills from the host's own storage instead of `SKILL.md` files on
+     * disk. Provider skills join the session's skill catalog alongside file-based
+     * skills. See {@link SkillProvider}.
+     *
+     * Supplying a provider enables skills unless `skills.enabled` is set explicitly,
+     * so set `skills.enabled: true` when the client runs in `"empty"` mode. With
+     * `skills.enabled: false` the provider stays bound but receives no calls.
+     *
+     * The provider isn't persisted. Pass it again when resuming the session;
+     * resuming without one removes the provider's skills.
+     *
+     * @experimental Session-scoped skill providers are experimental and may change
+     * or be removed in future SDK or CLI releases.
+     */
+    provider?: SkillProvider;
+    /**
+     * List of skill names to disable.
+     */
+    disabledSkills?: readonly string[];
+    /**
+     * When true, enables skill loading (including builtin skills and discovered
+     * skill directories). When false, no skills are loaded regardless of
+     * `skills.directories` or `enableConfigDiscovery` settings.
+     */
+    enabled?: boolean;
+}
+
+/** Optional GitHub integrations and identity. Supply token or tokenProvider, or neither; never both. */
+export type SessionGitHubOptions = {
+    /**
+     * Provider-scoped options for the built-in Copilot API (CAPI), such as
+     * opting out of the WebSocket Responses transport. See
+     * {@link CapiSessionOptions}.
+     */
+    capi?: CapiSessionOptions;
+    /**
+     * Enables or disables internal session telemetry for this session.
+     * `false` disables it; `true` enables it for eligible GitHub-authenticated sessions,
+     * including custom {@link provider} (BYOK) sessions. Omission preserves a resident
+     * session's choice; otherwise defaults to enabled. Host and account policies still
+     * determine whether telemetry can be uploaded.
+     * This is independent of the OpenTelemetry configuration in {@link CopilotClientOptions.observability.telemetry}.
+     */
+    telemetryEnabled?: boolean;
+    /**
+     * Configuration for the built-in GitHub MCP server.
+     *
+     * `disableFormDeferral` only applies to the built-in GitHub MCP server and
+     * only has an effect when MCP Apps and form-backed GitHub tools are enabled.
+     */
+    mcp?: GitHubMcpToolConfig;
+    /**
+     * GitHub token for per-session authentication.
+     * When provided, the runtime resolves this token into a full GitHub identity
+     * (login, Copilot plan, endpoints) and stores it on the session. This enables
+     * multitenancy — different sessions can have different GitHub identities.
+     *
+     * This is independent of the client-level `github.token` in {@link CopilotClientOptions},
+     * which authenticates the CLI process itself. The session-level token determines
+     * the identity used for content exclusion, model routing, and quota checks.
+     */
+    token?: string;
+    /**
+     * Acquires short-lived GitHub credentials for this session on demand.
+     *
+     * Mutually exclusive with {@link SessionOptionsBase.github.token}. The
+     * callback receives the effective GitHub host, the session ID when known,
+     * and whether this is the initial acquisition or a refresh. Its opaque
+     * registration ID remains internal to the SDK.
+     */
+    tokenProvider?: GitHubTokenProvider;
+    /**
+     * Opt-in: when true, the runtime self-fetches enterprise managed settings
+     * (bypass-permissions policy) at session bootstrap using the session's
+     * `github.token`. Requires {@link SessionOptionsBase.github.token} to be set;
+     * if omitted, the runtime is expected to reject session creation (fail-closed).
+     */
+    fetchManagedSettings?: boolean;
+    /**
+     * Declares that a human drives this session's conversation, enabling
+     * user-message analysis telemetry for user-authored messages. Automated
+     * messages remain excluded. Defaults to false for SDK sessions; ignored
+     * for cloud sessions and when resuming a session that is already active.
+     */
+    interactiveUser?: boolean;
+} & (
+    | {
+          /**
+           * Acquires short-lived GitHub credentials for this session on demand.
+           *
+           * Mutually exclusive with {@link SessionOptionsBase.github.token}. The
+           * callback receives the effective GitHub host, the session ID when known,
+           * and whether this is the initial acquisition or a refresh. Its opaque
+           * registration ID remains internal to the SDK.
+           */
+          tokenProvider?: never;
+      }
+    | {
+          /**
+           * GitHub token for per-session authentication.
+           * When provided, the runtime resolves this token into a full GitHub identity
+           * (login, Copilot plan, endpoints) and stores it on the session. This enables
+           * multitenancy — different sessions can have different GitHub identities.
+           *
+           * This is independent of the client-level `github.token` in {@link CopilotClientOptions},
+           * which authenticates the CLI process itself. The session-level token determines
+           * the identity used for content exclusion, model routing, and quota checks.
+           */
+          token?: never;
+      }
+);
+
+/** Directory access and tracking changes to project files; not session-state storage. */
+export interface SessionFilesystemOptions {
+    /**
+     * Opt in to capturing file changes for session rewind and cumulative session
+     * diff. On create, capture starts with the first turn. On resume, this can
+     * enable tracking only when the session still has a valid baseline; it cannot
+     * reconstruct changes from earlier untracked turns.
+     */
+    trackFileChanges?: boolean;
+    /**
+     * Additional directories the agent may access beyond the working directory.
+     * Relative paths are resolved against the session's working directory.
+     * Re-supply these directories when resuming a session.
+     */
+    additionalDirectories?: readonly string[];
+}
+
+/** Accounting limits and autonomous continuation; autopilot policy does not select a session mode. */
+export interface SessionExecutionOptions {
+    /** Default maximum logical model turns per request. Zero prevents any primary model call. */
+    maxToolTurns?: number;
+    /**
+     * Limits applied to this session's current accounting window.
+     *
+     * @experimental
+     */
+    limits?: SessionLimitsConfig;
+    /**
+     * Autopilot policy. Omitted fields preserve resident values on warm resume;
+     * new sessions default to continuation enabled and at most five continuations.
+     * Does not change the session mode. Re-supply on cold resume.
+     *
+     * @experimental
+     */
+    autopilot?: AutopilotOptions;
+}
+
+/** Instruction sources and discovery; the already-structured systemMessage stays top-level. */
+export interface SessionInstructionOptions {
+    /**
+     * When true, the runtime skips loading custom-instruction sources
+     * (e.g. `.github/copilot-instructions.md`, `AGENTS.md`, `CLAUDE.md`).
+     *
+     * Defaults to `false` (custom instructions are loaded). Under
+     * {@link CopilotClientOptions.mode} = `"empty"`, defaults to `true`; apps
+     * can pass `false` here to opt back in.
+     */
+    skipCustomInstructions?: boolean;
+    /**
+     * Explicit discovery-only instruction roots using the existing SDK instruction formats.
+     * No general filesystem access is granted. Available without `enableConfigDiscovery`;
+     * instruction and managed disables still apply.
+     * Relative paths resolve once when supplied against the request's effective
+     * `workingDirectory`, and retained roots do not move when it changes.
+     * Null and omission are equivalent; `[]` clears only the explicit SDK contribution.
+     */
+    directories?: readonly string[];
+    /**
+     * Organization-level custom instructions to include in the system prompt.
+     * Allows hosts to inject organization-specific guidance without relying on
+     * filesystem-based instruction discovery.
+     */
+    organizationText?: string;
+    /**
+     * When true, enables on-demand discovery of instruction files (AGENTS.md,
+     * .github/copilot-instructions.md, etc.) after successful file views.
+     */
+    onDemandDiscovery?: boolean;
+}
+
+/** Host Git context and commit attribution; independent of GitHub services. */
+export interface SessionGitOptions {
+    /**
+     * When true, the runtime instructs the agent to include a `Co-authored-by`
+     * trailer in commit messages it composes. Subagents inherit this setting.
+     *
+     * Defaults to `true`. Under {@link CopilotClientOptions.mode} = `"empty"`,
+     * defaults to `false`; apps can pass `true` here to opt back in.
+     */
+    coauthorEnabled?: boolean;
+    /**
+     * When true, enables git operations on the host filesystem (branch detection,
+     * file status, commit history). When false, the runtime skips host repository
+     * operations for the session and omits git context from the system prompt.
+     * Shell commands can still use git, and organization policy lookups such
+     * as content exclusion can still identify the repository.
+     */
+    enableHostGitOperations?: boolean;
+}
+
+/** Permission decisions and sandboxing. Omitting onRequest preserves pending-request behavior. */
+export interface SessionPermissionOptions {
+    /**
+     * Optional handler for permission requests from the server.
+     * When omitted, permission requests are surfaced as events and left pending for
+     * the consumer to resolve via the pending permission RPC.
+     */
+    onRequest?: PermissionHandler;
+    /**
+     * Optional non-prompting host-policy callback invoked before the Assisted
+     * Permissions judge for eligible path, read, and custom-tool requests.
+     * Re-supply it on resume. Unsupported and remote runtimes ignore it.
+     *
+     * @experimental
+     */
+    hostPolicyPreCheck?: HostPolicyPreCheckOptions;
+    /**
+     * Sandbox configuration applied before MCP servers or session tools start.
+     * Uses the same direct-host semantics and managed-policy validation as
+     * `session.rpc.options.update({ sandboxConfig })`. A policy conflict fails
+     * create or resume; an identical later update does not restart MCP servers.
+     * Re-supply on cold resume. Requires runtime-version support.
+     */
+    sandbox?: SandboxConfig;
+    /**
+     * Permission mode applied before the session's first turn: before
+     * `createSession` returns, and before a resume continues pending work.
+     * Uses the same checks as `session.rpc.permissions.setMode`; a mode that
+     * managed policy or session capabilities refuse leaves the current mode in
+     * place. `session.permissionModeResult` reports whether it was applied and
+     * the authoritative mode. Omit to keep the default mode on create, or the
+     * restored mode on resume. Not supported for cloud sessions.
+     */
+    mode?: PermissionMode;
+}
+
+/** @experimental */
+export interface HostPolicyPreCheckOptions {
+    /** Host policy revision from 0 through 2^53 - 1. */
+    policyRevision: number;
+    /** Decide without prompting or side effects. */
+    onRequest: (
+        request: HostPolicyPreCheckRequest,
+        options: { signal: AbortSignal }
+    ) => HostPolicyPreCheckResult | Promise<HostPolicyPreCheckResult>;
+}
+
+/** General MCP servers, OAuth, and renderer opt-in; built-in GitHub MCP tuning is under github.mcp. */
+export interface SessionMcpOptions {
+    /**
+     * Optional handler for MCP OAuth requests from MCP servers.
+     * When provided, the SDK can satisfy MCP server OAuth requests with
+     * host-provided token data or cancellation.
+     */
+    onAuthRequest?: McpAuthHandler;
+    /**
+     * Enable MCP Apps (SEP-1865) UI passthrough on this session.
+     *
+     * When `true` **and** the runtime has MCP Apps enabled (via the
+     * `MCP_APPS` feature flag or `COPILOT_MCP_APPS=true` environment
+     * override), the runtime adds the `mcp-apps` capability to the session,
+     * which causes it to advertise the `extensions.io.modelcontextprotocol/ui`
+     * extension to MCP servers (so they expose `_meta.ui.resourceUri` on
+     * tools) and to expose the `session.rpc.mcp.apps.{listTools,callTool,
+     * readResource,setHostContext,getHostContext,diagnose}` JSON-RPC methods.
+     *
+     * If the runtime gate is off, the opt-in is silently dropped server-side
+     * (the runtime logs a warning); the session is created normally but the
+     * MCP Apps surface is unavailable. Inspect the runtime's
+     * `capabilities.ui.mcpApps` on the create/resume response to detect this.
+     *
+     * SDK consumers MUST set this to `true` only when they have an iframe
+     * renderer that can display `ui://` MCP App bundles. Setting it without a
+     * renderer will cause MCP servers to register UI-enabled tool variants
+     * the consumer cannot display.
+     *
+     * @experimental This option is part of an experimental wire-protocol surface
+     * (SEP-1865) and may change or be removed in a future release.
+     *
+     * @default false
+     */
+    enableApps?: boolean;
+    /**
+     * Controls how MCP OAuth tokens are stored for this session.
+     * - `"persistent"` — tokens are stored in the OS keychain (shared across sessions)
+     * - `"in-memory"` — tokens are stored in memory and discarded when the session ends
+     *
+     * @default "in-memory"
+     */
+    oauthTokenStorage?: "persistent" | "in-memory";
+    /**
+     * OAuth Client ID Metadata Document URL identifying the host for MCP authorization.
+     * When unset, no host identity is supplied.
+     */
+    authClientIdMetadataUrl?: string;
+    /**
+     * MCP server configurations for the session.
+     * Keys are server names, values are server configurations.
+     */
+    servers?: Record<string, MCPServerConfig>;
+    /**
+     * Exact MCP server names to disable for this session. Disabled servers are not
+     * started or authenticated when creating or cold-resuming a session. Supplying
+     * this on a resident resume cannot stop servers that are already running.
+     */
+    disabledServers?: readonly string[];
+}
+
+/** Callback hooks and file-hook sources remain distinct; repository enablement does not gate explicit roots. */
+export interface SessionHookOptions {
+    /**
+     * Hook handlers for intercepting session lifecycle events.
+     * When provided, enables hooks callback allowing custom logic at various points.
+     */
+    handlers?: SessionHooks;
+    /**
+     * Explicit discovery-only file-hook roots, separate from callback `hooks`.
+     * No general filesystem access is granted. Available without `enableConfigDiscovery`
+     * or `hooks.enableRepositoryHooks` (which controls repository-origin hooks only);
+     * hook and managed disables still apply.
+     * Relative paths resolve once when supplied against the request's effective
+     * `workingDirectory`, and retained roots do not move when it changes.
+     * Null and omission are equivalent; `[]` clears only the explicit SDK contribution.
+     */
+    directories?: readonly string[];
+    /**
+     * When true, enables repository-origin file hooks from `.github/hooks/` and
+     * trusted repository-configured roots. Does not control explicit `hooks.directories`
+     * or the `hooks` callback parameter.
+     */
+    enableRepositoryHooks?: boolean;
+    /**
+     * When false, stops user hooks (`$COPILOT_HOME/hooks/*.json` and `hooks` in
+     * `$COPILOT_HOME/settings.json`) and plugin hooks, including their startup prompts
+     * and hooks in discovered user and plugin custom agents. Managed-policy hooks,
+     * `hooks.handlers`, `hooks.directories`, and repository hooks keep running.
+     * Defaults to true. Can be changed on a live session through `session.rpc.options.update`;
+     * re-enabling reloads them without replaying `sessionStart` hooks or startup prompts.
+     */
+    enableHostHooks?: boolean;
+}
+
+/** Event delivery and streaming. Register onEvent before issuing create/resume. */
+export interface SessionEventOptions {
+    /**
+     * Enable streaming of assistant message and reasoning chunks.
+     * When true, ephemeral assistant.message_delta and assistant.reasoning_delta
+     * events are sent as the response is generated. Clients should accumulate
+     * deltaContent values to build the full response.
+     * @default false
+     */
+    streaming?: boolean;
+    /**
+     * Include sub-agent streaming events in the event stream. When true, streaming
+     * delta events from sub-agents (e.g., `assistant.message_delta`,
+     * `assistant.reasoning_delta`, `assistant.streaming_delta` with `agentId` set)
+     * are forwarded to this connection. When false, only non-streaming sub-agent
+     * events and `subagent.*` lifecycle events are forwarded; streaming deltas from
+     * sub-agents are suppressed.
+     * @default true
+     */
+    includeSubAgentStreamingEvents?: boolean;
+    /**
+     * Optional event handler that is registered on the session before the
+     * session.create RPC is issued. This guarantees that early events emitted
+     * by the CLI during session creation (e.g. session.start) are delivered to
+     * the handler.
+     *
+     * Equivalent to calling `session.on(handler)` immediately after creation,
+     * but executes earlier in the lifecycle so no events are missed.
+     */
+    onEvent?: SessionEventHandler;
+}
+
+/** Explicit plugin directories for this session; plugin assets are not limited to extensions. */
+export interface SessionPluginOptions {
+    /**
+     * Local filesystem paths to Open Plugins-format directories
+     * (https://open-plugins.com/) to load for this session.
+     *
+     * Relative paths resolve against `workingDirectory` (or the runtime cwd if
+     * unset); absolute paths are recommended. Invalid entries are logged and
+     * skipped.
+     *
+     * Treated as an explicit opt-in: plugin agents and rules load even when
+     * {@link SessionOptionsBase.enableConfigDiscovery} is false. Loaded assets
+     * slot between project (cwd) sources and personal/home sources in the
+     * session-wide precedence order.
+     */
+    directories?: readonly string[];
+}
+
+/** Context retention, retrieval, and session-state storage. Group membership does not imply persistence. */
+export interface SessionStateOptions {
+    /**
+     * Infinite session configuration for persistent workspaces and automatic compaction.
+     * When enabled (default), sessions automatically manage context limits and persist state.
+     * Set to `{ enabled: false }` to disable.
+     */
+    infiniteSessions?: InfiniteSessionConfig;
+    /**
+     * Memory configuration for the session. When omitted, the runtime default applies.
+     */
+    memory?: MemoryConfiguration;
+    /**
+     * When true, skips embedding-based retrieval for this session.
+     * Use in multitenant deployments to prevent cross-session information leakage
+     * through the shared embedding cache.
+     */
+    skipEmbeddingRetrieval?: boolean;
+    /**
+     * Controls how the embedding cache is stored for this session.
+     * - `"persistent"`: Embeddings are cached on disk and shared across sessions/restarts.
+     * - `"in-memory"`: Embeddings are cached in memory only and discarded when the session ends.
+     */
+    embeddingCacheStorage?: "persistent" | "in-memory";
+    /**
+     * When true, enables the cross-session store for search and retrieval
+     * across sessions. When false, session content is not written to or
+     * read from the shared session store.
+     */
+    enableCrossSessionStore?: boolean;
+    /**
+     * Supplies a handler for session filesystem operations. This takes effect
+     * only if {@link CopilotClientOptions.sessionFs} is configured.
+     */
+    createSessionFsProvider?: (session: CopilotSession) => SessionFsProvider;
+}
+
+/** Create-only directory trust alongside shared filesystem options. */
+export interface CreateSessionFilesystemOptions extends SessionFilesystemOptions {
+    /**
+     * Grants trust to the canonical working directory during session creation.
+     * "session" applies only to this session; "user" persists the grant for later
+     * sessions. Omit to leave directory trust unchanged. Not available on resume.
+     */
+    trustWorkingDirectory?: WorkingDirectoryTrust;
+}
+
+/** Create-only instruction-cache refresh. */
+export interface CreateSessionInstructionOptions extends SessionInstructionOptions {
+    /**
+     * Invalidates the process-wide custom-instruction discovery cache before
+     * creating this session. Use when instruction files changed in the same runtime.
+     * Other sessions in this runtime may observe updated instructions on later turns
+     * or discovery. This does not watch files or enable disabled instruction loading.
+     * @default false
+     */
+    refreshCustomInstructions?: boolean;
+}
+
+/** Rehydration of previously open canvases. */
+export interface ResumeSessionCanvasOptions extends SessionCanvasOptions {
+    /**
+     * Snapshot of canvases that were already open when the session was suspended.
+     * When provided on resume, the runtime can rehydrate canvas state so consumers
+     * do not need to re-open canvases that were active before the previous shutdown.
+     */
+    open?: readonly OpenCanvasInstance[];
 }

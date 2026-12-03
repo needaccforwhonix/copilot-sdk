@@ -7,6 +7,70 @@ See [GitHub Releases](https://github.com/github/copilot-sdk/releases) for the fu
 
 ## [Unreleased]
 
+### Feature: workflow arguments on workflow permission requests
+
+Workflow `run` permission requests and prompt requests carry an optional `args` with the validated arguments the agent supplied to the run, so a host or reviewer can see what the run will do when its behavior depends on them. `args` is omitted when the run was called without arguments. In Python the new field is keyword-only, so existing positional constructor arguments do not shift.
+
+**Rust source break:** `PermissionRequestWorkflow` and `PermissionPromptRequestWorkflow` gain `args`. Exhaustive struct literals must add `args: None` or use `..Default::default()`, and destructuring patterns must add `..`.
+
+**Go source break:** `rpc.PermissionRequestWorkflow` and `rpc.PermissionPromptRequestWorkflow` gain `Args`. Positional literals must switch to keyed literals or add the new field.
+
+### Feature: read-only hint on shell permission requests
+
+In `manual` mode, a shell command the runtime would have run without asking, because the only work still needing approval is read-only, now reaches the permission handler instead of running unasked. The shell permission request and the `commands` prompt request carry `readOnly: true` so the host can apply its own policy, for example approving without a prompt. The full command can still run already-approved commands with side effects. A host that approves shell requests (`kind === "shell"`) marked `readOnly: true` keeps the previous behavior. MCP requests carry their own tool-supplied `readOnly` annotation, so approving every request with `readOnly` set would also approve MCP calls that previously required permission.
+
+**Rust source break:** `PermissionRequestShell` and `PermissionPromptRequestCommands` gain `read_only`. Exhaustive struct literals must add `read_only: None` or use `..Default::default()`, and destructuring patterns must add `..`.
+
+**Go source break:** `rpc.PermissionRequestShell` and `rpc.PermissionPromptRequestCommands` gain `ReadOnly`. Positional literals must switch to keyed literals or add the new field.
+
+### Feature: explicit external tool exposure
+
+External tool definitions accept an optional `exposure` mode. Set it to `explicit` to hide the tool from the root agent and wildcard custom agents while allowing custom agents that name it.
+
+**Rust source break:** `ProtocolExternalToolDefinition` gains `exposure`. Exhaustive struct literals must add `exposure: None` or use `..Default::default()`.
+
+**Go source break:** `copilot.Tool` and `rpc.ProtocolExternalToolDefinition` gain `Exposure`. Positional literals must switch to keyed literals or add the new field.
+
+### Feature: conditional built-in tool overrides
+
+External tool definitions accept an optional `onlyOverridesBuiltInTool` flag. When a same-named built-in is enabled for the session and the executing model, the tool replaces it, as with `overridesBuiltInTool`; otherwise the tool is ignored instead of being registered as an ordinary tool. Hosts that don't know which model will run can register replacements for model-specific built-ins, such as `apply_patch` and `edit`, side by side.
+
+**Source break:** `ProtocolExternalToolDefinition` gains a field, as does Go's `copilot.Tool`. Go positional literals of either type, exhaustive Rust struct literals of the experimental `ProtocolExternalToolDefinition`, and direct Java canonical constructor calls must account for it; keyed Go literals, Rust literals using `..Default::default()`, and Java `ProtocolExternalToolDefinition.builder()` callers are unaffected. Python appends the new field after the existing positional parameters.
+
+### Feature: skill catalog diagnostics in session events
+
+The `session.skills_loaded` event includes optional `errors` and `warnings` arrays. Older runtimes can omit these fields.
+
+**Rust source break:** `SessionSkillsLoadedData` gains `errors` and `warnings` fields. Change patterns from `SessionSkillsLoadedData { skills }` to `SessionSkillsLoadedData { skills, .. }`. Add `errors: None` and `warnings: None` to exhaustive struct literals, or use `SessionSkillsLoadedData { skills, ..Default::default() }`.
+
+**Go source break:** `rpc.SessionSkillsLoadedData` gains `Errors` and `Warnings` fields. Change positional literals from `rpc.SessionSkillsLoadedData{skills}` to keyed literals such as `rpc.SessionSkillsLoadedData{Skills: skills}`. Existing keyed literals need no change.
+
+**Java source break:** `SessionSkillsLoadedEventData` gains `warnings` and `errors` components. Java 21+ record patterns must include all three components (replace `SessionSkillsLoadedEventData(var skills)` with `SessionSkillsLoadedEventData(var skills, var warnings, var errors)`), and direct positional constructor callers must switch to `SessionSkillsLoadedEventData.builder()` or the current canonical constructor.
+
+### Bugfix: Java session event handlers no longer block the connection reader
+
+Java session event handlers now run on the client's executor rather than the connection reader. Events remain ordered and serialized within each session, but handlers for different sessions on the same client can run concurrently. Synchronize shared callback state when needed.
+
+Completion of an ordinary RPC no longer guarantees that handlers have observed events received before its response. Wait for the relevant handler explicitly when event delivery matters. A handler can wait for an RPC response, but must not wait for a later event from its own session, including the event that completes `sendAndWait`.
+
+### Feature: idempotent external tools
+
+External tool definitions accept an optional `idempotent` hint. Set it when repeating a call with the same arguments has no further effect, so the runtime can safely re-run a programmatic tool call whose outcome was lost to a crash. It does not affect permission checks.
+
+**Source break:** `ProtocolExternalToolDefinition` gains a field, as does Go's `copilot.Tool`. Go positional literals of either type and exhaustive Rust struct literals of the experimental `ProtocolExternalToolDefinition` must add it; keyed Go literals and Rust literals using `..Default::default()` are unaffected.
+
+### Fix: compatible Go permission forwarding
+
+Go hosts can combine lossless permission requests with runtime-owned MCP refresh.
+Use `CreateSessionWithPermissionEnvelopeAndMCPAuthRuntimeRefresh` or `ResumeSessionWithPermissionEnvelopeAndMCPAuthRuntimeRefresh`.
+Each nil callback retains the corresponding config handlers.
+
+Go permission variants retain their original field layout and comparability.
+Use `CreateSessionWithPermissionEnvelope` or `ResumeSessionWithPermissionEnvelope` to retain unknown JSON during managed review.
+Pass its envelope to `ManagedReviewRequired`; typed edits preserve untouched nested fields, nulls, and numeric precision.
+Use `Replace` for an explicit complete replacement.
+Plain typed values and legacy callbacks keep their original encoding.
+
 ### Feature: structured Policy Helper failures and scoped recheck
 
 Managed-settings snapshots across all six SDKs expose bounded Policy Helper failures: messages, remediation, details, help links, and diagnostics. Only applicable `session.create`/`session.resume` errors attach the DTO to `error.data.policyHelperFailure`, preserving primary code/message. Activation callers read `managedSettings.resolve(...).resolved.policyHelperFailure`.
@@ -34,6 +98,12 @@ if snapshot
         .await?;
 }
 ```
+
+### Fix: managed-policy refusal reason for permission mode
+
+When a managed policy refuses `/yolo` or `/allow-all`, the permission-mode result now carries `reason: "managed_policy"`, so hosts can show the real cause instead of a generic message. The field is optional and absent when the cause is unknown or the mode change succeeded.
+
+**Source break:** `PermissionsSetModeResult` and `SessionPermissionsSetModeResult` gain a field. Exhaustive Rust struct literals must add `reason: None` or use `..Default::default()`, and Rust destructuring patterns must add `..`. Go positional literals must add the field; keyed Go literals are unaffected. Java records are built with the builder and need no change.
 
 ## [v1.0.14](https://github.com/github/copilot-sdk/releases/tag/v1.0.14) (2026-09-16)
 

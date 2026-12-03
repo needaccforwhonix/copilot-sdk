@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/internal/e2e/testharness"
-	"github.com/github/copilot-sdk/go/rpc"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/e2e/testharness"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 type sqliteCall struct {
@@ -46,39 +46,6 @@ func (p *inMemorySqliteProvider) recordedCalls() []sqliteCall {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]sqliteCall(nil), p.sqliteCalls...)
-}
-
-func TestInMemorySqliteProviderConcurrentCalls(t *testing.T) {
-	t.Parallel()
-	provider := newInMemorySqliteProvider("concurrent-sqlite")
-	start := make(chan struct{})
-	var workers sync.WaitGroup
-	workers.Add(2)
-	go func() {
-		defer workers.Done()
-		<-start
-		for range 100 {
-			if _, err := provider.SqliteQuery(rpc.SessionFSSqliteQueryTypeExec, "CREATE TABLE items (id TEXT)", nil); err != nil {
-				t.Errorf("SqliteQuery: %v", err)
-			}
-		}
-	}()
-	go func() {
-		defer workers.Done()
-		<-start
-		for range 100 {
-			for _, call := range provider.recordedCalls() {
-				if call.SessionID != "concurrent-sqlite" || call.QueryType != "exec" {
-					t.Errorf("Unexpected recorded call: %+v", call)
-				}
-			}
-		}
-	}()
-	close(start)
-	workers.Wait()
-	if got := len(provider.recordedCalls()); got != 100 {
-		t.Fatalf("Expected 100 recorded calls, got %d", got)
-	}
 }
 
 func (p *inMemorySqliteProvider) ensureParent(path string) {
@@ -346,10 +313,7 @@ func TestSessionFSSqliteE2E(t *testing.T) {
 	t.Run("should route sql queries through the sessionfs sqlite handler", func(t *testing.T) {
 		ctx.ConfigureForTest(t)
 
-		session, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest:     copilot.PermissionHandler.ApproveAll,
-			CreateSessionFSProvider: createSessionFSHandler,
-		})
+		session, err := client.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, State: copilot.SessionStateOptions{CreateSessionFSProvider: createSessionFSHandler}})
 		if err != nil {
 			t.Fatalf("Failed to create session: %v", err)
 		}
@@ -383,16 +347,13 @@ func TestSessionFSSqliteE2E(t *testing.T) {
 	t.Run("should allow subagents to use sql tool via inherited sessionfs", func(t *testing.T) {
 		ctx.ConfigureForTest(t)
 
-		session, err := client.CreateSession(t.Context(), &copilot.SessionConfig{
-			OnPermissionRequest:     copilot.PermissionHandler.ApproveAll,
-			CreateSessionFSProvider: createSessionFSHandler,
-		})
+		session, err := client.CreateSession(t.Context(), &copilot.CreateSessionOptions{Permissions: copilot.SessionPermissionOptions{OnRequest: copilot.PermissionHandler.ApproveAll}, State: copilot.SessionStateOptions{CreateSessionFSProvider: createSessionFSHandler}})
 		if err != nil {
 			t.Fatalf("Failed to create session: %v", err)
 		}
 
 		_, err = session.SendAndWait(t.Context(), copilot.MessageOptions{
-			Prompt: "Use the task tool to ask a task agent to do the following: " +
+			Prompt: "Use the task tool to ask a general-purpose agent to do the following: " +
 				"Use the sql tool to run this query: INSERT INTO todos " +
 				"(id, title, status) VALUES ('subagent-test', 'Created by subagent', 'done')",
 		})

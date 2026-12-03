@@ -12,18 +12,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::FutureExt;
-use github_copilot_sdk::handler::{
+use copilot_sdk::handler::{
     McpAuthHandler, McpAuthRequest, McpAuthResult, PermissionHandler, PermissionResult,
 };
-use github_copilot_sdk::session::PreparedSession;
-use github_copilot_sdk::session_events::PolicyHelperFailure;
-use github_copilot_sdk::subscription::{EventSubscription, RecvErrorKind};
-use github_copilot_sdk::types::{
-    CloudSessionOptions, CloudSessionRepository, MessageOptions, PermissionRequestData, RequestId,
-    ResumeSessionConfig, SessionConfig, SessionId,
+use copilot_sdk::session::PreparedSession;
+use copilot_sdk::session_events::PolicyHelperFailure;
+use copilot_sdk::subscription::{EventSubscription, RecvErrorKind};
+use copilot_sdk::types::{
+    CloudSessionOptions, CloudSessionRepository, CreateSessionOptions, MessageOptions,
+    PermissionRequestData, RequestId, ResumeSessionOptions, SessionId,
 };
-use github_copilot_sdk::{Client, ErrorKind, SessionErrorKind};
+use copilot_sdk::{Client, ErrorKind, SessionErrorKind};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, duplex};
 use tokio::time::timeout;
@@ -78,6 +78,35 @@ struct FakeServer {
 }
 
 impl FakeServer {
+    #[cfg(feature = "local-runtime")]
+    async fn send_admission_callback(&mut self, id: u64, send: &Value, session_id: &str) -> Value {
+        write_framed(
+            &mut self.write,
+            &serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "embedder.sendAdmission",
+                "params": {
+                    "sessionId": session_id,
+                    "admissionId": send["params"]["sendAdmissionId"],
+                },
+            }))
+            .unwrap(),
+        )
+        .await;
+        timeout(TIMEOUT, async {
+            loop {
+                let reply = read_framed(&mut self.read).await;
+                if reply["id"] == id {
+                    return reply;
+                }
+                assert_eq!(reply["method"], "$/cancelRequest", "{reply}");
+            }
+        })
+        .await
+        .unwrap()
+    }
+
     async fn read_request(&mut self) -> Value {
         timeout(TIMEOUT, async {
             loop {
@@ -228,7 +257,13 @@ impl McpAuthHandler for CancelMcpAuthHandler {
 fn make_client() -> (Client, FakeServer) {
     let (client_write, server_read) = duplex(1 << 20);
     let (server_write, client_read) = duplex(1 << 20);
-    let client = Client::from_streams(client_read, client_write, std::env::temp_dir()).unwrap();
+    let client = Client::from_streams(
+        copilot_sdk::ClientMode::CodingAgent,
+        client_read,
+        client_write,
+        std::env::temp_dir(),
+    )
+    .unwrap();
     (
         client,
         FakeServer {
@@ -236,6 +271,166 @@ fn make_client() -> (Client, FakeServer) {
             write: server_write,
         },
     )
+}
+
+#[cfg(feature = "local-runtime")]
+#[tokio::test]
+async fn cli_send_admission_is_invocation_session_and_owner_bound_before_completion() {
+    let (client, mut server) = make_client();
+    let (first_admitted, mut first_receipt) = tokio::sync::oneshot::channel();
+    let first = tokio::spawn({
+        let client = client.clone();
+        async move {
+            copilot_sdk::cli_host::send_with_admission(
+                &client,
+                &SessionId::new("admission-session"),
+                json!({"prompt": "first", "wait": true}),
+                move || async move {
+                    first_admitted.send(()).unwrap();
+                    Ok(())
+                },
+            )
+            .await
+        }
+    });
+    let first_request = server.read_request().await;
+    let (second_admitted, second_receipt) = tokio::sync::oneshot::channel();
+    let second = tokio::spawn({
+        let client = client.clone();
+        async move {
+            copilot_sdk::cli_host::send_with_admission(
+                &client,
+                &SessionId::new("admission-session"),
+                json!({"prompt": "second", "wait": true}),
+                move || async move {
+                    second_admitted.send(()).unwrap();
+                    Ok(())
+                },
+            )
+            .await
+        }
+    });
+    let second_request = server.read_request().await;
+    assert_eq!(first_request["params"]["wait"], true);
+    assert_ne!(
+        first_request["params"]["sendAdmissionId"],
+        second_request["params"]["sendAdmissionId"]
+    );
+    let wrong_session = server
+        .send_admission_callback(9000, &first_request, "other-session")
+        .await;
+    assert_eq!(wrong_session["error"]["code"], -32603);
+    assert_eq!(
+        wrong_session["error"]["message"],
+        "RPC error -32602: Unknown or mismatched send admission callback"
+    );
+    let (_other_client, mut other_server) = make_client();
+    let wrong_owner = other_server
+        .send_admission_callback(9001, &first_request, "admission-session")
+        .await;
+    assert_eq!(wrong_owner["error"]["code"], -32603);
+    assert_eq!(
+        wrong_owner["error"]["message"],
+        wrong_session["error"]["message"]
+    );
+    let accepted = server
+        .send_admission_callback(9002, &second_request, "admission-session")
+        .await;
+    assert_eq!(accepted["result"], Value::Null);
+    assert!(accepted.get("error").is_none(), "{accepted}");
+    timeout(TIMEOUT, second_receipt).await.unwrap().unwrap();
+    assert!(matches!(
+        first_receipt.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(!first.is_finished());
+    assert!(
+        !second.is_finished(),
+        "admission cannot complete a wait:true send"
+    );
+    server
+        .respond(&second_request, json!({"messageId": "second-message"}))
+        .await;
+    assert_eq!(
+        timeout(TIMEOUT, second).await.unwrap().unwrap().unwrap(),
+        json!({"messageId": "second-message"})
+    );
+    let duplicate = server
+        .send_admission_callback(9003, &second_request, "admission-session")
+        .await;
+    assert_eq!(duplicate["error"]["code"], -32603);
+    assert_eq!(
+        duplicate["error"]["message"],
+        wrong_session["error"]["message"]
+    );
+    let accepted = server
+        .send_admission_callback(9004, &first_request, "admission-session")
+        .await;
+    assert_eq!(accepted["result"], Value::Null);
+    assert!(accepted.get("error").is_none(), "{accepted}");
+    timeout(TIMEOUT, first_receipt).await.unwrap().unwrap();
+    server
+        .respond(&first_request, json!({"messageId": "first-message"}))
+        .await;
+    assert_eq!(
+        timeout(TIMEOUT, first).await.unwrap().unwrap().unwrap(),
+        json!({"messageId": "first-message"})
+    );
+}
+
+#[cfg(feature = "local-runtime")]
+#[tokio::test]
+async fn cli_send_admission_releases_callbacks_on_cancel_failure_and_owner_stop() {
+    for outcome in ["cancel", "failure", "owner_stop"] {
+        let (client, mut server) = make_client();
+        let (admitted, receipt) = tokio::sync::oneshot::channel();
+        let sending = tokio::spawn({
+            let client = client.clone();
+            async move {
+                copilot_sdk::cli_host::send_with_admission(
+                    &client,
+                    &SessionId::new("cancelled-admission"),
+                    json!({"prompt": "cancel this send", "wait": true}),
+                    move || async move {
+                        admitted.send(()).unwrap();
+                        Ok(())
+                    },
+                )
+                .await
+            }
+        });
+        let request = server.read_request().await;
+        if outcome == "cancel" {
+            sending.abort();
+            assert!(
+                timeout(TIMEOUT, sending)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+        } else {
+            if outcome == "failure" {
+                server
+                    .respond_error(&request, -32602, "Rejected before admission")
+                    .await;
+            } else {
+                client.force_stop();
+            }
+            assert!(timeout(TIMEOUT, sending).await.unwrap().unwrap().is_err());
+        }
+        assert!(timeout(TIMEOUT, receipt).await.unwrap().is_err());
+        if outcome != "owner_stop" {
+            let stale = server
+                .send_admission_callback(9100, &request, "cancelled-admission")
+                .await;
+            assert_eq!(stale["error"]["code"], -32603, "{outcome}: {stale}");
+            assert_eq!(
+                stale["error"]["message"],
+                "RPC error -32602: Unknown or mismatched send admission callback"
+            );
+        }
+    }
 }
 
 fn cloud_options() -> CloudSessionOptions {
@@ -377,7 +572,7 @@ async fn expect_event_id(events: &mut EventSubscription, id: &str) {
 }
 
 /// Unwrap the error arm of a result whose `Ok` type is not `Debug`.
-fn expect_error<T>(result: Result<T, github_copilot_sdk::Error>) -> github_copilot_sdk::Error {
+fn expect_error<T>(result: Result<T, copilot_sdk::Error>) -> copilot_sdk::Error {
     match result {
         Ok(_) => panic!("expected an error"),
         Err(error) => error,
@@ -445,9 +640,9 @@ async fn prepared_create_delivers_pre_response_burst_to_concurrent_drain() {
 
     let prepared = client
         .prepare_session(
-            SessionConfig::default()
+            CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
-                .with_event_buffer_capacity(2048),
+                .with_events(|group| group.with_buffer_capacity(2048)),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -478,9 +673,9 @@ async fn prepared_create_retains_burst_for_deferred_consumer() {
 
     let prepared = client
         .prepare_session(
-            SessionConfig::default()
+            CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
-                .with_event_buffer_capacity(2048),
+                .with_events(|group| group.with_buffer_capacity(2048)),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -498,6 +693,116 @@ async fn prepared_create_retains_burst_for_deferred_consumer() {
     drop(session);
 }
 
+#[cfg(feature = "local-runtime")]
+#[tokio::test]
+async fn cli_prepared_create_preserves_cli_policy_and_sdk_callback_delivery() {
+    let (client, mut server) = make_client();
+    let session_id = SessionId::new("prepared-cli-create");
+    let published = Arc::new(tokio::sync::Notify::new());
+    let options = serde_json::from_value(json!({
+        "sessionId": session_id,
+        "clientKind": "cli",
+        "workingDirectory": "/workspace/cli-create",
+        "remoteSteerable": true,
+        "interaction": {"runningInInteractiveMode": true},
+        "git": {"coauthorEnabled": false},
+        "state": {"trajectoryFile": "/workspace/cli-create/trajectory.json"},
+    }))
+    .unwrap();
+    let prepared = copilot_sdk::cli_host::prepare_session(
+        &client,
+        options,
+        CreateSessionOptions::default()
+            .with_git(|group| group.with_coauthor_enabled(true))
+            .with_events(|group| group.with_buffer_capacity(2048))
+            .with_permissions(|group| {
+                group.with_on_request(Arc::new(PublicationFence(published.clone())))
+            }),
+    )
+    .unwrap();
+    let mut events = prepared.subscribe();
+    let start = tokio::spawn(prepared.start());
+
+    let request = server.read_request().await;
+    assert_eq!(request["method"], "session.create");
+    assert_eq!(request["params"]["sessionId"], session_id.as_str());
+    assert_eq!(request["params"]["clientKind"], "cli");
+    assert_eq!(
+        request["params"]["workingDirectory"],
+        "/workspace/cli-create"
+    );
+    assert_eq!(request["params"]["remoteSteerable"], true);
+    assert_eq!(
+        request["params"]["interaction"]["runningInInteractiveMode"],
+        true
+    );
+    assert_eq!(request["params"]["git"]["coauthorEnabled"], false);
+    assert_eq!(
+        request["params"]["state"]["trajectoryFile"],
+        "/workspace/cli-create/trajectory.json"
+    );
+    assert_eq!(request["params"]["permissions"]["request"], true);
+    server.send_startup_burst(session_id.as_str()).await;
+    server
+        .await_publication(session_id.as_str(), &published)
+        .await;
+    server
+        .respond(&request, create_result(session_id.as_str()))
+        .await;
+    let update = server.read_request().await;
+    assert_eq!(update["method"], "session.options.update");
+    assert_eq!(update["params"]["git"]["coauthorEnabled"], false);
+    server.respond(&update, json!({"success": true})).await;
+
+    let session = timeout(TIMEOUT, start).await.unwrap().unwrap().unwrap();
+    expect_startup_burst(&mut events).await;
+    drop(session);
+}
+
+#[cfg(feature = "local-runtime")]
+#[tokio::test]
+async fn cli_prepared_resume_preserves_cli_policy_and_early_events() {
+    let (client, mut server) = make_client();
+    let session_id = SessionId::new("prepared-cli-resume");
+    let prepared = copilot_sdk::cli_host::prepare_resume_session(
+        &client,
+        serde_json::from_value(json!({
+            "sessionId": session_id,
+            "remoteSteerable": false,
+            "workingDirectory": "/workspace/cli-resume",
+            "git": {"coauthorEnabled": true},
+        }))
+        .unwrap(),
+        ResumeSessionOptions::new(session_id.clone())
+            .with_git(|group| group.with_coauthor_enabled(false))
+            .with_events(|group| group.with_buffer_capacity(2048)),
+    )
+    .unwrap();
+    let mut events = prepared.subscribe();
+    let start = tokio::spawn(prepared.start());
+    let request = server.read_request().await;
+    assert_eq!(request["method"], "session.resume");
+    assert_eq!(request["params"]["remoteSteerable"], false);
+    assert_eq!(
+        request["params"]["workingDirectory"],
+        "/workspace/cli-resume"
+    );
+    assert_eq!(request["params"]["git"]["coauthorEnabled"], true);
+    server.send_startup_burst(session_id.as_str()).await;
+    server
+        .respond(&request, json!({ "sessionId": session_id.as_str() }))
+        .await;
+    server.answer_skills_reload().await;
+    let update = server.read_request().await;
+    assert_eq!(update["method"], "session.options.update");
+    assert_eq!(update["params"]["git"]["coauthorEnabled"], true);
+    server.respond(&update, json!({"success": true})).await;
+
+    let session = timeout(TIMEOUT, start).await.unwrap().unwrap().unwrap();
+    expect_startup_burst(&mut events).await;
+    drop(session);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Loss-free startup events on resume
 // ---------------------------------------------------------------------------
@@ -509,9 +814,9 @@ async fn prepared_resume_delivers_pre_response_burst() {
 
     let prepared = client
         .prepare_resume_session(
-            ResumeSessionConfig::new(session_id.clone())
+            ResumeSessionOptions::new(session_id.clone())
                 .with_continue_pending_work(true)
-                .with_event_buffer_capacity(2048),
+                .with_events(|group| group.with_buffer_capacity(2048)),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -554,10 +859,12 @@ async fn undersized_buffer_reports_lag_and_keeps_live_tail() {
 
     let prepared = client
         .prepare_session(
-            SessionConfig::default()
+            CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
-                .with_event_buffer_capacity(8)
-                .with_permission_handler(Arc::new(PublicationFence(published.clone()))),
+                .with_events(|group| group.with_buffer_capacity(8))
+                .with_permissions(|group| {
+                    group.with_on_request(Arc::new(PublicationFence(published.clone())))
+                }),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -614,7 +921,7 @@ async fn prepare_is_inert_until_start_is_polled() {
         .metrics()
         .num_alive_tasks();
     let prepared = client
-        .prepare_session(SessionConfig::default().with_session_id(session_id.clone()))
+        .prepare_session(CreateSessionOptions::default().with_session_id(session_id.clone()))
         .unwrap();
     let _events = prepared.subscribe();
 
@@ -650,7 +957,7 @@ async fn dropping_unstarted_prepared_session_leaves_no_state() {
     let session_id = SessionId::new("prepared-dropped");
 
     let prepared = client
-        .prepare_session(SessionConfig::default().with_session_id(session_id.clone()))
+        .prepare_session(CreateSessionOptions::default().with_session_id(session_id.clone()))
         .unwrap();
     let mut events = prepared.subscribe();
     drop(prepared);
@@ -677,7 +984,7 @@ async fn cancelled_prepared_create_cleans_up_and_allows_retry() {
     let session_id = SessionId::new("prepared-create-cancel");
 
     let prepared = client
-        .prepare_session(SessionConfig::default().with_session_id(session_id.clone()))
+        .prepare_session(CreateSessionOptions::default().with_session_id(session_id.clone()))
         .unwrap();
     let mut events = prepared.subscribe();
     let start = tokio::spawn(prepared.start());
@@ -694,7 +1001,7 @@ async fn cancelled_prepared_create_cleans_up_and_allows_retry() {
     // A retry with the same session ID succeeds.
     let retry = tokio::spawn(
         client
-            .prepare_session(SessionConfig::default().with_session_id(session_id.clone()))
+            .prepare_session(CreateSessionOptions::default().with_session_id(session_id.clone()))
             .unwrap()
             .start(),
     );
@@ -714,7 +1021,7 @@ async fn cancelled_prepared_resume_cleans_up_and_allows_retry() {
     let session_id = SessionId::new("prepared-resume-cancel");
 
     let prepared = client
-        .prepare_resume_session(ResumeSessionConfig::new(session_id.clone()))
+        .prepare_resume_session(ResumeSessionOptions::new(session_id.clone()))
         .unwrap();
     let mut events = prepared.subscribe();
     let start = tokio::spawn(prepared.start());
@@ -723,13 +1030,16 @@ async fn cancelled_prepared_resume_cleans_up_and_allows_retry() {
     assert_eq!(resume_req["method"], "session.resume");
     start.abort();
     let _ = start.await;
+    let cancellation = server.read_request().await;
+    assert_eq!(cancellation["method"], "$/cancelRequest");
+    assert_eq!(cancellation["params"]["id"], resume_req["id"]);
 
     await_no_registrations(&client).await;
     expect_closed(&mut events).await;
 
     let retry = tokio::spawn(
         client
-            .prepare_resume_session(ResumeSessionConfig::new(session_id.clone()))
+            .prepare_resume_session(ResumeSessionOptions::new(session_id.clone()))
             .unwrap()
             .start(),
     );
@@ -757,7 +1067,7 @@ async fn create_rpc_error_preserves_kind_and_cleans_up() {
     });
 
     let prepared = client
-        .prepare_session(SessionConfig::default().with_session_id(session_id.clone()))
+        .prepare_session(CreateSessionOptions::default().with_session_id(session_id.clone()))
         .unwrap();
     let mut events = prepared.subscribe();
     let start = tokio::spawn(prepared.start());
@@ -796,7 +1106,7 @@ async fn resume_rpc_error_preserves_data_and_cleans_up() {
     });
 
     let prepared = client
-        .prepare_resume_session(ResumeSessionConfig::new(session_id))
+        .prepare_resume_session(ResumeSessionOptions::new(session_id))
         .unwrap();
     let mut events = prepared.subscribe();
     let start = tokio::spawn(prepared.start());
@@ -829,7 +1139,7 @@ async fn create_result_parse_error_preserves_kind_and_cleans_up() {
     let (client, mut server) = make_client();
     let session_id = SessionId::new("prepared-create-parse-error");
     let prepared = client
-        .prepare_session(SessionConfig::default().with_session_id(session_id))
+        .prepare_session(CreateSessionOptions::default().with_session_id(session_id))
         .unwrap();
     let mut events = prepared.subscribe();
     let start = tokio::spawn(prepared.start());
@@ -851,7 +1161,7 @@ async fn create_session_id_mismatch_preserves_kind_and_cleans_up() {
     let session_id = SessionId::new("prepared-mismatch");
 
     let prepared = client
-        .prepare_session(SessionConfig::default().with_session_id(session_id.clone()))
+        .prepare_session(CreateSessionOptions::default().with_session_id(session_id.clone()))
         .unwrap();
     let mut events = prepared.subscribe();
     let start = tokio::spawn(prepared.start());
@@ -882,7 +1192,7 @@ async fn resume_session_id_mismatch_preserves_kind_and_cleans_up() {
     let session_id = SessionId::new("prepared-resume-mismatch");
 
     let prepared = client
-        .prepare_resume_session(ResumeSessionConfig::new(session_id.clone()))
+        .prepare_resume_session(ResumeSessionOptions::new(session_id.clone()))
         .unwrap();
     let mut events = prepared.subscribe();
     let start = tokio::spawn(prepared.start());
@@ -917,9 +1227,9 @@ async fn create_mcp_auth_interest_error_preserves_kind_and_cleans_up() {
 
     let prepared = client
         .prepare_session(
-            SessionConfig::default()
+            CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
-                .with_mcp_auth_handler(Arc::new(CancelMcpAuthHandler)),
+                .with_mcp(|group| group.with_on_auth_request(Arc::new(CancelMcpAuthHandler))),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -958,8 +1268,8 @@ async fn resume_mcp_auth_interest_error_preserves_kind_and_cleans_up() {
 
     let prepared = client
         .prepare_resume_session(
-            ResumeSessionConfig::new(session_id.clone())
-                .with_mcp_auth_handler(Arc::new(CancelMcpAuthHandler)),
+            ResumeSessionOptions::new(session_id.clone())
+                .with_mcp(|group| group.with_on_auth_request(Arc::new(CancelMcpAuthHandler))),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -992,20 +1302,25 @@ async fn resume_mcp_auth_interest_error_preserves_kind_and_cleans_up() {
 async fn zero_event_buffer_capacity_is_invalid_config() {
     let (client, _server) = make_client();
 
-    let error = expect_error(
-        client.prepare_session(SessionConfig::default().with_event_buffer_capacity(0)),
-    );
+    let error = expect_error(client.prepare_session(
+        CreateSessionOptions::default().with_events(|group| group.with_buffer_capacity(0)),
+    ));
     assert!(matches!(error.kind(), ErrorKind::InvalidConfig));
 
-    let error = expect_error(client.prepare_resume_session(
-        ResumeSessionConfig::new(SessionId::new("zero")).with_event_buffer_capacity(0),
-    ));
+    let error = expect_error(
+        client.prepare_resume_session(
+            ResumeSessionOptions::new(SessionId::new("zero"))
+                .with_events(|group| group.with_buffer_capacity(0)),
+        ),
+    );
     assert!(matches!(error.kind(), ErrorKind::InvalidConfig));
 
     // The compatibility wrappers surface the same error.
     let error = expect_error(
         client
-            .create_session(SessionConfig::default().with_event_buffer_capacity(0))
+            .create_session(
+                CreateSessionOptions::default().with_events(|group| group.with_buffer_capacity(0)),
+            )
             .await,
     );
     assert!(matches!(error.kind(), ErrorKind::InvalidConfig));
@@ -1022,9 +1337,9 @@ async fn early_and_late_subscribers_share_one_event_loop() {
 
     let prepared = client
         .prepare_session(
-            SessionConfig::default()
+            CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
-                .with_event_buffer_capacity(2048),
+                .with_events(|group| group.with_buffer_capacity(2048)),
         )
         .unwrap();
     let mut early = prepared.subscribe();
@@ -1092,60 +1407,6 @@ async fn early_and_late_subscribers_share_one_event_loop() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
-async fn create_session_wrapper_keeps_rpc_sequence() {
-    let (client, mut server) = make_client();
-
-    let start = tokio::spawn({
-        let client = client.clone();
-        async move { client.create_session(SessionConfig::default()).await }
-    });
-
-    let create_req = server.read_request().await;
-    assert_eq!(create_req["method"], "session.create");
-    let session_id = create_req["params"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    server
-        .respond(&create_req, create_result(&session_id))
-        .await;
-
-    let session = timeout(TIMEOUT, start).await.unwrap().unwrap().unwrap();
-    assert_eq!(session.id().as_str(), session_id);
-    server.expect_quiet().await;
-    drop(session);
-}
-
-#[tokio::test(start_paused = true)]
-async fn resume_session_wrapper_keeps_rpc_sequence() {
-    let (client, mut server) = make_client();
-    let session_id = SessionId::new("wrapper-resume");
-
-    let start = tokio::spawn({
-        let client = client.clone();
-        let session_id = session_id.clone();
-        async move {
-            client
-                .resume_session(ResumeSessionConfig::new(session_id))
-                .await
-        }
-    });
-
-    let resume_req = server.read_request().await;
-    assert_eq!(resume_req["method"], "session.resume");
-    assert_eq!(resume_req["params"]["sessionId"], session_id.as_str());
-    server
-        .respond(&resume_req, json!({ "sessionId": session_id.as_str() }))
-        .await;
-    server.answer_skills_reload().await;
-
-    let session = timeout(TIMEOUT, start).await.unwrap().unwrap().unwrap();
-    assert_eq!(session.id(), &session_id);
-    server.expect_quiet().await;
-    drop(session);
-}
-
-#[tokio::test(start_paused = true)]
 async fn resume_bootstrap_retains_all_startup_phases_and_keeps_later_subscribers_live() {
     let (client, mut server) = make_client();
     let session_id = SessionId::new("resume-bootstrap-phases");
@@ -1157,10 +1418,14 @@ async fn resume_bootstrap_retains_all_startup_phases_and_keeps_later_subscribers
         async move {
             client
                 .resume_session(
-                    ResumeSessionConfig::new(session_id)
-                        .with_event_buffer_capacity(1)
-                        .with_permission_handler(Arc::new(PublicationFence(published)))
-                        .with_mcp_auth_handler(Arc::new(CancelMcpAuthHandler)),
+                    ResumeSessionOptions::new(session_id)
+                        .with_events(|group| group.with_buffer_capacity(1))
+                        .with_permissions(|group| {
+                            group.with_on_request(Arc::new(PublicationFence(published)))
+                        })
+                        .with_mcp(|group| {
+                            group.with_on_auth_request(Arc::new(CancelMcpAuthHandler))
+                        }),
                 )
                 .await
         }
@@ -1273,19 +1538,19 @@ async fn check_structured_output_preserves_bootstrap(cancel: bool) {
     let (client, mut server) = make_client();
     let session_id = SessionId::new("resume-structured-output");
     let published = Arc::new(tokio::sync::Notify::new());
-    let start = tokio::spawn({
-        let client = client.clone();
-        let session_id = session_id.clone();
-        let published = published.clone();
-        async move {
-            client
-                .resume_session(
-                    ResumeSessionConfig::new(session_id)
-                        .with_permission_handler(Arc::new(PublicationFence(published))),
-                )
-                .await
-        }
-    });
+    let start =
+        tokio::spawn({
+            let client = client.clone();
+            let session_id = session_id.clone();
+            let published = published.clone();
+            async move {
+                client
+                    .resume_session(ResumeSessionOptions::new(session_id).with_permissions(
+                        |group| group.with_on_request(Arc::new(PublicationFence(published))),
+                    ))
+                    .await
+            }
+        });
     let resume = server.read_request().await;
     server
         .send_event(session_id.as_str(), "startup-idle", "session.idle", true)
@@ -1380,9 +1645,13 @@ async fn check_populated_resume_cleanup(cancel: bool) {
         async move {
             client
                 .resume_session(
-                    ResumeSessionConfig::new(session_id)
-                        .with_permission_handler(Arc::new(PublicationFence(published)))
-                        .with_mcp_auth_handler(Arc::new(CancelMcpAuthHandler)),
+                    ResumeSessionOptions::new(session_id)
+                        .with_permissions(|group| {
+                            group.with_on_request(Arc::new(PublicationFence(published)))
+                        })
+                        .with_mcp(|group| {
+                            group.with_on_auth_request(Arc::new(CancelMcpAuthHandler))
+                        }),
                 )
                 .await
         }
@@ -1421,7 +1690,7 @@ async fn check_populated_resume_cleanup(cancel: bool) {
         let session_id = session_id.clone();
         async move {
             client
-                .resume_session(ResumeSessionConfig::new(session_id))
+                .resume_session(ResumeSessionOptions::new(session_id))
                 .await
         }
     });
@@ -1464,9 +1733,11 @@ async fn check_stopping_resume_bootstrap(claim: bool) {
         async move {
             let prepared = client
                 .prepare_resume_session(
-                    ResumeSessionConfig::new(session_id)
-                        .with_event_buffer_capacity(1)
-                        .with_permission_handler(Arc::new(PublicationFence(published))),
+                    ResumeSessionOptions::new(session_id)
+                        .with_events(|group| group.with_buffer_capacity(1))
+                        .with_permissions(|group| {
+                            group.with_on_request(Arc::new(PublicationFence(published)))
+                        }),
                 )
                 .unwrap();
             // A dropped prepared observer is not active at startup.
@@ -1529,9 +1800,11 @@ async fn active_prepared_resume_subscription_remains_bounded() {
     let published = Arc::new(tokio::sync::Notify::new());
     let prepared = client
         .prepare_resume_session(
-            ResumeSessionConfig::new(session_id.clone())
-                .with_event_buffer_capacity(1)
-                .with_permission_handler(Arc::new(PublicationFence(published.clone()))),
+            ResumeSessionOptions::new(session_id.clone())
+                .with_events(|group| group.with_buffer_capacity(1))
+                .with_permissions(|group| {
+                    group.with_on_request(Arc::new(PublicationFence(published.clone())))
+                }),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -1619,7 +1892,7 @@ async fn stale_create_guard_does_not_unregister_same_id_retry() {
     // First attempt: registers, sends `session.create`, then parks.
     let mut first = Box::pin(
         client
-            .prepare_session(SessionConfig::default().with_session_id(session_id.clone()))
+            .prepare_session(CreateSessionOptions::default().with_session_id(session_id.clone()))
             .unwrap()
             .start(),
     );
@@ -1631,9 +1904,9 @@ async fn stale_create_guard_does_not_unregister_same_id_retry() {
     // dropped, so it replaces the first attempt's router registration.
     let prepared = client
         .prepare_session(
-            SessionConfig::default()
+            CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
-                .with_event_buffer_capacity(64),
+                .with_events(|group| group.with_buffer_capacity(64)),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -1676,7 +1949,7 @@ async fn stale_resume_guard_does_not_unregister_same_id_retry() {
 
     let mut first = Box::pin(
         client
-            .prepare_resume_session(ResumeSessionConfig::new(session_id.clone()))
+            .prepare_resume_session(ResumeSessionOptions::new(session_id.clone()))
             .unwrap()
             .start(),
     );
@@ -1695,7 +1968,8 @@ async fn stale_resume_guard_does_not_unregister_same_id_retry() {
 
     let prepared = client
         .prepare_resume_session(
-            ResumeSessionConfig::new(session_id.clone()).with_event_buffer_capacity(64),
+            ResumeSessionOptions::new(session_id.clone())
+                .with_events(|group| group.with_buffer_capacity(64)),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -1744,7 +2018,7 @@ async fn dropping_superseded_session_does_not_unregister_its_replacement() {
 
     let first = tokio::spawn(
         client
-            .prepare_session(SessionConfig::default().with_session_id(session_id.clone()))
+            .prepare_session(CreateSessionOptions::default().with_session_id(session_id.clone()))
             .unwrap()
             .start(),
     );
@@ -1756,9 +2030,9 @@ async fn dropping_superseded_session_does_not_unregister_its_replacement() {
 
     let prepared = client
         .prepare_session(
-            SessionConfig::default()
+            CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
-                .with_event_buffer_capacity(64),
+                .with_events(|group| group.with_buffer_capacity(64)),
         )
         .unwrap();
     let mut events = prepared.subscribe();
@@ -1802,7 +2076,7 @@ async fn cancelled_deferred_create_leaves_no_registration() {
     let (client, mut server) = make_client();
 
     let prepared = client
-        .prepare_session(SessionConfig::default().with_cloud(cloud_options()))
+        .prepare_session(CreateSessionOptions::default().with_cloud(cloud_options()))
         .unwrap();
     let mut events = prepared.subscribe();
     let start = tokio::spawn(prepared.start());
@@ -1831,7 +2105,7 @@ async fn cancelled_deferred_create_leaves_no_registration() {
     // A fresh cloud create still works afterwards.
     let retry = tokio::spawn(
         client
-            .prepare_session(SessionConfig::default().with_cloud(cloud_options()))
+            .prepare_session(CreateSessionOptions::default().with_cloud(cloud_options()))
             .unwrap()
             .start(),
     );
@@ -1876,7 +2150,7 @@ async fn deferred_create_cancelled_after_callback_registered_is_cleaned_up() {
     let (client, mut server) = make_client();
 
     let prepared = client
-        .prepare_session(SessionConfig::default().with_cloud(cloud_options()))
+        .prepare_session(CreateSessionOptions::default().with_cloud(cloud_options()))
         .unwrap();
     let mut events = prepared.subscribe();
     let mut start = Box::pin(prepared.start());
@@ -1904,7 +2178,7 @@ async fn deferred_create_cancelled_after_callback_registered_is_cleaned_up() {
     // attempt's cleanup interfering.
     let retry = tokio::spawn(
         client
-            .prepare_session(SessionConfig::default().with_cloud(cloud_options()))
+            .prepare_session(CreateSessionOptions::default().with_cloud(cloud_options()))
             .unwrap()
             .start(),
     );

@@ -5,13 +5,13 @@
 //
 // Basic usage:
 //
-//	client := copilot.NewClient(nil)
+//	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 //	if err := client.Start(); err != nil {
 //	    log.Fatal(err)
 //	}
 //	defer client.Stop()
 //
-//	session, err := client.CreateSession(&copilot.SessionConfig{
+//	session, err := client.CreateSession(&copilot.CreateSessionOptions{
 //	    OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
 //	    Model: "gpt-5.4",
 //	})
@@ -51,19 +51,16 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 
-	"github.com/github/copilot-sdk/go/internal/embeddedcli"
-	"github.com/github/copilot-sdk/go/internal/jsonrpc2"
-	"github.com/github/copilot-sdk/go/internal/truncbuffer"
-	"github.com/github/copilot-sdk/go/rpc"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/embeddedcli"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/jsonrpc2"
+	"github.com/microsoft/copilot-sdk/go/v2/internal/truncbuffer"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
-
-// defaultBearerTokenProviderName is the implicit provider name for the singular,
-// whole-session [ProviderConfig]. Named providers are keyed by their own Name.
-const defaultBearerTokenProviderName = "default"
 
 type cloudSkillProviderError struct{}
 
@@ -102,11 +99,8 @@ func requestedMemoryStore(
 // from the singular provider and any named providers, keyed by provider name. The
 // singular provider uses the implicit name "default"; named providers use their
 // own Name. Returns nil when no callbacks are configured.
-func collectBearerTokenProviders(provider *ProviderConfig, providers []NamedProviderConfig) map[string]BearerTokenProvider {
+func collectBearerTokenProviders(providers []NamedProviderConfig) map[string]BearerTokenProvider {
 	callbacks := make(map[string]BearerTokenProvider)
-	if provider != nil && provider.BearerTokenProvider != nil {
-		callbacks[defaultBearerTokenProviderName] = provider.BearerTokenProvider
-	}
 	for i := range providers {
 		if providers[i].BearerTokenProvider != nil {
 			callbacks[providers[i].Name] = providers[i].BearerTokenProvider
@@ -134,47 +128,53 @@ func validateSessionFSConfig(config *SessionFSConfig) error {
 	return nil
 }
 
-// validateEnvironmentOptions enforces the transport-specific rules for
-// per-client environment, working directory, and telemetry. It panics (fails
-// loud) on a misconfiguration, matching the other SDKs.
-//
-// In-process hosts share the process environment, working directory and
-// telemetry configuration. Child-process transports accept environment at
-// either the client or connection level, not both.
-func validateEnvironmentOptions(connection RuntimeConnection, opts *ClientOptions) {
-	if _, ok := connection.(InProcessConnection); ok {
-		if opts.Env != nil {
-			panic("Env is not supported with InProcessConnection: environment variables belong to the shared host process. Use typed client/session options or a child-process transport.")
+func validateConnectionOptions(connection RuntimeConnection, opts *clientOptions) {
+	if _, ok := connection.(TCPConnection); ok {
+		var runtimeOnlyOptions []string
+		if opts.BaseDirectory != "" {
+			runtimeOnlyOptions = append(runtimeOnlyOptions, "Runtime.BaseDirectory")
 		}
-		if opts.WorkingDirectory != "" {
-			panic("WorkingDirectory is not supported with InProcessConnection: the native runtime shares the host process working directory. Set SessionConfig.WorkingDirectory instead.")
+		if opts.GitHubToken != "" {
+			runtimeOnlyOptions = append(runtimeOnlyOptions, "GitHub.Token")
+		}
+		if opts.UseLoggedInUser != nil {
+			runtimeOnlyOptions = append(runtimeOnlyOptions, "GitHub.UseLoggedInUser")
+		}
+		if opts.LogLevel != "" {
+			runtimeOnlyOptions = append(runtimeOnlyOptions, "Observability.LogLevel")
 		}
 		if opts.Telemetry != nil {
-			panic("Telemetry is not supported with InProcessConnection: telemetry configuration is lowered to environment variables read by native runtime code running in the shared host process, so per-client telemetry cannot be honored in-process. Configure telemetry via the host process environment, or use a child-process transport.")
+			runtimeOnlyOptions = append(runtimeOnlyOptions, "Observability.Telemetry")
 		}
-		return
+		if opts.SessionIdleTimeoutSeconds != 0 {
+			runtimeOnlyOptions = append(runtimeOnlyOptions, "Runtime.SessionIdleTimeoutSeconds")
+		}
+		if len(runtimeOnlyOptions) != 0 {
+			panic(strings.Join(runtimeOnlyOptions, ", ") + " cannot be used with TCPConnection (external runtime manages its own startup configuration)")
+		}
 	}
-
-	if cp, ok := connection.(childProcessConnection); ok {
-		if cp.connEnv() != nil && opts.Env != nil {
-			panic("Set environment variables via either the client-level Env option or the connection's Env, not both. Prefer the connection-level Env for child-process transports.")
+	if _, ok := connection.(InProcessConnection); ok {
+		if opts.Telemetry != nil && !utf8.ValidString(opts.Telemetry.FilePath) {
+			panic("Telemetry.FilePath must be valid UTF-8 with InProcessConnection")
 		}
 	}
 }
 
 // Client manages the connection to the Copilot CLI server and provides session management.
 //
-// The Client can either spawn a CLI server process or connect to an existing server.
+// The Client hosts the native runtime in-process by default, or uses an explicit
+// subprocess or external-server connection.
 // It handles JSON-RPC communication, session lifecycle, tool execution, and permission requests.
 //
 // Example:
 //
-//	// Create a client with default options (spawns CLI server using stdio)
-//	client := copilot.NewClient(nil)
+//	// Create a client with default transport (hosts the runtime in-process)
+//	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 //
 //	// Or connect to an existing server
 //	client := copilot.NewClient(&copilot.ClientOptions{
-//	    Connection: copilot.URIConnection{URL: "localhost:3000"},
+//	    Mode: copilot.ModeCodingAgent,
+//	    Runtime: copilot.TCPConnection{Host: "localhost", Port: 3000},
 //	})
 //
 //	if err := client.Start(); err != nil {
@@ -182,57 +182,73 @@ func validateEnvironmentOptions(connection RuntimeConnection, opts *ClientOption
 //	}
 //	defer client.Stop()
 type Client struct {
-	options                            ClientOptions
-	process                            *exec.Cmd
-	processStdin                       io.WriteCloser
-	client                             *jsonrpc2.Client
-	actualPort                         int
-	actualHost                         string
-	state                              connectionState
-	sessions                           map[string]*Session
-	sessionsMux                        sync.Mutex
-	sessionsGeneration                 uint64
-	autoModeRecoveryCleanups           map[*jsonrpc2.Client]map[string]<-chan struct{}
-	ahp                                ahpHostState
-	gitHubTokenProviders               map[string]GitHubTokenProvider
-	gitHubTokenProvidersMux            sync.RWMutex
-	requestAdapter                     *copilotRequestAdapter
-	requestAdapterMux                  sync.Mutex
-	installationConfirmationAdapter    *installationConfirmationAdapter
-	installationConfirmationAdapterMux sync.Mutex
-	sessionOperations                  map[string]*sessionOperation
-	sessionOperationsMux               sync.Mutex
-	activeSessionCallbacks             map[string]int
-	isExternalServer                   bool
-	conn                               net.Conn // stores net.Conn for external TCP connections
-	useStdio                           bool     // resolved value from options
-	useInProcess                       bool     // true for InProcessConnection (FFI transport)
-	ffiHost                            inProcessHost
-	runOnUiThread                      func(action func() error) error
-	// resolved process options for the spawned runtime (zero values for URIConnection)
+	options                               clientOptions
+	process                               *exec.Cmd
+	processStdin                          io.WriteCloser
+	client                                *jsonrpc2.Client
+	actualPort                            atomic.Int64 // read by RuntimePort without startStopMux
+	actualHost                            string
+	state                                 connectionState
+	sessions                              map[string]*Session
+	sessionsMux                           sync.Mutex
+	sessionsGeneration                    uint64
+	autoModeRecoveryCleanups              map[*jsonrpc2.Client]map[string]<-chan struct{}
+	pendingShellAuthenticationRequests    map[shellAuthenticationKey][]*shellAuthenticationTicket
+	pendingShellAuthenticationRequestsMux sync.Mutex
+	ahp                                   ahpHostState
+	gitHubTokenProviders                  map[string]GitHubTokenProvider
+	gitHubTokenProvidersMux               sync.RWMutex
+	requestAdapter                        *copilotRequestAdapter
+	requestAdapterMux                     sync.Mutex
+	installationConfirmationAdapter       *installationConfirmationAdapter
+	installationConfirmationAdapterMux    sync.Mutex
+	sessionOperations                     map[string]*sessionOperation
+	sessionOperationsMux                  sync.Mutex
+	activeSessionCallbacks                map[string]int
+	isExternalServer                      bool
+	conn                                  net.Conn // stores net.Conn for external TCP connections
+	useStdio                              bool     // resolved value from options
+	useInProcess                          bool     // true for InProcessConnection (FFI transport)
+	ffiHost                               inProcessHost
+	runOnUiThread                         func(action func() error) error
+	// resolved process options for the spawned runtime (zero values for TCPConnection)
 	cliPath            string
 	cliArgs            []string
+	environment        []string
+	workingDirectory   string
 	port               int
 	tcpConnectionToken string
 
-	modelsCache               []ModelInfo
-	modelsCacheMux            sync.Mutex
-	lifecycleHandlers         map[uint64]SessionLifecycleHandler
-	typedLifecycleHandlers    map[SessionLifecycleEventType]map[uint64]SessionLifecycleHandler
-	nextLifecycleHandlerID    uint64
-	lifecycleHandlersMux      sync.Mutex
+	modelsCache            []Model
+	modelsCacheMux         sync.Mutex
+	lifecycleHandlers      map[uint64]SessionLifecycleHandler
+	typedLifecycleHandlers map[SessionLifecycleEventType]map[uint64]SessionLifecycleHandler
+	nextLifecycleHandlerID uint64
+	lifecycleHandlersMux   sync.Mutex
+
+	extensionHostStateHandlers      map[uint64]func(string)
+	nextExtensionHostStateHandlerID uint64
+
 	startStopMux              sync.RWMutex // protects process and state during start/[force]stop
-	transportMux              sync.Mutex   // guards startup and transport visibility outside startStopMux; see ensureConnected
+	startWaitMux              sync.Mutex   // guards startWaiters and startWaitHandoff; see lockStartStop
+	startWaiters              []chan struct{}
+	startWaitHandoff          bool       // a handOffStartStop goroutine is running
+	transportMux              sync.Mutex // guards startup, stop fencing and transport visibility; see ensureConnected
 	startup                   *startupAttempt
-	testHookTransportAcquired func() // tests only: runs after ensureConnected acquires a transport
+	lastStartup               *startupAttempt
+	stopGeneration            uint64
+	stopsInProgress           int
+	pendingForceStops         atomic.Int32 // ForceStop calls waiting for startStopMux; see Start
+	testHookTransportAcquired func()       // tests only: runs after ensureConnected acquires a transport
 	processDone               chan struct{}
 	processErrorPtr           *error
 	osProcess                 atomic.Pointer[os.Process]
+	shutdownPeer              atomic.Pointer[processTCPPeer]
 	negotiatedProtocolVersion int
 	// effectiveConnectionToken is the token sent in `connect`; auto-generated when
 	// the SDK spawns its own CLI in TCP mode.
 	effectiveConnectionToken string
-	onListModels             func(ctx context.Context) ([]ModelInfo, error)
+	onListModels             func(ctx context.Context) ([]Model, error)
 
 	// RPC provides typed server-scoped RPC methods.
 	// This field is nil until the client is connected via Start().
@@ -250,42 +266,44 @@ type sessionOperation struct {
 
 // NewClient creates a new Copilot runtime client with the given options.
 //
-// If options is nil, default options are used (spawns the bundled runtime over
-// stdio). The client is not connected after creation; call [Client.Start] to
+// Options and [ClientOptions.Mode] are required. The client is not connected
+// after creation; call [Client.Start] to
 // connect, or simply call [Client.CreateSession]/[Client.ResumeSession], which
 // auto-start the runtime on first use.
 //
 // Example:
 //
-//	// Default options: bundled runtime over stdio
-//	client := copilot.NewClient(nil)
+//	// Default transport: bundled runtime in-process
+//	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 //
 //	// Custom CLI path over stdio
 //	client := copilot.NewClient(&copilot.ClientOptions{
-//	    Connection: copilot.StdioConnection{Path: "/usr/local/bin/copilot"},
-//	    LogLevel:   "debug",
+//	    Mode: copilot.ModeCodingAgent,
+//	    Runtime: copilot.SpawnedStdioConnection{Path: "/usr/local/bin/copilot"},
+//	    Observability: copilot.ClientObservabilityOptions{LogLevel: "debug"},
 //	})
 //
 //	// Connect to an already-running runtime
 //	client := copilot.NewClient(&copilot.ClientOptions{
-//	    Connection: copilot.URIConnection{URL: "localhost:8080"},
+//	    Mode: copilot.ModeCodingAgent,
+//	    Runtime: copilot.TCPConnection{Host: "localhost", Port: 8080},
 //	})
 func NewClient(options *ClientOptions) *Client {
-	opts := ClientOptions{}
+	if options == nil || (options.Mode != ModeCodingAgent && options.Mode != ModeEmpty) {
+		panic("ClientOptions.Mode is required and must be ModeCodingAgent or ModeEmpty")
+	}
+	opts := *options.normalize()
 
 	client := &Client{
 		options:              opts,
 		state:                stateDisconnected,
 		sessions:             make(map[string]*Session),
 		gitHubTokenProviders: make(map[string]GitHubTokenProvider),
-		actualHost:           "localhost",
+		actualHost:           "127.0.0.1",
 		isExternalServer:     false,
 		useStdio:             true,
 	}
 
-	if options != nil {
-		opts = *options
-	}
 	for _, path := range opts.BuiltinPluginDirectories {
 		if !filepath.IsAbs(path) {
 			panic(fmt.Sprintf("BuiltinPluginDirectories must contain only absolute paths: %s", path))
@@ -293,38 +311,57 @@ func NewClient(options *ClientOptions) *Client {
 	}
 	opts.BuiltinPluginDirectories = append([]string(nil), opts.BuiltinPluginDirectories...)
 
-	// Resolve the connection. An explicit connection always wins; otherwise
-	// honor the same process/environment override as the other SDKs.
+	// Resolve the connection from the host environment unless explicitly supplied.
 	connection := opts.Connection
 	if connection == nil {
-		env := opts.Env
-		if env == nil {
-			env = os.Environ()
-		}
-		connection = resolveDefaultConnection(env)
+		connection = resolveDefaultConnection(os.Environ())
 	}
 	switch conn := connection.(type) {
-	case StdioConnection:
+	case SpawnedStdioConnection:
 		client.useStdio = true
 		client.cliPath = conn.Path
 		if len(conn.Args) > 0 {
 			client.cliArgs = append([]string{}, conn.Args...)
 		}
-	case TCPConnection:
+	case SpawnedTCPConnection:
 		client.useStdio = false
 		client.cliPath = conn.Path
 		if len(conn.Args) > 0 {
 			client.cliArgs = append([]string{}, conn.Args...)
 		}
+		for index := 0; index < len(conn.Args); index++ {
+			arg := conn.Args[index]
+			if arg == "--host" && index+1 < len(conn.Args) {
+				index++
+				client.actualHost = conn.Args[index]
+			} else if strings.HasPrefix(arg, "--host=") {
+				client.actualHost = strings.TrimPrefix(arg, "--host=")
+			}
+		}
+		if bindAddress, err := netip.ParseAddr(client.actualHost); err == nil && bindAddress.IsUnspecified() {
+			client.actualHost = "127.0.0.1"
+			if bindAddress.Is6() {
+				client.actualHost = "::1"
+			}
+		}
 		client.port = conn.Port
 		client.tcpConnectionToken = conn.ConnectionToken
-	case URIConnection:
-		if conn.URL == "" {
-			panic("URIConnection requires a non-empty URL")
+	case TCPConnection:
+		if conn.Host == "" || strings.ContainsAny(conn.Host, "/\\?#@[]") {
+			panic("TCPConnection Host must be a hostname or IP address without a scheme, port, or path")
 		}
-		host, port := parseCLIURL(conn.URL)
-		client.actualHost = host
-		client.actualPort = port
+		if strings.Contains(conn.Host, ":") {
+			if address, err := netip.ParseAddr(conn.Host); err != nil || !address.Is6() {
+				panic("TCPConnection Host must be a hostname or IP address without a scheme, port, or path")
+			}
+		} else if strings.ContainsFunc(conn.Host, unicode.IsSpace) {
+			panic("TCPConnection Host must be a hostname or IP address without a scheme, port, or path")
+		}
+		if conn.Port <= 0 || conn.Port > 65535 {
+			panic("TCPConnection Port must be from 1 through 65535")
+		}
+		client.actualHost = conn.Host
+		client.actualPort.Store(int64(conn.Port))
 		client.isExternalServer = true
 		client.useStdio = false
 		client.tcpConnectionToken = conn.ConnectionToken
@@ -332,39 +369,37 @@ func NewClient(options *ClientOptions) *Client {
 		client.useStdio = false
 		client.useInProcess = true
 		client.runOnUiThread = conn.RunOnUiThread
+		if opts.Telemetry != nil {
+			telemetry := *opts.Telemetry
+			if telemetry.CaptureContent != nil {
+				telemetry.CaptureContent = Bool(*telemetry.CaptureContent)
+			}
+			opts.Telemetry = &telemetry
+		}
 	default:
 		panic(fmt.Sprintf("unknown RuntimeConnection type: %T", connection))
 	}
 
 	// Validate transport-specific option constraints before resolving defaults.
-	validateEnvironmentOptions(connection, &opts)
-
-	// Validate auth options when connecting to an external runtime.
-	if client.isExternalServer && (opts.GitHubToken != "" || opts.UseLoggedInUser != nil) {
-		panic("GitHubToken and UseLoggedInUser cannot be used with URIConnection (external runtime manages its own auth)")
-	}
+	validateConnectionOptions(connection, &opts)
 	if client.isExternalServer && opts.InternalTestOptions != nil {
 		panic("InternalTestOptions requires a runtime owned by this client")
 	}
 
-	// For child-process transports, a connection-level env takes precedence over
-	// the client-level env (setting both was rejected above). Resolve it before
-	// defaulting so an explicit empty connection env stays authoritative.
+	// Preserve an explicitly empty child environment instead of inheriting.
 	if cp, ok := connection.(childProcessConnection); ok {
-		if env := cp.connEnv(); env != nil {
-			opts.Env = env
-		}
+		client.environment = cp.connEnv()
+		client.workingDirectory = cp.connWorkingDirectory()
 	}
 
-	// Default Env to current environment if not set
-	if opts.Env == nil {
-		opts.Env = os.Environ()
+	if client.environment == nil {
+		client.environment = os.Environ()
 	}
-	opts.Env = append([]string{}, opts.Env...)
+	client.environment = append([]string{}, client.environment...)
 
 	// Check the effective environment for a child-process runtime override.
 	if client.cliPath == "" && !client.useInProcess {
-		if cliPath := getEnvValue(opts.Env, "COPILOT_CLI_PATH"); cliPath != "" {
+		if cliPath := getEnvValue(client.environment, "COPILOT_CLI_PATH"); cliPath != "" {
 			client.cliPath = cliPath
 		}
 	}
@@ -386,6 +421,9 @@ func NewClient(options *ClientOptions) *Client {
 			panic(err.Error())
 		}
 	}
+	if opts.ResolveSessionFSProvider != nil && opts.SessionFS == nil {
+		panic("ResolveSessionFSProvider requires SessionFS")
+	}
 	if opts.Network != nil {
 		// Copy so later changes by the caller cannot make the registration and
 		// the installed handlers disagree.
@@ -404,10 +442,112 @@ func resolveRuntimeExecutable(explicitPath, bundledRuntimePath string) (string, 
 	}
 	if bundledRuntimePath == "" {
 		return "", errors.New(
-			"managed Copilot runtime unavailable: the embedded bundle does not contain copilot-runtime and adjacent runtime.node; regenerate the bundle, provide an explicit path, or set COPILOT_CLI_PATH",
+			"managed Copilot runtime unavailable: the embedded bundle does not contain copilot-runtime and adjacent runtime.node. " +
+				"To embed the CLI, run `go get -tool github.com/microsoft/copilot-sdk/go/v2/cmd/bundler` once, then run `go tool bundler` in your main package directory before building; " +
+				"alternatively, set COPILOT_CLI_PATH or provide an explicit CLI path. " +
+				"See https://github.com/github/copilot-sdk/tree/main/go#distributing-your-application-with-an-embedded-github-copilot-cli",
 		)
 	}
 	return bundledRuntimePath, nil
+}
+
+// exec.Command otherwise searches the parent PATH before Cmd.Env can be set.
+func lookPathInEnvironment(name string, env []string, workingDirectory string) (string, error) {
+	if filepath.Base(name) != name {
+		return name, nil
+	}
+	extensions := []string{""}
+	if runtime.GOOS == "windows" {
+		pathExt := getEnvValue(env, "PATHEXT")
+		if pathExt == "" {
+			pathExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		if filepath.Ext(name) == "" {
+			extensions = nil
+		}
+		extensions = append(extensions, strings.Split(pathExt, ";")...)
+	}
+	lookupErr := exec.ErrNotFound
+	var relativePath string
+	var applicationDirectory string
+	// filepath.Join would fold POSIX ".." segments before following symlinks.
+	join := func(directory, name string) string {
+		if runtime.GOOS == "windows" {
+			return filepath.Join(directory, name)
+		}
+		if directory == "" {
+			return name
+		}
+		if os.IsPathSeparator(directory[len(directory)-1]) {
+			return directory + name
+		}
+		return directory + string(os.PathSeparator) + name
+	}
+	for _, directory := range filepath.SplitList(getEnvValue(env, "PATH")) {
+		if directory == "" {
+			directory = "."
+		}
+		for _, extension := range extensions {
+			candidate := join(directory, name+extension)
+			// Rooted and drive-qualified entries retain their own resolution.
+			if filepath.VolumeName(directory) == "" && !os.IsPathSeparator(directory[0]) {
+				candidate = join(workingDirectory, candidate)
+			}
+			if runtime.GOOS == "windows" {
+				var err error
+				candidate, err = filepath.Abs(candidate)
+				if err != nil {
+					return "", err
+				}
+			} else if !filepath.IsAbs(candidate) {
+				if applicationDirectory == "" {
+					var err error
+					applicationDirectory, err = os.Getwd()
+					if err != nil {
+						return "", err
+					}
+				}
+				candidate = join(applicationDirectory, candidate)
+			}
+			info, err := os.Stat(candidate)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+					lookupErr = err
+				}
+				continue
+			}
+			if info.IsDir() {
+				continue
+			}
+			path, err := exec.LookPath(candidate)
+			if err != nil {
+				lookupErr = err
+				continue
+			}
+			// Windows accepts a later absolute PATH entry only for the same file.
+			if relativePath != "" {
+				relativeInfo, relativeErr := os.Lstat(relativePath)
+				candidateInfo, candidateErr := os.Lstat(path)
+				if relativeErr != nil || candidateErr != nil || !os.SameFile(relativeInfo, candidateInfo) {
+					return "", &exec.Error{Name: name, Err: exec.ErrDot}
+				}
+			}
+			if !filepath.IsAbs(directory) {
+				if runtime.GOOS != "windows" {
+					return "", &exec.Error{Name: name, Err: exec.ErrDot}
+				}
+				if relativePath == "" {
+					relativePath = path
+				}
+				continue
+			}
+			return path, nil
+		}
+	}
+	if relativePath != "" {
+		lookupErr = exec.ErrDot
+	}
+	return "", &exec.Error{Name: name, Err: lookupErr}
 }
 
 const defaultConnectionEnvVar = "COPILOT_SDK_DEFAULT_CONNECTION"
@@ -418,9 +558,9 @@ const defaultConnectionEnvVar = "COPILOT_SDK_DEFAULT_CONNECTION"
 func resolveDefaultConnection(env []string) RuntimeConnection {
 	value := getEnvValue(env, defaultConnectionEnvVar)
 	switch {
-	case value == "", strings.EqualFold(value, "stdio"):
-		return StdioConnection{}
-	case strings.EqualFold(value, "inprocess"):
+	case strings.EqualFold(value, "stdio"):
+		return SpawnedStdioConnection{}
+	case value == "", strings.EqualFold(value, "inprocess"):
 		return InProcessConnection{}
 	default:
 		panic(fmt.Sprintf(
@@ -432,12 +572,13 @@ func resolveDefaultConnection(env []string) RuntimeConnection {
 }
 
 // getEnvValue looks up a key in an environment slice ([]string of "KEY=VALUE").
+// Keys are case-insensitive on Windows and case-sensitive elsewhere.
 // Returns the value if found, or empty string otherwise.
 func getEnvValue(env []string, key string) string {
-	prefix := key + "="
 	for i := len(env) - 1; i >= 0; i-- {
-		if strings.HasPrefix(env[i], prefix) {
-			return env[i][len(prefix):]
+		name, value, ok := strings.Cut(env[i], "=")
+		if ok && (name == key || runtime.GOOS == "windows" && strings.EqualFold(name, key)) {
+			return value
 		}
 	}
 	return ""
@@ -456,104 +597,110 @@ func setEnvValue(env []string, key string, value string) []string {
 	return append(filtered, key+"="+value)
 }
 
-// parseCLIURL parses a CLI URL into host and port components.
-//
-// Supports raw TCP addresses: "host:port", "[ipv6]:port", "http://host:port", or just "port".
-// Panics if the URL format is invalid or the port is out of range.
-func parseCLIURL(url string) (string, int) {
-	if strings.HasPrefix(strings.ToLower(url), "https://") {
-		panic("HTTPS runtime connections are not supported: this transport uses plaintext TCP, not TLS")
-	}
-
-	// Remove protocol if present
-	cleanURL, _ := strings.CutPrefix(url, "http://")
-
-	// Use the standard parser only for the bracketed IPv6 form. Keep the
-	// existing host:port parsing behavior for all other inputs.
-	if strings.HasPrefix(cleanURL, "[") {
-		host, portStr, err := net.SplitHostPort(cleanURL)
-		if err != nil {
-			panic(fmt.Sprintf("Invalid port in URIConnection: %s", url))
-		}
-		addr, err := netip.ParseAddr(host)
-		if err != nil || !addr.Is6() {
-			panic(fmt.Sprintf("Invalid URIConnection format: %s", url))
-		}
-		port, err := strconv.Atoi(portStr)
-		if err != nil || port <= 0 || port > 65535 {
-			panic(fmt.Sprintf("Invalid port in URIConnection: %s", url))
-		}
-		return host, port
-	}
-
-	// Parse host:port or port format
-	var host string
-	var portStr string
-	if before, after, found := strings.Cut(cleanURL, ":"); found {
-		host = before
-		portStr = after
-	} else {
-		portStr = cleanURL
-	}
-
-	if host == "" {
-		host = "localhost"
-	}
-
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port <= 0 || port > 65535 {
-		panic(fmt.Sprintf("Invalid port in URIConnection: %s", url))
-	}
-
-	return host, port
-}
-
-// Start starts the CLI server (if not using an external server) and establishes
+// Start starts the runtime host (unless using an external server) and establishes
 // a connection.
 //
-// If connecting to an external server (via URIConnection), only establishes the connection.
-// Otherwise, spawns the CLI server process and then connects.
+// If connecting to an external server (via TCPConnection), only establishes the connection.
+// Otherwise, starts an in-process host or the explicitly selected subprocess.
 //
-// CreateSession and ResumeSession call this method automatically when the client is not connected.
+// Management helpers call this method automatically when the client is not connected.
 // Operations called while Start is in progress wait for it and fail with its
-// error if it fails.
+// error if it fails. If Start has to wait for another Start, Stop or ForceStop
+// to finish, it stops waiting and returns ctx's error when ctx is done.
 //
 // Returns an error if the server fails to start or the connection fails.
 //
 // Example:
 //
-//	client := copilot.NewClient(nil)
+//	client := copilot.NewClient(&copilot.ClientOptions{Mode: copilot.ModeCodingAgent})
 //	if err := client.Start(context.Background()); err != nil {
 //	    log.Fatal("Failed to start:", err)
 //	}
 //	// Now ready to create sessions
-func (c *Client) Start(ctx context.Context) (err error) {
-	c.startStopMux.Lock()
+func (c *Client) Start(ctx context.Context) error {
+	return c.start(ctx, nil)
+}
+
+func (c *Client) start(ctx context.Context, expected *transportGeneration) (err error) {
+	if err := c.lockStartStop(ctx); err != nil {
+		return err
+	}
 	defer c.startStopMux.Unlock()
 
-	if c.state == stateConnected {
-		return nil
+	if expected != nil {
+		c.transportMux.Lock()
+		stopped := c.stopsInProgress != 0 || c.stopGeneration != expected.stop
+		attempt := c.lastStartup
+		c.transportMux.Unlock()
+		if stopped {
+			return errors.New("client is stopping or was stopped")
+		}
+		// Another caller may have completed startup while this one waited for
+		// startStopMux. Join its outcome instead of retrying a failed attempt.
+		if attempt != expected.startup {
+			return attempt.err
+		}
+	}
+
+	if c.state == stateConnected && c.client != nil {
+		select {
+		case <-c.client.ConnectionClosed():
+			// The close callback may still be waiting to publish disconnected state.
+		case <-c.processDone:
+			// The runtime exited and requests already fail with its exit error,
+			// but the reader may still be running a handler and has not reached
+			// the end of the stream to close the connection.
+		default:
+			return nil
+		}
+	}
+
+	if c.client != nil {
+		if err := c.killProcessAndWait((*os.Process).Kill); err != nil {
+			return fmt.Errorf("failed to retire previous runtime: %w", err)
+		}
+		// Nothing listens on the retired runtime's port any more.
+		if !c.isExternalServer {
+			c.actualPort.Store(0)
+		}
+		// Do not join the lost connection's reader: the caller may be a handler
+		// on it, such as a lifecycle listener that saw a request fail when the
+		// runtime exited. The reader exits once that handler returns.
+		c.client.Close()
+		// Sessions are bound to the lost connection, so the new one cannot
+		// serve them; retire them as ForceStop does so their waiters fail now.
+		c.disconnectAhpHosts()
+		c.retireSessionsLocally()
 	}
 
 	// Publish startup before creating the transport and while holding
 	// startStopMux, so ensureConnected never observes a partially started
 	// transport and never waits on startup while Stop holds the lock.
-	startup := &startupAttempt{done: make(chan struct{})}
+	// ForceStop cancels startCtx without waiting for startStopMux.
+	startCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	startup := &startupAttempt{done: make(chan struct{}), cancel: cancel}
 	c.transportMux.Lock()
 	c.startup = startup
+	c.lastStartup = startup
 	c.transportMux.Unlock()
+	// A ForceStop that looked for startup before it was published is waiting
+	// for startStopMux, and will stop the client once this attempt returns.
+	if c.pendingForceStops.Load() > 0 {
+		cancel()
+	}
 	defer func() {
 		c.transportMux.Lock()
 		c.startup = nil
-		c.transportMux.Unlock()
 		startup.finish(err)
+		c.transportMux.Unlock()
 	}()
 
 	c.state = stateConnecting
 
-	// Only start CLI server process if not connecting to external server
+	// Only start a runtime host if not connecting to an external server.
 	if !c.isExternalServer {
-		if err := c.startCLIServer(ctx); err != nil {
+		if err := c.startCLIServer(startCtx); err != nil {
 			c.process = nil
 			c.state = stateError
 			return err
@@ -561,13 +708,16 @@ func (c *Client) Start(ctx context.Context) (err error) {
 	}
 
 	// Connect to the server
-	if err := c.connectToServer(ctx); err != nil {
+	if err := c.connectToServer(startCtx); err != nil {
 		killErr := c.killProcess()
+		if !c.isExternalServer {
+			c.actualPort.Store(0)
+		}
 		c.state = stateError
 		return errors.Join(err, killErr)
 	}
 
-	if err := c.initializeConnection(ctx); err != nil {
+	if err := c.initializeConnection(startCtx); err != nil {
 		// Fail waiting operations first: one may be a handler on the reader that
 		// closing the connection joins.
 		startup.finish(err)
@@ -580,12 +730,87 @@ func (c *Client) Start(ctx context.Context) (err error) {
 		c.RPC = nil
 		c.internalRPC = nil
 		killErr := c.killProcess()
+		if !c.isExternalServer {
+			c.actualPort.Store(0)
+		}
 		c.state = stateError
 		return errors.Join(err, killErr)
 	}
+	c.shutdownPeer.Store(identifyProcessTCPPeer(c.process, c.conn))
 
 	c.state = stateConnected
 	return nil
+}
+
+// lockStartStop acquires startStopMux for Start, or returns ctx's error if ctx
+// is done first. Start holds the lock while it starts the runtime and connects,
+// so another Start can wait for it indefinitely, and Lock cannot observe ctx.
+//
+// Waiters queue in startWaiters and one shared goroutine blocks on Lock for all
+// of them, so a cancelled waiter leaves the queue at once and the cost of
+// retrying against a hung start stays constant.
+func (c *Client) lockStartStop(ctx context.Context) error {
+	if c.startStopMux.TryLock() {
+		return nil
+	}
+	granted := make(chan struct{}, 1)
+	c.startWaitMux.Lock()
+	c.startWaiters = append(c.startWaiters, granted)
+	if !c.startWaitHandoff {
+		c.startWaitHandoff = true
+		go c.handOffStartStop()
+	}
+	c.startWaitMux.Unlock()
+
+	select {
+	case <-granted:
+		if err := ctx.Err(); err != nil {
+			c.startStopMux.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		c.startWaitMux.Lock()
+		for i, w := range c.startWaiters {
+			if w == granted {
+				c.startWaiters = append(c.startWaiters[:i], c.startWaiters[i+1:]...)
+				c.startWaitMux.Unlock()
+				return ctx.Err()
+			}
+		}
+		c.startWaitMux.Unlock()
+		// The lock was handed to this waiter as ctx ended; give it back.
+		c.startStopMux.Unlock()
+		return ctx.Err()
+	}
+}
+
+// handOffStartStop is the one goroutine that waits on startStopMux for queued
+// Start calls. Each time it acquires the lock it passes it to the oldest
+// remaining waiter, or releases it when none is left, and it exits once the
+// queue is empty.
+func (c *Client) handOffStartStop() {
+	for {
+		c.startStopMux.Lock()
+		c.startWaitMux.Lock()
+		if len(c.startWaiters) == 0 {
+			c.startWaitHandoff = false
+			c.startWaitMux.Unlock()
+			c.startStopMux.Unlock()
+			return
+		}
+		next := c.startWaiters[0]
+		c.startWaiters = c.startWaiters[1:]
+		more := len(c.startWaiters) > 0
+		if !more {
+			c.startWaitHandoff = false
+		}
+		c.startWaitMux.Unlock()
+		next <- struct{}{} // buffered: the lock now belongs to that waiter
+		if !more {
+			return
+		}
+	}
 }
 
 // initializeConnection verifies the protocol version and registers the
@@ -658,7 +883,10 @@ func (c *Client) initializeConnection(ctx context.Context) error {
 //     share one 10 second timeout, so an unresponsive runtime cannot hold the
 //     remaining steps back
 //  2. Requests runtime shutdown for SDK-owned CLI processes
-//  3. Closes owned stdio input and waits up to 10 seconds for host cleanup and exit
+//  3. Closes owned stdio input and waits up to 10 seconds for host cleanup and exit;
+//     over TCP, sends SIGTERM instead (not on Windows) and waits up to 10 seconds
+//     for the process to exit once the runtime has shut down, or up to 2 seconds
+//     when it has not
 //  4. Terminates any remaining owned CLI process and closes the JSON-RPC connection
 //
 // Note: session data on disk is preserved, so sessions can be resumed later.
@@ -673,6 +901,8 @@ func (c *Client) initializeConnection(ctx context.Context) error {
 //	    log.Printf("Cleanup error: %v", err)
 //	}
 func (c *Client) Stop() error {
+	finishStop := c.beginStop()
+	defer finishStop()
 	c.disconnectAhpHosts()
 	var errs []error
 
@@ -687,10 +917,25 @@ func (c *Client) Stop() error {
 	// A hung runtime never answers session.detach, so every detach shares one
 	// deadline; past it, Stop moves on to runtime shutdown and termination.
 	detachCtx, cancelDetach := context.WithTimeout(context.Background(), runtimeShutdownTimeout)
-	for _, session := range sessions {
-		if err := session.disconnect(detachCtx); err != nil {
-			errs = append(errs, fmt.Errorf("failed to disconnect session %s: %w", session.SessionID, err))
-		}
+	detachErrors := make([]error, len(sessions))
+	var detaches sync.WaitGroup
+	for i, session := range sessions {
+		detaches.Go(func() {
+			if err := session.disconnect(detachCtx); err != nil {
+				detachErrors[i] = fmt.Errorf("failed to disconnect session %s: %w", session.SessionID, err)
+			}
+		})
+	}
+	detachesDone := make(chan struct{})
+	go func() {
+		detaches.Wait()
+		close(detachesDone)
+	}()
+	select {
+	case <-detachesDone:
+	case <-detachCtx.Done():
+		// A stream Write does not observe the context. Transport cleanup below
+		// interrupts that write before Stop joins the remaining detaches.
 	}
 	cancelDetach()
 
@@ -707,6 +952,7 @@ func (c *Client) Stop() error {
 		session.cancelPendingExternalTools()
 		session.retireEventProcessing(true)
 	}
+	c.cancelPendingShellAuthenticationRequests()
 	c.clearGitHubTokenProviders()
 	c.closeCopilotRequestAdapter()
 	c.closeInstallationConfirmationAdapter()
@@ -714,27 +960,34 @@ func (c *Client) Stop() error {
 	c.startStopMux.Lock()
 	defer c.startStopMux.Unlock()
 
+	runtimeShutDown := false
 	if (c.process != nil || c.ffiHost != nil) && !c.isExternalServer && c.RPC != nil {
 		rpcClient := c.RPC
 		runtimeShutdownStart := time.Now()
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), runtimeShutdownTimeout)
 		shutdownDone := make(chan error, 1)
 		go func() {
-			_, err := rpcClient.Runtime.Shutdown(context.Background())
+			_, err := rpcClient.Runtime.Shutdown(shutdownCtx)
 			shutdownDone <- err
 		}()
 
 		select {
 		case err := <-shutdownDone:
-			if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && shutdownCtx.Err() != nil {
+				c.logDebugTiming(runtimeShutdownStart, "CopilotClient.Stop runtime shutdown timed out")
+				errs = append(errs, fmt.Errorf("timed out gracefully shutting down runtime after %s", runtimeShutdownTimeout))
+			} else if err != nil {
 				c.logDebugTiming(runtimeShutdownStart, "CopilotClient.Stop runtime shutdown failed")
 				errs = append(errs, fmt.Errorf("failed to gracefully shut down runtime: %w", err))
 			} else {
+				runtimeShutDown = true
 				c.logDebugTiming(runtimeShutdownStart, "CopilotClient.Stop runtime shutdown complete")
 			}
 		case <-time.After(runtimeShutdownTimeout):
 			c.logDebugTiming(runtimeShutdownStart, "CopilotClient.Stop runtime shutdown timed out")
 			errs = append(errs, fmt.Errorf("timed out gracefully shutting down runtime after %s", runtimeShutdownTimeout))
 		}
+		cancelShutdown()
 	}
 
 	// The stdio host finalizes telemetry after EOF, not after runtime.shutdown.
@@ -755,12 +1008,34 @@ func (c *Client) Stop() error {
 		}
 	}
 
+	// A TCP process gets no stdin EOF, so ask the process to exit with SIGTERM
+	// before killing it. A launcher such as the installed copilot command passes
+	// SIGTERM on to the runtime it started; it cannot pass SIGKILL on, so a kill
+	// alone leaves that runtime running. A runtime that did not answer
+	// runtime.shutdown gets the same signal with a shorter wait, so it does not add
+	// a second full graceful wait.
+	if !c.useStdio && c.process != nil && !c.isExternalServer {
+		processExitStart := time.Now()
+		wait := processExitTimeout
+		if !runtimeShutDown {
+			wait = unansweredShutdownTerminateTimeout
+		}
+		if c.terminateProcessAndWait(wait) {
+			c.logDebugTiming(processExitStart, "CopilotClient.Stop CLI process exited after SIGTERM")
+		}
+	}
+
 	if c.process != nil && !c.isExternalServer {
-		if err := c.killProcessAndWait(); err != nil {
+		kill := (*os.Process).Kill
+		if !runtimeShutDown {
+			kill = c.killShutdownProcess
+		}
+		if err := c.killProcessAndWait(kill); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	c.process = nil
+	c.shutdownPeer.Store(nil)
 
 	// Tear down the in-process FFI host (closes the connection and shuts down the
 	// native runtime). No child process to reap in this mode.
@@ -781,6 +1056,7 @@ func (c *Client) Stop() error {
 	if c.client != nil {
 		c.client.Stop()
 	}
+	<-detachesDone
 	c.retireTransport()
 
 	// Clear models cache
@@ -790,10 +1066,10 @@ func (c *Client) Stop() error {
 
 	c.state = stateDisconnected
 	if !c.isExternalServer {
-		c.actualPort = 0
+		c.actualPort.Store(0)
 	}
 
-	return errors.Join(errs...)
+	return errors.Join(append(detachErrors, errs...)...)
 }
 
 // retireTransport clears the stopped transport. Callers that passed
@@ -804,6 +1080,18 @@ func (c *Client) retireTransport() {
 	c.client = nil
 	c.RPC = nil
 	c.internalRPC = nil
+}
+
+func (c *Client) beginStop() func() {
+	c.transportMux.Lock()
+	c.stopGeneration++
+	c.stopsInProgress++
+	c.transportMux.Unlock()
+	return func() {
+		c.transportMux.Lock()
+		c.stopsInProgress--
+		c.transportMux.Unlock()
+	}
 }
 
 func (c *Client) logDebugTiming(start time.Time, message string) {
@@ -817,6 +1105,7 @@ func (c *Client) logDebugTiming(start time.Time, message string) {
 //
 // Use this when [Client.Stop] fails or takes too long. This method:
 //   - Clears all sessions immediately without destroying them
+//   - Ends a [Client.Start] in progress, which then returns an error
 //   - Force closes the connection
 //   - Kills the CLI process (if spawned by this client)
 //
@@ -844,42 +1133,39 @@ func (c *Client) logDebugTiming(start time.Time, message string) {
 //	    client.ForceStop()
 //	}
 func (c *Client) ForceStop() {
+	finishStop := c.beginStop()
+	defer finishStop()
 	c.disconnectAhpHosts()
-	// Kill the process without waiting for startStopMux, which Start may hold.
-	// This unblocks any I/O Start is doing (connect, version check).
+	// Cancel an in-progress Start and kill the process without waiting for
+	// startStopMux, which Start may hold. This unblocks any I/O Start is doing
+	// (connect, version check), including with an external server, which has
+	// no process to kill.
+	c.pendingForceStops.Add(1)
+	c.transportMux.Lock()
+	startup := c.startup
+	c.transportMux.Unlock()
+	if startup != nil {
+		startup.cancel()
+	}
 	if p := c.osProcess.Swap(nil); p != nil {
-		p.Kill()
+		_ = c.killShutdownProcess(p)
 	}
 
 	// Clear sessions immediately without trying to destroy them
-	c.sessionsMux.Lock()
-	c.sessionsGeneration++
-	sessions := make([]*Session, 0, len(c.sessions))
-	for _, session := range c.sessions {
-		sessions = append(sessions, session)
-	}
-	c.sessions = make(map[string]*Session)
-	c.sessionsMux.Unlock()
-	for _, session := range sessions {
-		session.clearSkillProvider()
-		session.clearMemoryStore()
-		session.cancelPendingExternalTools()
-		session.stopEventProcessing()
-	}
-	c.clearGitHubTokenProviders()
-	c.closeCopilotRequestAdapter()
-	c.closeInstallationConfirmationAdapter()
+	c.retireSessionsLocally()
 
 	c.startStopMux.Lock()
 	defer c.startStopMux.Unlock()
+	c.pendingForceStops.Add(-1)
 
 	// Kill CLI process (only if we spawned it)
 	// This is a fallback in case the process wasn't killed above (e.g. if Start hadn't set
 	// osProcess yet), or if the process was restarted and osProcess now points to a new process.
 	if c.process != nil && !c.isExternalServer {
-		_ = c.killProcess() // Ignore errors since we're force stopping
+		_ = c.killProcessWith(c.killShutdownProcess) // Ignore errors since we're force stopping
 	}
 	c.process = nil
+	c.shutdownPeer.Store(nil)
 
 	// Dispose the in-process FFI host (if any) without waiting on graceful shutdown.
 	if c.ffiHost != nil {
@@ -906,16 +1192,47 @@ func (c *Client) ForceStop() {
 
 	c.state = stateDisconnected
 	if !c.isExternalServer {
-		c.actualPort = 0
+		c.actualPort.Store(0)
 	}
+}
+
+// retireSessionsLocally removes every session and retires it without
+// contacting the runtime: pending waits fail, and registered callbacks and
+// connection-scoped handlers are released. It does not wait for event
+// callbacks already being dispatched, which may themselves stop the client.
+func (c *Client) retireSessionsLocally() {
+	c.sessionsMux.Lock()
+	c.sessionsGeneration++
+	sessions := make([]*Session, 0, len(c.sessions))
+	for _, session := range c.sessions {
+		sessions = append(sessions, session)
+	}
+	c.sessions = make(map[string]*Session)
+	c.sessionsMux.Unlock()
+	c.cancelPendingShellAuthenticationRequests()
+	for _, session := range sessions {
+		session.clearSkillProvider()
+		session.clearMemoryStore()
+		session.cancelPendingExternalTools()
+		session.stopEventProcessing()
+	}
+	c.clearGitHubTokenProviders()
+	c.closeCopilotRequestAdapter()
+	c.closeInstallationConfirmationAdapter()
 }
 
 // startupAttempt publishes the outcome of an in-progress Start to the
 // operations waiting for it in ensureConnected.
 type startupAttempt struct {
-	done chan struct{} // closed once the outcome is published
-	err  error         // the startup failure; written before done is closed
-	once sync.Once
+	done   chan struct{}      // closed once the outcome is published
+	err    error              // the startup failure; written before done is closed
+	cancel context.CancelFunc // cancels the attempt's I/O
+	once   sync.Once
+}
+
+type transportGeneration struct {
+	startup *startupAttempt
+	stop    uint64
 }
 
 // finish publishes the outcome of the attempt; only the first call has effect.
@@ -937,18 +1254,37 @@ func (a *startupAttempt) finish(err error) {
 // retire it through retireTransport. A failed Start publishes its error before
 // closing the transport and keeps startup set until it returns, so callers fail
 // with that error instead of restarting the client during its cleanup.
+// Stop generations fence calls that overlap teardown without preventing a
+// fresh call after Stop or ForceStop has completed from starting again.
 func (c *Client) ensureConnected(ctx context.Context) (*jsonrpc2.Client, error) {
 	// Do not take startStopMux: the caller may be the JSON-RPC reader, which
 	// Stop joins while holding that lock.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.transportMux.Lock()
+	generation := transportGeneration{startup: c.lastStartup, stop: c.stopGeneration}
+	c.transportMux.Unlock()
 	started := false
 	for {
 		c.transportMux.Lock()
+		stopped := c.stopsInProgress != 0 || c.stopGeneration != generation.stop
 		startup := c.startup
 		var transport *jsonrpc2.Client
 		if startup == nil {
 			transport = c.client
 		}
 		c.transportMux.Unlock()
+		if stopped {
+			return nil, errors.New("client is stopping or was stopped")
+		}
+		if transport != nil {
+			select {
+			case <-transport.ConnectionClosed():
+				transport = nil
+			default:
+			}
+		}
 		if startup != nil {
 			// Start creates the transport before its registrations complete, and
 			// sessions must not be created before them.
@@ -971,7 +1307,7 @@ func (c *Client) ensureConnected(ctx context.Context) (*jsonrpc2.Client, error) 
 		if started {
 			return nil, errors.New("client is not connected")
 		}
-		if err := c.Start(ctx); err != nil {
+		if err := c.start(ctx, &generation); err != nil {
 			return nil, err
 		}
 		started = true
@@ -994,7 +1330,7 @@ func (c *Client) ensureConnected(ctx context.Context) (*jsonrpc2.Client, error) 
 //	session, err := client.CreateSession(context.Background(), nil)
 //
 //	// Session with model and tools
-//	session, err := client.CreateSession(context.Background(), &copilot.SessionConfig{
+//	session, err := client.CreateSession(context.Background(), &copilot.CreateSessionOptions{
 //	    OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
 //	    Model: "gpt-5.4",
 //	    Tools: []copilot.Tool{
@@ -1047,29 +1383,28 @@ func validateAskUserVariant(variant AskUserVariant) error {
 	return nil
 }
 
-func (c *Client) CreateSession(ctx context.Context, config *SessionConfig) (*Session, error) {
-	return c.createSession(ctx, config, nil, nil)
+func (c *Client) CreateSession(ctx context.Context, input *CreateSessionOptions) (*Session, error) {
+	return c.createSession(ctx, input.normalize())
 }
 
-// CreateSessionWithAutoModeRecovery creates a session with a recovery-aware
-// Auto switch handler. The runtime must acknowledge enrollment.
-func (c *Client) CreateSessionWithAutoModeRecovery(ctx context.Context, config *SessionConfig, options *AutoModeRecoveryOptions) (*Session, error) {
-	if options == nil || options.OnAutoModeSwitchRequest == nil {
-		return nil, fmt.Errorf("AutoModeRecovery requires OnAutoModeSwitchRequest")
-	}
-	return c.createSession(ctx, config, options.MCPAuthRuntimeRefreshHandler, options)
+// CreateSessionWithLifecycleMode creates a session with an explicit end-hook lifecycle.
+// An empty mode inherits the host default. Cloud sessions ignore the mode.
+// The mode is not persisted; supply it again on cold resume.
+func (c *Client) CreateSessionWithLifecycleMode(ctx context.Context, input *CreateSessionOptions, mode SessionLifecycleMode) (*Session, error) {
+	config := input.normalize()
+	config.SessionLifecycleMode = mode
+	return c.createSession(ctx, config)
 }
 
-// CreateSessionWithMCPAuthRuntimeRefresh creates a session using the opt-in MCP
-// auth handler instead of config.OnMCPAuthRequest. A nil handler uses the legacy
-// callback. All other options and session lifecycle behavior match CreateSession.
-func (c *Client) CreateSessionWithMCPAuthRuntimeRefresh(ctx context.Context, config *SessionConfig, handler MCPAuthRuntimeRefreshHandler) (*Session, error) {
-	return c.createSession(ctx, config, handler, nil)
-}
-
-func (c *Client) createSession(ctx context.Context, config *SessionConfig, runtimeRefreshHandler MCPAuthRuntimeRefreshHandler, recovery *AutoModeRecoveryOptions) (*Session, error) {
+func (c *Client) createSession(ctx context.Context, config *sessionOptions) (*Session, error) {
 	if config == nil {
-		config = &SessionConfig{}
+		config = &sessionOptions{}
+	}
+	runtimeRefreshHandler := config.OnMCPAuthRuntimeRefresh
+	permissionEnvelopeHandler := config.OnPermissionRequestWithEnvelope
+	recovery := config.AutoModeRecovery
+	if recovery && config.OnAutoModeSwitchRequest == nil {
+		return nil, fmt.Errorf("AutoModeRecovery requires OnAutoModeSwitchRequest")
 	}
 	if config.Cloud != nil && config.SkillProvider != nil {
 		return nil, cloudSkillProviderError{}
@@ -1115,12 +1450,16 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 	req.ContextTier = config.ContextTier
 	req.ConfigDir = config.ConfigDirectory
 	req.EnableConfigDiscovery = config.EnableConfigDiscovery
+	req.ExtensionSources = config.ExtensionSources
+	req.ExtensionPaths = config.ExtensionPaths
 	req.TrustWorkingDirectory = string(config.TrustWorkingDirectory)
 	req.SkipEmbeddingRetrieval = config.SkipEmbeddingRetrieval
 	req.EmbeddingCacheStorage = config.EmbeddingCacheStorage
 	req.OrganizationCustomInstructions = config.OrganizationCustomInstructions
 	req.EnableOnDemandInstructionDiscovery = config.EnableOnDemandInstructionDiscovery
 	req.EnableFileHooks = config.EnableFileHooks
+	req.EnableHostHooks = config.EnableHostHooks
+	req.SessionLifecycleMode = config.SessionLifecycleMode
 	req.EnableHostGitOperations = config.EnableHostGitOperations
 	req.EnableSessionStore = config.EnableSessionStore
 	req.EnableSkills = config.EnableSkills
@@ -1130,19 +1469,21 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 	if storeMemory != nil {
 		req.HasMemoryStore = Bool(true)
 	}
-	req.Tools = config.Tools
+	if config.Tools != nil {
+		req.Tools = toolDefinitionsForWire(config.Tools)
+	}
 	systemMessage := c.systemMessageForMode(config.SystemMessage)
 	wireSystemMessage, transformCallbacks := extractTransformCallbacks(systemMessage)
 	req.SystemMessage = wireSystemMessage
-	availableTools, excludedTools, precedence, ferr := c.resolveToolFilterOptions(config.AvailableTools, config.ExcludedTools)
+	availableTools, excludedTools, ferr := c.resolveToolFilterOptions(config.AvailableTools, config.ExcludedTools)
 	if ferr != nil {
 		return nil, ferr
 	}
 	req.AvailableTools = availableTools
 	req.ExcludedTools = excludedTools
-	req.ToolFilterPrecedence = precedence
 	req.ExcludedBuiltInAgents = config.ExcludedBuiltInAgents
-	req.Provider = config.Provider
+	req.IncludedBuiltInAgents = config.IncludedBuiltInAgents
+	req.DefaultProvider = config.DefaultProvider
 	req.Capi = config.Capi
 	req.Providers = config.Providers
 	req.Models = config.Models
@@ -1151,6 +1492,7 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 	req.EnableCitations = config.EnableCitations
 	req.EnableFileChangeTracking = config.EnableFileChangeTracking
 	req.SessionLimits = config.SessionLimits
+	req.MaxToolTurns = config.maxToolTurns
 	req.Autopilot = config.Autopilot
 	req.IsExperimentalMode = config.EnableExperimentalMode
 	req.SkipCustomInstructions = config.SkipCustomInstructions
@@ -1214,16 +1556,16 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 		}
 		req.Commands = cmds
 	}
-	if config.OnElicitationRequest != nil {
+	if config.OnElicitationRequest != nil || config.OnAttributedElicitationRequest != nil {
 		req.RequestElicitation = Bool(true)
 	}
-	if config.OnExitPlanModeRequest != nil {
+	if config.OnExitPlanModeRequest != nil || config.OnAttributedExitPlanModeRequest != nil {
 		req.RequestExitPlanMode = Bool(true)
 	}
-	if config.OnAutoModeSwitchRequest != nil || recovery != nil {
+	if config.OnAutoModeSwitchRequest != nil || recovery {
 		req.RequestAutoModeSwitch = Bool(true)
 	}
-	if recovery != nil {
+	if recovery {
 		req.RequestAutoModeRecovery = Bool(true)
 	}
 	if config.EnableMCPApps {
@@ -1242,8 +1584,11 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 	if c.options.OnGitHubTelemetry != nil {
 		req.EnableGitHubTelemetryForwarding = Bool(true)
 	}
-	if config.OnUserInputRequest != nil {
+	if config.OnUserInputRequest != nil || config.OnAttributedUserInputRequest != nil {
 		req.RequestUserInput = Bool(true)
+	}
+	if config.OnShellAuthenticationRequest != nil {
+		req.RequestShellAuthentication = Bool(true)
 	}
 	if config.Hooks != nil && (config.Hooks.OnPreToolUse != nil ||
 		config.Hooks.OnPreMCPToolCall != nil ||
@@ -1259,7 +1604,7 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 		config.Hooks.OnSubagentStop != nil) {
 		req.Hooks = Bool(true)
 	}
-	if config.OnPermissionRequest != nil || config.OnPermissionRequestWithPrompt != nil {
+	if config.OnPermissionRequest != nil || config.OnPermissionRequestWithPrompt != nil || permissionEnvelopeHandler != nil {
 		req.RequestPermission = Bool(true)
 	}
 
@@ -1327,9 +1672,13 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 		s.registerTools(config.Tools)
 		s.registerPermissionHandler(config.OnPermissionRequest)
 		s.registerPermissionHandlerWithPrompt(config.OnPermissionRequestWithPrompt)
+		s.registerPermissionHandlerWithEnvelope(permissionEnvelopeHandler)
 		s.registerMCPAuthHandlers(config.OnMCPAuthRequest, runtimeRefreshHandler)
-		if config.OnUserInputRequest != nil {
-			s.registerUserInputHandler(config.OnUserInputRequest)
+		if handler := userInputHandlerFor(config.OnUserInputRequest, config.OnAttributedUserInputRequest); handler != nil {
+			s.registerAttributedUserInputHandler(handler)
+		}
+		if config.OnShellAuthenticationRequest != nil {
+			s.registerShellAuthenticationHandler(config.OnShellAuthenticationRequest)
 		}
 		if config.Hooks != nil {
 			s.registerHooks(config.Hooks)
@@ -1340,23 +1689,20 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 		if config.OnEvent != nil {
 			s.On(config.OnEvent)
 		}
-		if recovery != nil && recovery.OnEvent != nil {
-			s.OnWithAutoModeRecovery(recovery.OnEvent)
+		if config.OnEventWithPermissionEnvelope != nil {
+			s.OnWithPermissionEnvelope(config.OnEventWithPermissionEnvelope)
 		}
 		if len(config.Commands) > 0 {
 			s.registerCommands(config.Commands)
 		}
-		if config.OnElicitationRequest != nil {
-			s.registerElicitationHandler(config.OnElicitationRequest)
+		if handler := elicitationHandlerFor(config.OnElicitationRequest, config.OnAttributedElicitationRequest); handler != nil {
+			s.registerAttributedElicitationHandler(handler)
 		}
-		if config.OnExitPlanModeRequest != nil {
-			s.registerExitPlanModeHandler(config.OnExitPlanModeRequest)
+		if handler := exitPlanModeHandlerFor(config.OnExitPlanModeRequest, config.OnAttributedExitPlanModeRequest); handler != nil {
+			s.registerAttributedExitPlanModeHandler(handler)
 		}
 		if config.OnAutoModeSwitchRequest != nil {
-			s.registerAutoModeSwitchHandler(config.OnAutoModeSwitchRequest)
-		}
-		if recovery != nil {
-			s.registerAutoModeSwitchHandlerWithAutoModeRecovery(recovery.OnAutoModeSwitchRequest)
+			s.registerAutoModeSwitchHandler(config.OnAutoModeSwitchRequest, recovery)
 		}
 		if config.CanvasHandler != nil {
 			s.registerCanvasHandler(config.CanvasHandler)
@@ -1367,7 +1713,7 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 		if storeMemory != nil {
 			s.registerMemoryStore(storeMemory)
 		}
-		if bearerTokenProviders := collectBearerTokenProviders(config.Provider, config.Providers); bearerTokenProviders != nil {
+		if bearerTokenProviders := collectBearerTokenProviders(config.Providers); bearerTokenProviders != nil {
 			s.registerBearerTokenProviders(bearerTokenProviders)
 		}
 
@@ -1377,23 +1723,9 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 				return nil, fmt.Errorf("CreateSessionFSProvider is required in session config when SessionFS is enabled in client options")
 			}
 			provider := c.createSessionFSProvider(s, config.CreateSessionFSProvider)
-			if c.options.SessionFS.Capabilities != nil && c.options.SessionFS.Capabilities.ReadFileRange {
-				if _, ok := provider.(SessionFSReadFileRangeProvider); !ok {
-					unregisterSession(sessionID, s)
-					return nil, fmt.Errorf("SessionFS capabilities declare byte-range reads but the provider does not implement SessionFSReadFileRangeProvider")
-				}
-			}
-			if c.options.SessionFS.Capabilities != nil && c.options.SessionFS.Capabilities.Sqlite {
-				if _, ok := provider.(SessionFSSqliteProvider); !ok {
-					unregisterSession(sessionID, s)
-					return nil, fmt.Errorf("SessionFS capabilities declare SQLite support but the provider does not implement SessionFSSqliteProvider")
-				}
-			}
-			if c.options.SessionFS.Capabilities != nil && c.options.SessionFS.Capabilities.Binary {
-				if _, ok := provider.(SessionFSBinaryProvider); !ok {
-					unregisterSession(sessionID, s)
-					return nil, fmt.Errorf("SessionFS capabilities declare binary support but the provider does not implement SessionFSBinaryProvider")
-				}
+			if err := c.validateSessionFSProvider(provider); err != nil {
+				unregisterSession(sessionID, s)
+				return nil, err
 			}
 			s.clientSessionAPIs.SessionFS = c.sessionFSAdapter(sessionID, provider)
 		}
@@ -1536,13 +1868,13 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 	}
 	session.setCapabilities(response.Capabilities)
 	failSetup := func(err error) (*Session, error) {
-		if useServerGeneratedID && recovery != nil {
+		if useServerGeneratedID && recovery {
 			return nil, c.cleanupFailedSession(ctx, session, err, true, true)
 		}
 		unregisterSession(registeredSessionID, session)
 		return nil, err
 	}
-	if recovery != nil {
+	if recovery {
 		if registrationID != "" {
 			session.setGitHubTokenProviderRegistrationRelease(func() {
 				c.unregisterGitHubTokenProvider(registrationID)
@@ -1571,7 +1903,7 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 		CoauthorEnabled:        config.CoauthorEnabled,
 		ManageScheduleEnabled:  config.ManageScheduleEnabled,
 		IncludedBuiltinSkills:  config.IncludedBuiltinSkills,
-	}, useServerGeneratedID && recovery != nil); err != nil {
+	}, useServerGeneratedID && recovery); err != nil {
 		return failSetup(err)
 	}
 
@@ -1587,50 +1919,26 @@ func (c *Client) createSession(ctx context.Context, config *SessionConfig, runti
 	return session, nil
 }
 
-// ResumeSession resumes an existing conversation session by its ID.
-//
-// This is a convenience method that calls [Client.ResumeSessionWithOptions].
-// Example:
-//
-//	session, err := client.ResumeSession(context.Background(), "session-123", &copilot.ResumeSessionConfig{
-//	    OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-//	})
-func (c *Client) ResumeSession(ctx context.Context, sessionID string, config *ResumeSessionConfig) (*Session, error) {
-	return c.ResumeSessionWithOptions(ctx, sessionID, config)
+// ResumeSession resumes an existing conversation with its history and configuration.
+func (c *Client) ResumeSession(ctx context.Context, sessionID string, input *ResumeSessionOptions) (*Session, error) {
+	return c.resumeSession(ctx, sessionID, input.normalize())
 }
 
-// ResumeSessionWithOptions resumes an existing conversation session with additional configuration.
-//
-// This allows you to continue a previous conversation, maintaining all conversation history.
-// The session must have been previously created and not deleted.
-//
-// Example:
-//
-//	session, err := client.ResumeSessionWithOptions(context.Background(), "session-123", &copilot.ResumeSessionConfig{
-//	    OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-//	    Tools: []copilot.Tool{myNewTool},
-//	})
-func (c *Client) ResumeSessionWithOptions(ctx context.Context, sessionID string, config *ResumeSessionConfig) (*Session, error) {
-	return c.resumeSession(ctx, sessionID, config, nil, nil)
+// ResumeSessionWithLifecycleMode resumes a session with an explicit end-hook lifecycle.
+// An empty mode inherits the host default. Resident and cloud sessions ignore the mode.
+func (c *Client) ResumeSessionWithLifecycleMode(ctx context.Context, sessionID string, input *ResumeSessionOptions, mode SessionLifecycleMode) (*Session, error) {
+	config := input.normalize()
+	config.SessionLifecycleMode = mode
+	return c.resumeSession(ctx, sessionID, config)
 }
 
-// ResumeSessionWithAutoModeRecovery resumes a session and re-enrolls its
-// recovery-aware Auto switch handler. The runtime must acknowledge enrollment.
-func (c *Client) ResumeSessionWithAutoModeRecovery(ctx context.Context, sessionID string, config *ResumeSessionConfig, options *AutoModeRecoveryOptions) (*Session, error) {
-	if options == nil || options.OnAutoModeSwitchRequest == nil {
+func (c *Client) resumeSession(ctx context.Context, sessionID string, config *resumeOptions) (*Session, error) {
+	runtimeRefreshHandler := config.OnMCPAuthRuntimeRefresh
+	permissionEnvelopeHandler := config.OnPermissionRequestWithEnvelope
+	recovery := config.AutoModeRecovery
+	if recovery && config.OnAutoModeSwitchRequest == nil {
 		return nil, fmt.Errorf("AutoModeRecovery requires OnAutoModeSwitchRequest")
 	}
-	return c.resumeSession(ctx, sessionID, config, options.MCPAuthRuntimeRefreshHandler, options)
-}
-
-// ResumeSessionWithMCPAuthRuntimeRefresh resumes a session using the opt-in MCP
-// auth handler instead of config.OnMCPAuthRequest. A nil handler uses the legacy
-// callback. All other options and session lifecycle behavior match ResumeSessionWithOptions.
-func (c *Client) ResumeSessionWithMCPAuthRuntimeRefresh(ctx context.Context, sessionID string, config *ResumeSessionConfig, handler MCPAuthRuntimeRefreshHandler) (*Session, error) {
-	return c.resumeSession(ctx, sessionID, config, handler, nil)
-}
-
-func (c *Client) resumeSession(ctx context.Context, sessionID string, config *ResumeSessionConfig, runtimeRefreshHandler MCPAuthRuntimeRefreshHandler, recovery *AutoModeRecoveryOptions) (*Session, error) {
 	requestedSessionID := sessionID
 	operationSessionID := requestedSessionID
 	unlockSession, err := c.lockSessionOperation(ctx, operationSessionID)
@@ -1645,9 +1953,6 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 
 	if err := c.waitForAutoModeRecoveryCleanup(ctx, operationSessionID); err != nil {
 		return nil, err
-	}
-	if config == nil {
-		config = &ResumeSessionConfig{}
 	}
 	if config.GitHubToken != "" && config.GitHubTokenProvider != nil {
 		return nil, fmt.Errorf("GitHubToken and GitHubTokenProvider cannot be used together")
@@ -1665,15 +1970,15 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 		return nil, err
 	}
 
-	resolveAliases := recovery != nil && c.options.SessionFS == nil
+	resolveAliases := recovery && c.options.SessionFS == nil
 	if resolveAliases && isAbbreviatedUUIDPrefix(requestedSessionID) {
 		// Resolve persisted uniqueness before replacing callbacks, and pin the
 		// full ID so resume cannot resolve the prefix to another session later.
-		lookup := &rpc.SessionsFindByPrefixOptions{Prefix: requestedSessionID}
+		lookup := &rpc.SessionsFindByPrefixRequest{Prefix: requestedSessionID}
 		if config.ConfigDirectory != "" {
 			lookup.ConfigDir = &config.ConfigDirectory
 		}
-		resolved, err := rpc.NewServerRPC(transport).Sessions.FindByPrefixWithOptions(ctx, lookup)
+		resolved, err := rpc.NewServerRPC(transport).Sessions.FindByPrefix(ctx, lookup)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve session prefix: %w", err)
 		}
@@ -1709,8 +2014,10 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	systemMessage := c.systemMessageForMode(config.SystemMessage)
 	wireSystemMessage, transformCallbacks := extractTransformCallbacks(systemMessage)
 	req.SystemMessage = wireSystemMessage
-	req.Tools = config.Tools
-	req.Provider = config.Provider
+	if config.Tools != nil {
+		req.Tools = toolDefinitionsForWire(config.Tools)
+	}
+	req.DefaultProvider = config.DefaultProvider
 	req.Capi = config.Capi
 	req.Providers = config.Providers
 	req.Models = config.Models
@@ -1722,17 +2029,18 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	req.CoauthorEnabled = config.CoauthorEnabled
 	req.ManageScheduleEnabled = config.ManageScheduleEnabled
 	req.ModelCapabilities = config.ModelCapabilities
-	availableTools, excludedTools, precedence, ferr := c.resolveToolFilterOptions(config.AvailableTools, config.ExcludedTools)
+	availableTools, excludedTools, ferr := c.resolveToolFilterOptions(config.AvailableTools, config.ExcludedTools)
 	if ferr != nil {
 		return nil, ferr
 	}
 	req.AvailableTools = availableTools
 	req.ExcludedTools = excludedTools
-	req.ToolFilterPrecedence = precedence
 	req.ExcludedBuiltInAgents = config.ExcludedBuiltInAgents
+	req.IncludedBuiltInAgents = config.IncludedBuiltInAgents
 	req.EnableCitations = config.EnableCitations
 	req.EnableFileChangeTracking = config.EnableFileChangeTracking
 	req.SessionLimits = config.SessionLimits
+	req.MaxToolTurns = config.maxToolTurns
 	req.Autopilot = config.Autopilot
 	if config.Streaming != nil {
 		req.Streaming = config.Streaming
@@ -1745,8 +2053,11 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	if c.options.OnGitHubTelemetry != nil {
 		req.EnableGitHubTelemetryForwarding = Bool(true)
 	}
-	if config.OnUserInputRequest != nil {
+	if config.OnUserInputRequest != nil || config.OnAttributedUserInputRequest != nil {
 		req.RequestUserInput = Bool(true)
+	}
+	if config.OnShellAuthenticationRequest != nil {
+		req.RequestShellAuthentication = Bool(true)
 	}
 	if config.Hooks != nil && (config.Hooks.OnPreToolUse != nil ||
 		config.Hooks.OnPreMCPToolCall != nil ||
@@ -1766,11 +2077,15 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	req.AdditionalDirectories = config.AdditionalDirectories
 	req.ConfigDir = config.ConfigDirectory
 	req.EnableConfigDiscovery = config.EnableConfigDiscovery
+	req.ExtensionSources = config.ExtensionSources
+	req.ExtensionPaths = config.ExtensionPaths
 	req.SkipEmbeddingRetrieval = config.SkipEmbeddingRetrieval
 	req.EmbeddingCacheStorage = config.EmbeddingCacheStorage
 	req.OrganizationCustomInstructions = config.OrganizationCustomInstructions
 	req.EnableOnDemandInstructionDiscovery = config.EnableOnDemandInstructionDiscovery
 	req.EnableFileHooks = config.EnableFileHooks
+	req.EnableHostHooks = config.EnableHostHooks
+	req.SessionLifecycleMode = config.SessionLifecycleMode
 	req.EnableHostGitOperations = config.EnableHostGitOperations
 	req.EnableSessionStore = config.EnableSessionStore
 	req.EnableSkills = config.EnableSkills
@@ -1830,7 +2145,7 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	req.InteractiveUser = config.InteractiveUser
 	req.PermissionMode = config.PermissionMode
 	req.ManagedSettings = config.ManagedSettings
-	if config.OnPermissionRequest != nil || config.OnPermissionRequestWithPrompt != nil {
+	if config.OnPermissionRequest != nil || config.OnPermissionRequestWithPrompt != nil || permissionEnvelopeHandler != nil {
 		req.RequestPermission = Bool(true)
 	}
 
@@ -1841,16 +2156,16 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 		}
 		req.Commands = cmds
 	}
-	if config.OnElicitationRequest != nil {
+	if config.OnElicitationRequest != nil || config.OnAttributedElicitationRequest != nil {
 		req.RequestElicitation = Bool(true)
 	}
-	if config.OnExitPlanModeRequest != nil {
+	if config.OnExitPlanModeRequest != nil || config.OnAttributedExitPlanModeRequest != nil {
 		req.RequestExitPlanMode = Bool(true)
 	}
-	if config.OnAutoModeSwitchRequest != nil || recovery != nil {
+	if config.OnAutoModeSwitchRequest != nil || recovery {
 		req.RequestAutoModeSwitch = Bool(true)
 	}
-	if recovery != nil {
+	if recovery {
 		req.RequestAutoModeRecovery = Bool(true)
 	}
 	if config.EnableMCPApps {
@@ -1874,9 +2189,13 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	session.registerTools(config.Tools)
 	session.registerPermissionHandler(config.OnPermissionRequest)
 	session.registerPermissionHandlerWithPrompt(config.OnPermissionRequestWithPrompt)
+	session.registerPermissionHandlerWithEnvelope(permissionEnvelopeHandler)
 	session.registerMCPAuthHandlers(config.OnMCPAuthRequest, runtimeRefreshHandler)
-	if config.OnUserInputRequest != nil {
-		session.registerUserInputHandler(config.OnUserInputRequest)
+	if handler := userInputHandlerFor(config.OnUserInputRequest, config.OnAttributedUserInputRequest); handler != nil {
+		session.registerAttributedUserInputHandler(handler)
+	}
+	if config.OnShellAuthenticationRequest != nil {
+		session.registerShellAuthenticationHandler(config.OnShellAuthenticationRequest)
 	}
 	if config.Hooks != nil {
 		session.registerHooks(config.Hooks)
@@ -1887,23 +2206,20 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	if config.OnEvent != nil {
 		session.On(config.OnEvent)
 	}
-	if recovery != nil && recovery.OnEvent != nil {
-		session.OnWithAutoModeRecovery(recovery.OnEvent)
+	if config.OnEventWithPermissionEnvelope != nil {
+		session.OnWithPermissionEnvelope(config.OnEventWithPermissionEnvelope)
 	}
 	if len(config.Commands) > 0 {
 		session.registerCommands(config.Commands)
 	}
-	if config.OnElicitationRequest != nil {
-		session.registerElicitationHandler(config.OnElicitationRequest)
+	if handler := elicitationHandlerFor(config.OnElicitationRequest, config.OnAttributedElicitationRequest); handler != nil {
+		session.registerAttributedElicitationHandler(handler)
 	}
-	if config.OnExitPlanModeRequest != nil {
-		session.registerExitPlanModeHandler(config.OnExitPlanModeRequest)
+	if handler := exitPlanModeHandlerFor(config.OnExitPlanModeRequest, config.OnAttributedExitPlanModeRequest); handler != nil {
+		session.registerAttributedExitPlanModeHandler(handler)
 	}
 	if config.OnAutoModeSwitchRequest != nil {
-		session.registerAutoModeSwitchHandler(config.OnAutoModeSwitchRequest)
-	}
-	if recovery != nil {
-		session.registerAutoModeSwitchHandlerWithAutoModeRecovery(recovery.OnAutoModeSwitchRequest)
+		session.registerAutoModeSwitchHandler(config.OnAutoModeSwitchRequest, recovery)
 	}
 	if config.CanvasHandler != nil {
 		session.registerCanvasHandler(config.CanvasHandler)
@@ -1914,7 +2230,7 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	if storeMemory != nil {
 		session.registerMemoryStore(storeMemory)
 	}
-	if bearerTokenProviders := collectBearerTokenProviders(config.Provider, config.Providers); bearerTokenProviders != nil {
+	if bearerTokenProviders := collectBearerTokenProviders(config.Providers); bearerTokenProviders != nil {
 		session.registerBearerTokenProviders(bearerTokenProviders)
 	}
 
@@ -1924,23 +2240,9 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 			return nil, fmt.Errorf("CreateSessionFSProvider is required in session config when SessionFS is enabled in client options")
 		}
 		provider := c.createSessionFSProvider(session, config.CreateSessionFSProvider)
-		if c.options.SessionFS.Capabilities != nil && c.options.SessionFS.Capabilities.ReadFileRange {
-			if _, ok := provider.(SessionFSReadFileRangeProvider); !ok {
-				session.stopEventProcessing()
-				return nil, fmt.Errorf("SessionFS capabilities declare byte-range reads but the provider does not implement SessionFSReadFileRangeProvider")
-			}
-		}
-		if c.options.SessionFS.Capabilities != nil && c.options.SessionFS.Capabilities.Sqlite {
-			if _, ok := provider.(SessionFSSqliteProvider); !ok {
-				session.stopEventProcessing()
-				return nil, fmt.Errorf("SessionFS capabilities declare SQLite support but the provider does not implement SessionFSSqliteProvider")
-			}
-		}
-		if c.options.SessionFS.Capabilities != nil && c.options.SessionFS.Capabilities.Binary {
-			if _, ok := provider.(SessionFSBinaryProvider); !ok {
-				session.stopEventProcessing()
-				return nil, fmt.Errorf("SessionFS capabilities declare binary support but the provider does not implement SessionFSBinaryProvider")
-			}
+		if err := c.validateSessionFSProvider(provider); err != nil {
+			session.stopEventProcessing()
+			return nil, err
 		}
 		session.clientSessionAPIs.SessionFS = c.sessionFSAdapter(sessionID, provider)
 	}
@@ -2053,7 +2355,7 @@ func (c *Client) resumeSession(ctx context.Context, sessionID string, config *Re
 	session.permissionModeResult = response.PermissionModeResult
 	session.setOpenCanvases(response.OpenCanvases)
 	session.setCapabilities(response.Capabilities)
-	if recovery != nil {
+	if recovery {
 		if registrationID != "" {
 			session.setGitHubTokenProviderRegistrationRelease(func() {
 				c.unregisterGitHubTokenProvider(registrationID)
@@ -2261,7 +2563,7 @@ func requestSessionDeletion(ctx context.Context, transport *jsonrpc2.Client, ses
 //	    log.Fatal(err)
 //	}
 //	if lastID != nil {
-//	    session, err := client.ResumeSession(context.Background(), *lastID, &copilot.ResumeSessionConfig{
+//	    session, err := client.ResumeSession(context.Background(), *lastID, &copilot.ResumeSessionOptions{
 //	        OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
 //	    })
 //	}
@@ -2352,6 +2654,84 @@ func (c *Client) SetForegroundSessionID(ctx context.Context, sessionID string) e
 	}
 
 	return nil
+}
+
+// SetExtensionHostStateNotificationsEnabled enables or disables extension-state
+// notifications on the original SDK runtime controller.
+// Subscribe with OnExtensionHostStateChanged before enabling notifications.
+// Other application callbacks keep their current settings.
+// The runtime rejects callers that do not own the original controller.
+func (c *Client) SetExtensionHostStateNotificationsEnabled(ctx context.Context, enabled bool) error {
+	transport, err := c.ensureConnected(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = rpc.NewInternalServerRPC(transport).Host.Callbacks().RegisterApplication(ctx, &rpc.HostApplicationCallbacksRegisterRequest{
+		ExtensionHostStateChanged: &enabled,
+	})
+	return err
+}
+
+// OnExtensionHostStateChanged observes extension-state changes on the original runtime controller.
+// This method only registers a local observer; it does not start or contact the runtime.
+// IDE hosts use the session ID to refresh canonical extension status.
+// Observers run in registration order outside the RPC reader.
+// The returned function removes only this subscription, including queued delivery.
+// A callback that already started can finish.
+func (c *Client) OnExtensionHostStateChanged(handler func(sessionID string)) func() {
+	c.lifecycleHandlersMux.Lock()
+	if c.extensionHostStateHandlers == nil {
+		c.extensionHostStateHandlers = make(map[uint64]func(string))
+	}
+	id := c.nextExtensionHostStateHandlerID
+	c.nextExtensionHostStateHandlerID++
+	c.extensionHostStateHandlers[id] = handler
+	c.lifecycleHandlersMux.Unlock()
+	return func() {
+		c.lifecycleHandlersMux.Lock()
+		delete(c.extensionHostStateHandlers, id)
+		c.lifecycleHandlersMux.Unlock()
+	}
+}
+
+func (c *Client) handleExtensionHostStateChanged(event rpc.HostRetainSessionRequest, connectionClosed <-chan struct{}, tail *<-chan struct{}) {
+	c.lifecycleHandlersMux.Lock()
+	previous := *tail
+	done := make(chan struct{})
+	*tail = done
+	handlers := make([]uint64, 0, len(c.extensionHostStateHandlers))
+	for id := range c.extensionHostStateHandlers {
+		handlers = append(handlers, id)
+	}
+	c.lifecycleHandlersMux.Unlock()
+	go func() {
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		sort.Slice(handlers, func(i, j int) bool { return handlers[i] < handlers[j] })
+		for _, id := range handlers {
+			select {
+			case <-connectionClosed:
+				return
+			default:
+			}
+			c.lifecycleHandlersMux.Lock()
+			handler, active := c.extensionHostStateHandlers[id]
+			c.lifecycleHandlersMux.Unlock()
+			if !active {
+				continue
+			}
+			func() {
+				defer func() {
+					if failure := recover(); failure != nil {
+						log.Printf("Extension-state observer failed: %v", failure)
+					}
+				}()
+				handler(event.SessionID)
+			}()
+		}
+	}()
 }
 
 // On subscribes to all session lifecycle events.
@@ -2452,10 +2832,11 @@ func (c *Client) handleLifecycleEvent(event SessionLifecycleEvent) {
 // RuntimePort returns the TCP port the runtime is listening on.
 // Returns 0 if the client is not connected or using stdio transport.
 func (c *Client) RuntimePort() int {
-	return c.actualPort
+	return int(c.actualPort.Load())
 }
 
 // Ping sends a ping request to the server to verify connectivity.
+// It starts the client if needed.
 //
 // The message parameter is optional and will be echoed back in the response.
 // Returns a PingResponse containing the message and server timestamp, or an error.
@@ -2469,11 +2850,15 @@ func (c *Client) RuntimePort() int {
 //	    log.Printf("Server responded at %s", resp.Timestamp)
 //	}
 func (c *Client) Ping(ctx context.Context, message string) (*PingResponse, error) {
-	if c.client == nil {
-		return nil, fmt.Errorf("client not connected")
+	transport, err := c.ensureConnected(ctx)
+	if err != nil {
+		return nil, err
 	}
+	return ping(ctx, transport, message)
+}
 
-	result, err := c.client.Request(ctx, "ping", pingRequest{Message: message})
+func ping(ctx context.Context, transport *jsonrpc2.Client, message string) (*PingResponse, error) {
+	result, err := transport.Request(ctx, "ping", pingRequest{Message: message})
 	if err != nil {
 		return nil, err
 	}
@@ -2485,13 +2870,15 @@ func (c *Client) Ping(ctx context.Context, message string) (*PingResponse, error
 	return &response, nil
 }
 
-// GetStatus returns CLI status including version and protocol information
+// GetStatus returns CLI status including version and protocol information,
+// starting the client if needed.
 func (c *Client) GetStatus(ctx context.Context) (*GetStatusResponse, error) {
-	if c.client == nil {
-		return nil, fmt.Errorf("client not connected")
+	transport, err := c.ensureConnected(ctx)
+	if err != nil {
+		return nil, err
 	}
 
-	result, err := c.client.Request(ctx, "status.get", getStatusRequest{})
+	result, err := transport.Request(ctx, "status.get", getStatusRequest{})
 	if err != nil {
 		return nil, err
 	}
@@ -2503,13 +2890,14 @@ func (c *Client) GetStatus(ctx context.Context) (*GetStatusResponse, error) {
 	return &response, nil
 }
 
-// GetAuthStatus returns current authentication status
+// GetAuthStatus returns current authentication status, starting the client if needed.
 func (c *Client) GetAuthStatus(ctx context.Context) (*GetAuthStatusResponse, error) {
-	if c.client == nil {
-		return nil, fmt.Errorf("client not connected")
+	transport, err := c.ensureConnected(ctx)
+	if err != nil {
+		return nil, err
 	}
 
-	result, err := c.client.Request(ctx, "auth.getStatus", getAuthStatusRequest{})
+	result, err := transport.Request(ctx, "auth.getStatus", getAuthStatusRequest{})
 	if err != nil {
 		return nil, err
 	}
@@ -2523,21 +2911,44 @@ func (c *Client) GetAuthStatus(ctx context.Context) (*GetAuthStatusResponse, err
 
 // ListModels returns available models with their metadata.
 //
+// The returned auto model carries no routing tiers. Its Auto routing
+// preferences, including the Copilot Fusion tiers, are in the Auto metadata
+// of the result of c.RPC.Models.List.
+//
 // Results are cached after the first successful call to avoid rate limiting.
 // The cache is cleared when the client disconnects.
-func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
+// It starts the client if needed, unless a custom OnListModels handler is configured.
+func (c *Client) ListModels(ctx context.Context) ([]Model, error) {
+	var transport *jsonrpc2.Client
+	if c.onListModels == nil {
+		var err error
+		// Startup and failed-start cleanup must not wait on the models lock.
+		transport, err = c.ensureConnected(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Use mutex for locking to prevent race condition with concurrent calls
 	c.modelsCacheMux.Lock()
 	defer c.modelsCacheMux.Unlock()
 
+	if transport != nil {
+		c.transportMux.Lock()
+		current := c.startup == nil && c.client == transport && c.stopsInProgress == 0
+		c.transportMux.Unlock()
+		if !current {
+			return nil, errors.New("client not connected")
+		}
+	}
+
 	// Check cache (already inside lock)
 	if c.modelsCache != nil {
-		result := make([]ModelInfo, len(c.modelsCache))
+		result := make([]Model, len(c.modelsCache))
 		copy(result, c.modelsCache)
 		return result, nil
 	}
 
-	var models []ModelInfo
+	var models []Model
 	if c.onListModels != nil {
 		// Use custom handler instead of CLI RPC
 		var err error
@@ -2546,16 +2957,13 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 			return nil, err
 		}
 	} else {
-		if c.client == nil {
-			return nil, fmt.Errorf("client not connected")
-		}
 		// Cache miss - fetch from backend while holding lock
-		result, err := c.client.Request(ctx, "models.list", listModelsRequest{})
+		result, err := transport.Request(ctx, "models.list", listModelsRequest{})
 		if err != nil {
 			return nil, err
 		}
 
-		var response listModelsResponse
+		var response rpc.ModelList
 		if err := json.Unmarshal(result, &response); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal models response: %w", err)
 		}
@@ -2563,23 +2971,122 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	}
 
 	// Update cache before releasing lock (copy to prevent external mutation)
-	cache := make([]ModelInfo, len(models))
+	cache := make([]Model, len(models))
 	copy(cache, models)
 	c.modelsCache = cache
 
 	// Return a copy to prevent cache mutation
-	result := make([]ModelInfo, len(models))
+	result := make([]Model, len(models))
 	copy(result, models)
 	return result, nil
 }
 
 // minProtocolVersion is the minimum protocol version this SDK can communicate with.
-const minProtocolVersion = 3
+const minProtocolVersion = 4
 
 // runtimeShutdownTimeout is a variable so tests can shorten it.
 var runtimeShutdownTimeout = 10 * time.Second
 
 const processExitTimeout = 10 * time.Second
+
+// unansweredShutdownTerminateTimeout is how long Stop waits for a TCP process to
+// exit after SIGTERM when the runtime did not answer runtime.shutdown.
+const unansweredShutdownTerminateTimeout = 2 * time.Second
+
+// processExitPollInterval is how often Stop checks whether a TCP process it sent
+// SIGTERM has exited while a process that one started still holds its output.
+const processExitPollInterval = 50 * time.Millisecond
+
+// processOutputDrainTimeout bounds how long waiting for a stdio runtime that has
+// exited also waits for its output to close. A process the runtime started can
+// inherit its stdout and stderr and hold them open after the runtime exits.
+const processOutputDrainTimeout = time.Second
+
+// processStdout bounds reads left waiting on inherited stdout after the runtime
+// exits, without closing output while the RPC reader is dispatching a callback.
+type processStdout struct {
+	io.ReadCloser
+	mu      sync.Mutex
+	closed  chan struct{}
+	exited  bool
+	reading bool
+	timer   *time.Timer
+}
+
+func newProcessStdout(stdout io.ReadCloser, processDone <-chan struct{}) *processStdout {
+	r := &processStdout{ReadCloser: stdout, closed: make(chan struct{})}
+	go func() {
+		select {
+		case <-processDone:
+			r.mu.Lock()
+			r.exited = true
+			if r.reading {
+				r.startReadTimer()
+			}
+			r.mu.Unlock()
+		case <-r.closed:
+		}
+	}()
+	return r
+}
+
+func (r *processStdout) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.reading = true
+	if r.exited {
+		r.startReadTimer()
+	}
+	r.mu.Unlock()
+
+	n, err := r.ReadCloser.Read(p)
+	r.mu.Lock()
+	r.reading = false
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	r.mu.Unlock()
+	if err != nil {
+		if closeErr := r.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	return n, err
+}
+
+// Called with mu held. Timer identity prevents a completed read's timer from
+// closing the pipe after the next read has started.
+func (r *processStdout) startReadTimer() {
+	var timer *time.Timer
+	timer = time.AfterFunc(processOutputDrainTimeout, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.timer == timer {
+			_ = r.closeLocked()
+		}
+	})
+	r.timer = timer
+}
+
+func (r *processStdout) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closeLocked()
+}
+
+func (r *processStdout) closeLocked() error {
+	select {
+	case <-r.closed:
+		return nil
+	default:
+		close(r.closed)
+	}
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	return r.ReadCloser.Close()
+}
 
 // verifyProtocolVersion sends the `connect` handshake (carrying the optional token) and
 // verifies the server's protocol version. Falls back to `ping` against legacy servers
@@ -2597,7 +3104,9 @@ func (c *Client) verifyProtocolVersion(ctx context.Context) error {
 		tokenPtr = &t
 	}
 	connectReq := &connectHandshakeRequest{
-		Token: tokenPtr,
+		GitHubClientID:     c.options.gitHubClientID,
+		GitHubClientSecret: c.options.gitHubClientSecret,
+		Token:              tokenPtr,
 		SupportedTaskKinds: []rpc.TaskKind{
 			rpc.TaskKindAgent,
 			rpc.TaskKindClient,
@@ -2606,8 +3115,9 @@ func (c *Client) verifyProtocolVersion(ctx context.Context) error {
 	}
 	if c.options.Entra != nil {
 		connectReq.Entra = &rpc.EntraAuthConfig{
-			ClientID:    c.options.Entra.ClientID,
-			MatsAppName: c.options.Entra.MatsAppName,
+			ClientID:             c.options.Entra.ClientID,
+			MatsAppName:          c.options.Entra.MatsAppName,
+			OneAuthApplicationID: c.options.Entra.OneAuthApplicationID,
 		}
 		if c.options.Entra.TokenProvider != nil {
 			connectReq.EntraTokenProvider = Bool(true)
@@ -2628,12 +3138,16 @@ func (c *Client) verifyProtocolVersion(ctx context.Context) error {
 	if err != nil {
 		var rpcErr *jsonrpc2.Error
 		if errors.As(err, &rpcErr) && (rpcErr.Code == jsonrpc2.ErrMethodNotFound.Code || rpcErr.Message == "Unhandled method connect") {
+			if connectReq.GitHubClientID != "" {
+				return fmt.Errorf("this runtime does not support GitHub OAuth client configuration: %w", err)
+			}
 			if c.options.Entra != nil {
 				return fmt.Errorf("this runtime does not support Entra client configuration: %w", err)
 			}
 			// Legacy server without `connect`; fall back to `ping`. A token, if any,
-			// is silently dropped — the legacy server can't enforce one.
-			pingResult, perr := c.Ping(ctx, "")
+			// is silently dropped — the legacy server can't enforce one. Ping would
+			// wait for this Start to publish the transport, so use it directly.
+			pingResult, perr := ping(ctx, c.client, "")
 			if perr != nil {
 				return perr
 			}
@@ -2667,6 +3181,8 @@ func (c *Client) verifyProtocolVersion(ctx context.Context) error {
 }
 
 type connectHandshakeRequest struct {
+	GitHubClientID                  string                 `json:"githubClientId,omitempty"`
+	GitHubClientSecret              *string                `json:"githubClientSecret,omitempty"`
 	Entra                           *rpc.EntraAuthConfig   `json:"entra,omitempty"`
 	EntraTokenProvider              *bool                  `json:"entraTokenProvider,omitempty"`
 	Token                           *string                `json:"token,omitempty"`
@@ -2758,17 +3274,21 @@ func (c *Client) startCLIServer(ctx context.Context) error {
 		args = append([]string{cliPath}, args...)
 	}
 
+	command, err = lookPathInEnvironment(command, c.environment, c.workingDirectory)
+	if err != nil {
+		return fmt.Errorf("failed to start CLI server: %w", err)
+	}
 	c.process = exec.Command(command, args...)
 
 	// Configure platform-specific process attributes (e.g., hide window on Windows)
 	configureProcAttr(c.process)
 
 	// Set working directory if specified
-	if c.options.WorkingDirectory != "" {
-		c.process.Dir = c.options.WorkingDirectory
+	if c.workingDirectory != "" {
+		c.process.Dir = c.workingDirectory
 	}
 
-	c.process.Env = append([]string{}, c.options.Env...)
+	c.process.Env = append([]string{}, c.environment...)
 	for key, value := range c.options.InternalTestOptions.environment() {
 		c.process.Env = setEnvValue(c.process.Env, key, value)
 	}
@@ -2792,34 +3312,8 @@ func (c *Client) startCLIServer(ctx context.Context) error {
 		c.process.Env = setEnvValue(c.process.Env, "COPILOT_RUNTIME_PROCESS_FILE_LOGGING", "1")
 	}
 
-	if c.options.Telemetry != nil {
-		t := c.options.Telemetry
-		c.process.Env = setEnvValue(c.process.Env, "COPILOT_OTEL_ENABLED", "true")
-		if t.OTLPEndpoint != "" {
-			c.process.Env = setEnvValue(c.process.Env, "OTEL_EXPORTER_OTLP_ENDPOINT", t.OTLPEndpoint)
-		}
-		if t.OTLPProtocol != "" {
-			c.process.Env = setEnvValue(c.process.Env, "OTEL_EXPORTER_OTLP_PROTOCOL", t.OTLPProtocol)
-		}
-		if t.FilePath != "" {
-			c.process.Env = setEnvValue(c.process.Env, "COPILOT_OTEL_FILE_EXPORTER_PATH", t.FilePath)
-		}
-		if t.ExporterType != "" {
-			c.process.Env = setEnvValue(c.process.Env, "COPILOT_OTEL_EXPORTER_TYPE", t.ExporterType)
-		}
-		if t.SourceName != "" {
-			c.process.Env = setEnvValue(c.process.Env, "COPILOT_OTEL_SOURCE_NAME", t.SourceName)
-		}
-		if t.CaptureContent != nil {
-			val := "false"
-			mode := "NO_CONTENT"
-			if *t.CaptureContent {
-				val = "true"
-				mode = "SPAN_ONLY"
-			}
-			c.process.Env = setEnvValue(c.process.Env, "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT", mode)
-			c.process.Env = setEnvValue(c.process.Env, "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", val)
-		}
+	for key, value := range c.options.Telemetry.environment() {
+		c.process.Env = setEnvValue(c.process.Env, key, value)
 	}
 
 	if c.useStdio {
@@ -2829,14 +3323,24 @@ func (c *Client) startCLIServer(ctx context.Context) error {
 			return fmt.Errorf("failed to create stdin pipe: %w", err)
 		}
 
-		stdout, err := c.process.StdoutPipe()
+		// Wait closes StdoutPipe before the independent RPC reader has
+		// necessarily drained it. Let the RPC client own the read end instead.
+		stdout, stdoutWriter, err := os.Pipe()
 		if err != nil {
+			_ = stdin.Close()
 			return fmt.Errorf("failed to create stdout pipe: %w", err)
 		}
+		defer stdoutWriter.Close()
+		c.process.Stdout = stdoutWriter
 
 		c.process.Stderr = truncbuffer.NewTruncBuffer(stderrBufferSize)
+		// Without a bound, Wait keeps copying stderr while a process the runtime
+		// started holds it, so processDone never reports the exit and Start
+		// keeps the dead connection.
+		c.process.WaitDelay = processOutputDrainTimeout
 
 		if err := c.process.Start(); err != nil {
+			_ = stdout.Close()
 			return c.startFailure(err)
 		}
 
@@ -2844,9 +3348,8 @@ func (c *Client) startCLIServer(ctx context.Context) error {
 		c.monitorProcess()
 
 		// Create JSON-RPC client immediately
-		c.client = jsonrpc2.NewClient(stdin, stdout)
-		c.client.SetProcessDone(c.processDone, c.processErrorPtr)
-		c.client.SetOnClose(c.handleConnectionClose)
+		c.client = jsonrpc2.NewClient(stdin, newProcessStdout(stdout, c.processDone))
+		c.client.SetProcessDone(c.processDone, c.processErrorPtr, c.process.WaitDelay)
 		c.RPC = rpc.NewServerRPC(c.client)
 		c.internalRPC = rpc.NewInternalServerRPC(c.client)
 		c.setupNotificationHandler()
@@ -2904,7 +3407,7 @@ func (c *Client) startCLIServer(ctx context.Context) error {
 							killErr := c.killProcess()
 							return errors.Join(fmt.Errorf("failed to parse port: %w", err), killErr)
 						}
-						c.actualPort = port
+						c.actualPort.Store(int64(port))
 						return nil
 					}
 				}
@@ -2917,12 +3420,12 @@ func (c *Client) startCLIServer(ctx context.Context) error {
 // to its FFI byte streams.
 func (c *Client) startInProcess(ctx context.Context) error {
 	if !inProcessAvailable {
-		return errors.New("in-process transport unavailable: rebuild with -tags copilot_inprocess on a supported platform")
+		return errors.New("in-process transport unavailable: supported hosts are macOS, Linux, and Windows on amd64 or arm64 without the copilot_no_inprocess build tag; select SpawnedStdioConnection, SpawnedTCPConnection, TCPConnection, or set COPILOT_SDK_DEFAULT_CONNECTION=stdio")
 	}
 
 	cliEntrypoint := c.cliPath
 	if cliEntrypoint == "" {
-		cliEntrypoint = getEnvValue(c.options.Env, "COPILOT_CLI_PATH")
+		cliEntrypoint = getEnvValue(c.environment, "COPILOT_CLI_PATH")
 	}
 	runtimePath := cliEntrypoint
 	if runtimePath == "" {
@@ -2936,7 +3439,7 @@ func (c *Client) startInProcess(ctx context.Context) error {
 		return errors.New("in-process runtime unavailable: build with the bundled embedded runtime or set COPILOT_CLI_PATH to a compatible runtime package")
 	}
 
-	integrationID := strings.TrimSpace(getEnvValue(c.options.Env, "GITHUB_COPILOT_INTEGRATION_ID"))
+	integrationID := strings.TrimSpace(getEnvValue(c.environment, "GITHUB_COPILOT_INTEGRATION_ID"))
 	config := c.inProcessHostConfig(integrationID)
 
 	host, err := createInProcessHost(runtimePath, cliEntrypoint, config)
@@ -2967,7 +3470,6 @@ func (c *Client) startInProcess(ctx context.Context) error {
 	}
 
 	c.client = jsonrpc2.NewClient(host.Writer(), host.Reader())
-	c.client.SetOnClose(c.handleConnectionClose)
 	c.RPC = rpc.NewServerRPC(c.client)
 	c.internalRPC = rpc.NewInternalServerRPC(c.client)
 	c.setupNotificationHandler()
@@ -2999,8 +3501,8 @@ func (c *Client) inProcessHostConfig(cliLoginSyncIntegrationID string) inProcess
 		args = append(args, "--cli-login-sync-integration-id="+cliLoginSyncIntegrationID)
 	}
 
-	environment := make(map[string]string, len(c.options.Env))
-	for _, entry := range c.options.Env {
+	environment := make(map[string]string, len(c.environment))
+	for _, entry := range c.environment {
 		key, value, ok := strings.Cut(entry, "=")
 		if !ok || key == "" || !utf8.ValidString(key) {
 			continue
@@ -3035,6 +3537,9 @@ func (c *Client) inProcessHostConfig(cliLoginSyncIntegrationID string) inProcess
 		}
 		environment[key] = value
 	}
+	for key, value := range c.options.Telemetry.environment() {
+		environment[key] = value
+	}
 
 	return inProcessHostConfig{
 		Environment: environment,
@@ -3043,37 +3548,86 @@ func (c *Client) inProcessHostConfig(cliLoginSyncIntegrationID string) inProcess
 }
 
 func (c *Client) killProcess() error {
+	return c.killProcessWith((*os.Process).Kill)
+}
+
+func (c *Client) killShutdownProcess(p *os.Process) error {
+	if peer := c.shutdownPeer.Load(); peer != nil && p == peer.process {
+		peer.terminateLauncherChain()
+	}
+	return p.Kill()
+}
+
+func (c *Client) killProcessWith(kill func(*os.Process) error) error {
 	// Tear down the in-process FFI host on error paths that reuse killProcess to
 	// abort a start (there is no OS process to kill in that mode).
 	if c.ffiHost != nil {
 		c.ffiHost.Dispose()
 		c.ffiHost = nil
 	}
-	if p := c.osProcess.Swap(nil); p != nil {
-		if err := p.Kill(); err != nil {
-			return fmt.Errorf("failed to kill CLI process: %w", err)
+	var killErr error
+	if p := c.osProcess.Load(); p != nil {
+		if err := kill(p); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			killErr = fmt.Errorf("failed to kill CLI process: %w", err)
 		}
 	}
 	if c.processStdin != nil {
 		_ = c.processStdin.Close()
 		c.processStdin = nil
 	}
-	c.process = nil
-	return nil
+	if killErr == nil {
+		c.process = nil
+	}
+	return killErr
 }
 
-func (c *Client) killProcessAndWait() error {
+func (c *Client) killProcessAndWait(kill func(*os.Process) error) error {
 	done := c.processDone
-	killErr := c.killProcess()
+	killErr := c.killProcessWith(kill)
 	if done == nil {
 		return killErr
 	}
 
 	select {
 	case <-done:
-		return killErr
+		// Reaping confirms exit even when Windows reports a released handle.
+		c.osProcess.Store(nil)
+		c.process = nil
+		return nil
 	case <-time.After(processExitTimeout):
 		return errors.Join(killErr, fmt.Errorf("timed out waiting for CLI process to exit after kill"))
+	}
+}
+
+// terminateProcessAndWait sends SIGTERM to the owned CLI process and waits up to
+// timeout for it to exit. It reports whether the process and every
+// holder of its output are gone. Once the process itself has exited, it stops
+// waiting for a process that one started to release the output; the kill that
+// follows waits for that as before. Windows has no SIGTERM: Signal fails there,
+// so nothing is sent or awaited.
+func (c *Client) terminateProcessAndWait(timeout time.Duration) bool {
+	p := c.osProcess.Load()
+	done := c.processDone
+	if p == nil || done == nil || p.Signal(syscall.SIGTERM) != nil {
+		return false
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	poll := time.NewTicker(processExitPollInterval)
+	defer poll.Stop()
+	for {
+		select {
+		case <-done:
+			c.osProcess.Store(nil)
+			c.process = nil
+			return true
+		case <-poll.C:
+			if errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+				return false
+			}
+		case <-deadline.C:
+			return false
+		}
 	}
 }
 
@@ -3091,6 +3645,11 @@ func (c *Client) monitorProcess() {
 	c.processErrorPtr = &processError
 	go func() {
 		waitErr := proc.Wait()
+		if errors.Is(waitErr, exec.ErrWaitDelay) {
+			// The runtime exited successfully; only a process it started still
+			// held its output.
+			waitErr = nil
+		}
 		var stderrOutput string
 		if buf, ok := proc.Stderr.(*truncbuffer.TruncBuffer); ok {
 			stderrOutput = strings.TrimSpace(buf.String())
@@ -3125,13 +3684,14 @@ func (c *Client) connectToServer(ctx context.Context) error {
 
 // connectViaTCP connects to the CLI server via TCP socket.
 func (c *Client) connectViaTCP(ctx context.Context) error {
-	if c.actualPort == 0 {
+	port := c.actualPort.Load()
+	if port == 0 {
 		return fmt.Errorf("server port not available")
 	}
 
 	// Merge a 10-second timeout with the caller's context so whichever
 	// deadline comes first wins.
-	address := net.JoinHostPort(c.actualHost, fmt.Sprintf("%d", c.actualPort))
+	address := net.JoinHostPort(c.actualHost, fmt.Sprintf("%d", port))
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var dialer net.Dialer
@@ -3145,9 +3705,8 @@ func (c *Client) connectViaTCP(ctx context.Context) error {
 	// Create JSON-RPC client with the connection
 	c.client = jsonrpc2.NewClient(conn, conn)
 	if c.processDone != nil {
-		c.client.SetProcessDone(c.processDone, c.processErrorPtr)
+		c.client.SetProcessDone(c.processDone, c.processErrorPtr, 0)
 	}
-	c.client.SetOnClose(c.handleConnectionClose)
 	c.RPC = rpc.NewServerRPC(c.client)
 	c.internalRPC = rpc.NewInternalServerRPC(c.client)
 	c.setupNotificationHandler()
@@ -3158,6 +3717,8 @@ func (c *Client) connectViaTCP(ctx context.Context) error {
 
 // setupNotificationHandler configures handlers for session events and RPC requests.
 func (c *Client) setupNotificationHandler() {
+	transport := c.client
+	transport.SetOnClose(func() { c.handleConnectionClose(transport) })
 	c.client.SetRequestScope(func(params json.RawMessage) func() {
 		var request struct {
 			SessionID string `json:"sessionId"`
@@ -3170,18 +3731,28 @@ func (c *Client) setupNotificationHandler() {
 	c.client.SetRequestHandler("session.event", jsonrpc2.NotificationHandlerFor(c.handleSessionEvent))
 	c.client.SetRequestHandler("session.lifecycle", jsonrpc2.NotificationHandlerFor(c.handleLifecycleEvent))
 	c.client.SetRequestHandler("userInput.request", jsonrpc2.RequestHandlerFor(c.handleUserInputRequest))
+	c.client.SetRequestHandlerWithPreparation("shellAuthentication.request", jsonrpc2.RequestHandlerFor(c.handleShellAuthenticationRequest), c.prepareShellAuthenticationRequest)
+	c.client.SetRequestHandler("shellAuthentication.cancel", jsonrpc2.RequestHandlerFor(c.handleShellAuthenticationCancel))
 	c.client.SetRequestHandler("exitPlanMode.request", jsonrpc2.RequestHandlerFor(c.handleExitPlanModeRequest))
 	c.client.SetRequestHandler("autoModeSwitch.request", jsonrpc2.RequestHandlerFor(c.handleAutoModeSwitchRequest))
 	c.client.SetRequestHandler("systemMessage.transform", jsonrpc2.RequestHandlerFor(c.handleSystemMessageTransform))
 	c.client.SetRequestContextHandler("skillProvider.list", c.handleSkillProviderList)
 	c.client.SetRequestContextHandler("skillProvider.read", c.handleSkillProviderRead)
-	// Internal experimental callback backing SessionConfig.StoreMemory.
+	// Internal experimental callback backing CreateSessionOptions.StoreMemory.
 	c.client.SetRequestContextHandler("memoryStore.store", c.handleMemoryStore)
 	rpc.RegisterClientSessionAPIHandlers(c.client, func(sessionID string) *rpc.ClientSessionAPIHandlers {
 		c.sessionsMux.Lock()
-		defer c.sessionsMux.Unlock()
 		session := c.sessions[sessionID]
+		c.sessionsMux.Unlock()
 		if session == nil {
+			if c.options.ResolveSessionFSProvider != nil {
+				adapter := c.sessionFSAdapter(sessionID, nil)
+				adapter.resolveProvider = func() (SessionFSProvider, error) {
+					provider := c.options.ResolveSessionFSProvider(sessionID)
+					return provider, c.validateSessionFSProvider(provider)
+				}
+				return &rpc.ClientSessionAPIHandlers{SessionFS: adapter}
+			}
 			return nil
 		}
 		return session.clientSessionAPIs
@@ -3215,6 +3786,13 @@ func (c *Client) setupNotificationHandler() {
 		handlers.GitHubTelemetry = &gitHubTelemetryAdapter{callback: c.options.OnGitHubTelemetry}
 	}
 	rpc.RegisterClientGlobalAPIHandlers(c.client, handlers)
+	connectionClosed := c.client.ConnectionClosed()
+	// Each connection owns its delivery tail; subscriptions survive restarts.
+	var extensionHostStateTail <-chan struct{}
+	c.client.SetRequestHandler("runtimeHost.extensionHostStateChanged",
+		jsonrpc2.NotificationHandlerFor(func(event rpc.HostRetainSessionRequest) {
+			c.handleExtensionHostStateChanged(event, connectionClosed, &extensionHostStateTail)
+		}))
 	if c.options.Entra != nil && c.options.Entra.TokenProvider != nil {
 		c.client.SetRequestContextHandler("entraToken.getToken",
 			entraTokenHandler(c.options.Entra.TokenProvider, c.client.ConnectionClosed()))
@@ -3277,7 +3855,13 @@ func (c *Client) clearGitHubTokenProviders() {
 	c.gitHubTokenProvidersMux.Unlock()
 }
 
-func (c *Client) handleConnectionClose() {
+func (c *Client) handleConnectionClose(transport *jsonrpc2.Client) {
+	c.transportMux.Lock()
+	current := c.client == transport
+	c.transportMux.Unlock()
+	if !current {
+		return
+	}
 	c.disconnectAhpHosts()
 	c.closeCopilotRequestAdapter()
 	c.closeInstallationConfirmationAdapter()
@@ -3288,6 +3872,7 @@ func (c *Client) handleConnectionClose() {
 		sessions = append(sessions, session)
 	}
 	c.sessionsMux.Unlock()
+	c.cancelPendingShellAuthenticationRequests()
 	for _, session := range sessions {
 		session.clearSkillProvider()
 		session.clearMemoryStore()
@@ -3298,7 +3883,9 @@ func (c *Client) handleConnectionClose() {
 	go func() {
 		c.startStopMux.Lock()
 		defer c.startStopMux.Unlock()
-		c.state = stateDisconnected
+		if c.client == transport {
+			c.state = stateDisconnected
+		}
 	}()
 }
 
@@ -3322,8 +3909,14 @@ func (c *Client) closeInstallationConfirmationAdapter() {
 }
 
 func (c *Client) waitForAutoModeRecoveryCleanup(ctx context.Context, sessionID string) error {
+	// Start writes c.client while startup is set (see ensureConnected), so read
+	// it only when no Start is in progress. The transport a Start is creating
+	// has no cleanups yet, and Start has already retired the one it replaces.
 	c.transportMux.Lock()
-	transport := c.client
+	var transport *jsonrpc2.Client
+	if c.startup == nil {
+		transport = c.client
+	}
 	c.transportMux.Unlock()
 	c.sessionsMux.Lock()
 	cleanups := c.autoModeRecoveryCleanups[transport]
@@ -3362,7 +3955,7 @@ func (c *Client) waitForAutoModeRecoveryCleanup(ctx context.Context, sessionID s
 }
 
 func (c *Client) requireAutoModeRecovery(ctx context.Context, s *Session, detachOnFailure, deleteOnFailure bool) error {
-	caps := s.CapabilitiesWithAutoModeRecovery()
+	caps := s.Capabilities()
 	if caps.UI != nil && caps.UI.AutoModeRecovery {
 		return nil
 	}
@@ -3435,6 +4028,29 @@ func (c *Client) sessionFSAdapter(sessionID string, provider SessionFSProvider) 
 		return c.beginSessionCallback(sessionID)
 	}
 	return adapter
+}
+
+func (c *Client) validateSessionFSProvider(provider SessionFSProvider) error {
+	if provider == nil {
+		return errors.New("SessionFS provider must not be nil")
+	}
+	caps := c.options.SessionFS.Capabilities
+	if caps != nil && caps.ReadFileRange {
+		if _, ok := provider.(SessionFSReadFileRangeProvider); !ok {
+			return errors.New("SessionFS capabilities declare byte-range reads but the provider does not implement SessionFSReadFileRangeProvider")
+		}
+	}
+	if caps != nil && caps.Sqlite {
+		if _, ok := provider.(SessionFSSqliteProvider); !ok {
+			return errors.New("SessionFS capabilities declare SQLite support but the provider does not implement SessionFSSqliteProvider")
+		}
+	}
+	if caps != nil && caps.Binary {
+		if _, ok := provider.(SessionFSBinaryProvider); !ok {
+			return errors.New("SessionFS capabilities declare binary support but the provider does not implement SessionFSBinaryProvider")
+		}
+	}
+	return nil
 }
 
 func (c *Client) createSessionFSProvider(session *Session, factory func(*Session) SessionFSProvider) SessionFSProvider {
@@ -3707,7 +4323,7 @@ func (c *Client) handleSessionEvent(req sessionEventRequest) {
 	c.sessionsMux.Unlock()
 
 	if ok {
-		session.dispatchEvent(req.Event.SessionEvent)
+		session.dispatchEventWithPermissionEnvelope(req.Event, req.permissionEnvelope, req.sdkHasHandler, req.sdkToolArguments)
 	}
 }
 
@@ -3870,20 +4486,173 @@ func (c *Client) handleUserInputRequest(req userInputRequest) (*userInputRespons
 	}
 
 	response, err := session.handleUserInputRequest(UserInputRequest{
-		Question:      req.Question,
-		Choices:       req.Choices,
-		AllowFreeform: req.AllowFreeform,
-		RequestID:     req.RequestID,
+		Question:                   req.Question,
+		Choices:                    req.Choices,
+		AllowFreeform:              req.AllowFreeform,
+		RequestID:                  req.RequestID,
+		ImageAttachmentConstraints: req.ImageAttachmentConstraints,
 	})
 	if err != nil {
 		return nil, &jsonrpc2.Error{Code: -32603, Message: err.Error()}
 	}
 
-	return &userInputResponse{Answer: response.Answer, WasFreeform: response.WasFreeform}, nil
+	return &userInputResponse{
+		Answer:          response.Answer,
+		WasFreeform:     response.WasFreeform,
+		Attachments:     response.Attachments,
+		DecisionContext: response.DecisionContext,
+	}, nil
+}
+
+// shellAuthenticationKey identifies an open secret prompt in Client.pendingShellAuthenticationRequests,
+// which tracks them on the client rather than on a session, because a resume can
+// replace the session object while a prompt is open.
+type shellAuthenticationKey struct {
+	sessionID string
+	requestID string
+}
+
+// shellAuthenticationTicket is one shellAuthentication.request, registered before the read
+// loop reads the next message.
+type shellAuthenticationTicket struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	claimed bool
+}
+
+// prepareShellAuthenticationRequest registers a shellAuthentication.request in read order.
+// Each call runs in its own goroutine, so a shellAuthentication.cancel or connection
+// close that follows the request on the wire could otherwise run before it is
+// registered and miss it. It never fails the request: one it can't register,
+// including one without the program that asked or its prompt, is answered cancel
+// by its handler.
+func (c *Client) prepareShellAuthenticationRequest(raw json.RawMessage) *jsonrpc2.Error {
+	var req shellAuthenticationRequest
+	if json.Unmarshal(raw, &req) != nil || req.SessionID == "" || req.RequestID == "" || !namesShellAuthenticationPrompt(raw) {
+		return nil
+	}
+	key := shellAuthenticationKey{sessionID: req.SessionID, requestID: req.RequestID}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.pendingShellAuthenticationRequestsMux.Lock()
+	defer c.pendingShellAuthenticationRequestsMux.Unlock()
+	if c.pendingShellAuthenticationRequests == nil {
+		c.pendingShellAuthenticationRequests = make(map[shellAuthenticationKey][]*shellAuthenticationTicket)
+	}
+	if len(c.pendingShellAuthenticationRequests[key]) > 0 {
+		// A request for a prompt that is already open is answered cancel.
+		cancel()
+	}
+	c.pendingShellAuthenticationRequests[key] = append(c.pendingShellAuthenticationRequests[key], &shellAuthenticationTicket{ctx: ctx, cancel: cancel})
+	return nil
+}
+
+// namesShellAuthenticationPrompt reports whether a shellAuthentication.request names the
+// program that asked and its prompt as strings. Either may be empty, since sudo
+// accepts an empty -p prompt, but a request without them is malformed.
+func namesShellAuthenticationPrompt(raw json.RawMessage) bool {
+	var fields struct {
+		Program *string `json:"program"`
+		Prompt  *string `json:"prompt"`
+	}
+	return json.Unmarshal(raw, &fields) == nil && fields.Program != nil && fields.Prompt != nil
+}
+
+// claimShellAuthenticationTicket takes a ticket that prepareShellAuthenticationRequest
+// registered for key, or returns nil when there is none left, for example
+// because the connection closed first.
+func (c *Client) claimShellAuthenticationTicket(key shellAuthenticationKey) *shellAuthenticationTicket {
+	c.pendingShellAuthenticationRequestsMux.Lock()
+	defer c.pendingShellAuthenticationRequestsMux.Unlock()
+	for _, ticket := range c.pendingShellAuthenticationRequests[key] {
+		if !ticket.claimed {
+			ticket.claimed = true
+			return ticket
+		}
+	}
+	return nil
+}
+
+// releaseShellAuthenticationTicket removes a finished request's ticket.
+func (c *Client) releaseShellAuthenticationTicket(key shellAuthenticationKey, ticket *shellAuthenticationTicket) {
+	ticket.cancel()
+	c.pendingShellAuthenticationRequestsMux.Lock()
+	defer c.pendingShellAuthenticationRequestsMux.Unlock()
+	tickets := c.pendingShellAuthenticationRequests[key]
+	for i, candidate := range tickets {
+		if candidate == ticket {
+			tickets = append(tickets[:i:i], tickets[i+1:]...)
+			break
+		}
+	}
+	if len(tickets) == 0 {
+		delete(c.pendingShellAuthenticationRequests, key)
+	} else {
+		c.pendingShellAuthenticationRequests[key] = tickets
+	}
+}
+
+// handleShellAuthenticationRequest handles a shellAuthentication.request from the runtime: a
+// shell command the agent runs asks for a password or another answer. Anything
+// that isn't the handler's answer cancels the prompt.
+func (c *Client) handleShellAuthenticationRequest(req shellAuthenticationRequest) (*ShellAuthenticationResponse, *jsonrpc2.Error) {
+	cancelled := &ShellAuthenticationResponse{Action: ShellAuthenticationActionCancel}
+	key := shellAuthenticationKey{sessionID: req.SessionID, requestID: req.RequestID}
+	ticket := c.claimShellAuthenticationTicket(key)
+	if ticket == nil {
+		return cancelled, nil
+	}
+	defer c.releaseShellAuthenticationTicket(key, ticket)
+	kind := ShellAuthenticationInputKind(req.InputKind)
+	if kind != ShellAuthenticationInputKindSecret && kind != ShellAuthenticationInputKindText && kind != ShellAuthenticationInputKindConfirm {
+		return cancelled, nil
+	}
+	c.sessionsMux.Lock()
+	session := c.sessions[req.SessionID]
+	c.sessionsMux.Unlock()
+	if session == nil {
+		return cancelled, nil
+	}
+
+	response := session.handleShellAuthenticationRequest(ticket.ctx, ShellAuthenticationRequest{
+		RequestID: req.RequestID,
+		Program:   req.Program,
+		Prompt:    req.Prompt,
+		InputKind: kind,
+		Command:   req.Command,
+		Cwd:       req.Cwd,
+	})
+	return &response, nil
+}
+
+// handleShellAuthenticationCancel handles a shellAuthentication.cancel from the runtime: the
+// answer to an open prompt is no longer needed.
+func (c *Client) handleShellAuthenticationCancel(req shellAuthenticationCancelRequest) (*struct{}, *jsonrpc2.Error) {
+	c.pendingShellAuthenticationRequestsMux.Lock()
+	tickets := c.pendingShellAuthenticationRequests[shellAuthenticationKey{sessionID: req.SessionID, requestID: req.RequestID}]
+	for _, ticket := range tickets {
+		ticket.cancel()
+	}
+	c.pendingShellAuthenticationRequestsMux.Unlock()
+	return &struct{}{}, nil
+}
+
+// cancelPendingShellAuthenticationRequests closes every open secret prompt once the runtime
+// can no longer use an answer.
+func (c *Client) cancelPendingShellAuthenticationRequests() {
+	c.pendingShellAuthenticationRequestsMux.Lock()
+	pending := c.pendingShellAuthenticationRequests
+	c.pendingShellAuthenticationRequests = nil
+	c.pendingShellAuthenticationRequestsMux.Unlock()
+	for _, tickets := range pending {
+		for _, ticket := range tickets {
+			ticket.cancel()
+		}
+	}
 }
 
 // handleExitPlanModeRequest handles an exitPlanMode.request callback from the CLI server.
-func (c *Client) handleExitPlanModeRequest(req exitPlanModeRequest) (*ExitPlanModeResult, *jsonrpc2.Error) {
+// The reply is the handler's result with decisionContext beside its fields when set.
+func (c *Client) handleExitPlanModeRequest(req exitPlanModeRequest) (*AttributedExitPlanModeResult, *jsonrpc2.Error) {
 	if req.SessionID == "" {
 		return nil, &jsonrpc2.Error{Code: -32602, Message: "invalid exit plan mode request payload"}
 	}
@@ -3926,12 +4695,10 @@ func (c *Client) handleAutoModeSwitchRequest(req autoModeSwitchRequest) (*autoMo
 		return nil, &jsonrpc2.Error{Code: -32602, Message: fmt.Sprintf("unknown session %s", req.SessionID)}
 	}
 
-	response, err := session.handleAutoModeSwitchRequest(AutoModeSwitchRequestWithAutoModeRecovery{
-		AutoModeSwitchRequest: AutoModeSwitchRequest{
-			ErrorCode:         req.ErrorCode,
-			RetryAfterSeconds: req.RetryAfterSeconds,
-		},
-		AutoModeRecovery: req.AutoModeRecovery,
+	response, err := session.handleAutoModeSwitchRequest(AutoModeSwitchRequest{
+		ErrorCode:         req.ErrorCode,
+		RetryAfterSeconds: req.RetryAfterSeconds,
+		AutoModeRecovery:  req.AutoModeRecovery,
 	})
 	if err != nil {
 		return nil, &jsonrpc2.Error{Code: -32603, Message: err.Error()}

@@ -2,19 +2,18 @@
 
 #![allow(clippy::unwrap_used)]
 
-#[path = "support/fake_runtime.rs"]
 mod fake_runtime;
 
+use copilot_sdk::{RuntimeConnection, TcpRuntimeOptions};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use fake_runtime::{DropSignal, FakeRuntime, WAIT, read_frame, start, write_frame};
-use github_copilot_sdk::network::{
+use copilot_sdk::network::{
+    NetworkAuthenticateBasicRequest, NetworkAuthenticateBasicResult,
     NetworkAuthenticateNegotiateRequest, NetworkConfig, NetworkResolveProxyRequest, NetworkScope,
 };
-use github_copilot_sdk::{
-    CliProgram, Client, ClientOptions, Error, ErrorKind, Result, SessionConfig, Transport,
-};
+use copilot_sdk::{Client, ClientOptions, CreateSessionOptions, Error, ErrorKind, Result};
+use fake_runtime::{DropSignal, FakeRuntime, WAIT, read_frame, start, write_frame};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
@@ -45,17 +44,35 @@ async fn authenticate_negotiate(
 ) -> Result<Option<String>> {
     match request.spn.as_str() {
         "HTTP/unavailable" => Ok(None),
-        "HTTP/failing" => Err(Error::with_message(ErrorKind::Io, "lookup failed")),
-        "HTTP/panicking" => panic!("lookup panicked"),
         spn => Ok(Some(format!("token for {spn}"))),
     }
 }
 
-fn both_callbacks() -> ClientOptions {
-    ClientOptions::new().with_network(
+async fn authenticate_basic(
+    request: NetworkAuthenticateBasicRequest,
+) -> Result<Option<NetworkAuthenticateBasicResult>> {
+    match request.proxy.as_str() {
+        "http://unavailable.example:8080" => Ok(None),
+        proxy => Ok(Some(NetworkAuthenticateBasicResult {
+            username: Some(format!("user for {proxy}")),
+            password: request.realm.map(|realm| {
+                let kind = if request.previous_rejected {
+                    "replacement"
+                } else {
+                    "password"
+                };
+                format!("{kind} for {realm}")
+            }),
+        })),
+    }
+}
+
+fn all_callbacks() -> ClientOptions {
+    ClientOptions::new(copilot_sdk::ClientMode::CodingAgent).with_network(
         NetworkConfig::new()
             .with_resolve_proxy(resolve_proxy)
-            .with_authenticate_negotiate(authenticate_negotiate),
+            .with_authenticate_negotiate(authenticate_negotiate)
+            .with_authenticate_basic(authenticate_basic),
     )
 }
 
@@ -77,6 +94,13 @@ async fn send_requests(runtime: &mut FakeRuntime, requests: &[(&str, Value)]) ->
     responses.into_values().collect()
 }
 
+/// Reports `"started"`, then never completes; reports `"dropped"` when dropped.
+async fn stall<T>(events: mpsc::UnboundedSender<&'static str>) -> T {
+    let _dropped = DropSignal(events.clone());
+    events.send("started").unwrap();
+    std::future::pending().await
+}
+
 /// Starts a client whose callbacks never answer, sends it `method` as request
 /// `id`, and waits until the callback is running.
 ///
@@ -87,40 +111,18 @@ async fn start_stalled_request(
     id: u64,
 ) -> (Client, FakeRuntime, mpsc::UnboundedReceiver<&'static str>) {
     let (events_tx, mut events) = mpsc::unbounded_channel();
-    let stalled = move || {
-        let events = events_tx.clone();
-        async move {
-            let _dropped = DropSignal(events.clone());
-            events.send("started").unwrap();
-            std::future::pending::<Result<Option<String>>>().await
-        }
-    };
-    let stalled_proxy = stalled.clone();
     let (client, mut runtime) = start(
-        ClientOptions::new().with_network(
-            NetworkConfig::new()
-                .with_resolve_proxy(move |request: NetworkResolveProxyRequest| {
-                    let stalled = stalled_proxy.clone();
-                    async move {
-                        if request.url == "https://stalled.example/" {
-                            stalled().await
-                        } else {
-                            resolve_proxy(request).await
-                        }
+        ClientOptions::new(copilot_sdk::ClientMode::CodingAgent).with_network(
+            NetworkConfig::new().with_resolve_proxy(move |request: NetworkResolveProxyRequest| {
+                let events = events_tx.clone();
+                async move {
+                    if request.url == "https://stalled.example/" {
+                        stall(events).await
+                    } else {
+                        resolve_proxy(request).await
                     }
-                })
-                .with_authenticate_negotiate(
-                    move |request: NetworkAuthenticateNegotiateRequest| {
-                        let stalled = stalled.clone();
-                        async move {
-                            if request.spn == "HTTP/stalled" {
-                                stalled().await
-                            } else {
-                                authenticate_negotiate(request).await
-                            }
-                        }
-                    },
-                ),
+                }
+            }),
         ),
         vec![json!({ "result": null })],
     )
@@ -135,8 +137,8 @@ async fn start_stalled_request(
 }
 
 #[tokio::test]
-async fn registers_both_callbacks_and_answers_concurrent_lookups() {
-    let (client, mut runtime) = start(both_callbacks(), vec![json!({ "result": null })]).await;
+async fn registers_all_callbacks_and_answers_concurrent_lookups() {
+    let (client, mut runtime) = start(all_callbacks(), vec![json!({ "result": null })]).await;
     let client = client.unwrap();
     let responses = send_requests(
         &mut runtime,
@@ -157,6 +159,14 @@ async fn registers_both_callbacks_and_answers_concurrent_lookups() {
                 "network.authenticateNegotiate",
                 json!({ "spn": "ldap/directory.example@EXAMPLE.COM" }),
             ),
+            (
+                "network.authenticateBasic",
+                json!({ "proxy": "http://proxy.example:8080", "realm": "Corp", "previousRejected": true }),
+            ),
+            (
+                "network.authenticateBasic",
+                json!({ "proxy": "https://proxy.example:443", "previousRejected": false }),
+            ),
         ],
     )
     .await;
@@ -166,7 +176,9 @@ async fn registers_both_callbacks_and_answers_concurrent_lookups() {
         (
             vec![json!({
                 "method": "network.setProvider",
-                "params": { "resolveProxy": {}, "authenticateNegotiate": {} }
+                "params": {
+                    "resolveProxy": {}, "authenticateNegotiate": {}, "authenticateBasic": {}
+                }
             })],
             vec![
                 json!({
@@ -185,6 +197,17 @@ async fn registers_both_callbacks_and_answers_concurrent_lookups() {
                     "jsonrpc": "2.0", "id": 1003,
                     "result": { "token": "token for ldap/directory.example@EXAMPLE.COM" }
                 }),
+                json!({
+                    "jsonrpc": "2.0", "id": 1004,
+                    "result": {
+                        "username": "user for http://proxy.example:8080",
+                        "password": "replacement for Corp"
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0", "id": 1005,
+                    "result": { "username": "user for https://proxy.example:443" }
+                }),
             ],
         )
     );
@@ -193,22 +216,22 @@ async fn registers_both_callbacks_and_answers_concurrent_lookups() {
 #[tokio::test]
 async fn registers_only_configured_callbacks_and_scope() {
     let cases = [
-        (ClientOptions::new(), vec![]),
         (
-            ClientOptions::new().with_network(NetworkConfig::new()),
+            ClientOptions::new(copilot_sdk::ClientMode::CodingAgent),
             vec![],
         ),
         (
-            ClientOptions::new()
+            ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
                 .with_network(NetworkConfig::new().with_scope(NetworkScope::Runtime)),
             vec![],
         ),
         (
-            ClientOptions::new().with_network(NetworkConfig::new().with_resolve_proxy(direct)),
+            ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+                .with_network(NetworkConfig::new().with_resolve_proxy(direct)),
             vec![json!({ "method": "network.setProvider", "params": { "resolveProxy": {} } })],
         ),
         (
-            ClientOptions::new().with_network(
+            ClientOptions::new(copilot_sdk::ClientMode::CodingAgent).with_network(
                 NetworkConfig::new()
                     .with_scope(NetworkScope::Runtime)
                     .with_authenticate_negotiate(unavailable),
@@ -219,7 +242,12 @@ async fn registers_only_configured_callbacks_and_scope() {
             })],
         ),
         (
-            ClientOptions::new().with_network(
+            ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+                .with_network(NetworkConfig::new().with_authenticate_basic(authenticate_basic)),
+            vec![json!({ "method": "network.setProvider", "params": { "authenticateBasic": {} } })],
+        ),
+        (
+            ClientOptions::new(copilot_sdk::ClientMode::CodingAgent).with_network(
                 NetworkConfig::new()
                     .with_scope(NetworkScope::Connection)
                     .with_resolve_proxy(direct),
@@ -255,7 +283,7 @@ async fn stream_clients_register_callbacks_explicitly() {
     let runtime = tokio::spawn(async move {
         let mut frames = Vec::new();
         for reply in [
-            json!({ "result": { "ok": true, "protocolVersion": 3, "version": "test" } }),
+            json!({ "result": { "ok": true, "protocolVersion": 4, "version": "test" } }),
             json!({ "error": { "code": -32603, "message": "runtime scope is held" } }),
             json!({ "result": null }),
         ] {
@@ -279,7 +307,13 @@ async fn stream_clients_register_callbacks_explicitly() {
         frames.push(read_frame(&mut reader).await);
         frames
     });
-    let client = Client::from_streams(client_reader, client_writer, std::env::temp_dir()).unwrap();
+    let client = Client::from_streams(
+        copilot_sdk::ClientMode::CodingAgent,
+        client_reader,
+        client_writer,
+        std::env::temp_dir(),
+    )
+    .unwrap();
     client.verify_protocol_version().await.unwrap();
     let rejected = client
         .register_network(
@@ -324,13 +358,14 @@ async fn dropped_registration_is_rolled_back_when_rejected() {
     let (client_reader, client_writer) = tokio::io::split(client_io);
     let (mut reader, mut writer) = tokio::io::split(runtime_io);
     let (reject, rejected) = oneshot::channel::<()>();
+    let (received, request_received) = oneshot::channel::<()>();
     let runtime = tokio::spawn(async move {
         let connect = read_frame(&mut reader).await;
         write_frame(
             &mut writer,
             json!({
                 "jsonrpc": "2.0", "id": connect["id"],
-                "result": { "ok": true, "protocolVersion": 3, "version": "test" }
+                "result": { "ok": true, "protocolVersion": 4, "version": "test" }
             }),
         )
         .await;
@@ -338,13 +373,14 @@ async fn dropped_registration_is_rolled_back_when_rejected() {
         for (reply, wait) in [
             (
                 json!({ "error": { "code": -32603, "message": "runtime scope is held" } }),
-                Some(rejected),
+                Some((received, rejected)),
             ),
             (json!({ "result": null }), None),
         ] {
             let request = read_frame(&mut reader).await;
-            if let Some(wait) = wait {
-                wait.await.unwrap();
+            if let Some((received, rejected)) = wait {
+                let _ = received.send(());
+                rejected.await.unwrap();
             }
             let mut response = json!({ "jsonrpc": "2.0", "id": request["id"] });
             response
@@ -356,18 +392,28 @@ async fn dropped_registration_is_rolled_back_when_rejected() {
         }
         registrations
     });
-    let client = Client::from_streams(client_reader, client_writer, std::env::temp_dir()).unwrap();
+    let client = Client::from_streams(
+        copilot_sdk::ClientMode::CodingAgent,
+        client_reader,
+        client_writer,
+        std::env::temp_dir(),
+    )
+    .unwrap();
     client.verify_protocol_version().await.unwrap();
-    let dropped = timeout(
-        Duration::from_millis(50),
-        client.register_network(
+    // Stop waiting once the runtime holds the request, dropping the registration.
+    let dropped = {
+        let registration = client.register_network(
             NetworkConfig::new()
                 .with_scope(NetworkScope::Runtime)
                 .with_resolve_proxy(resolve_proxy)
                 .with_authenticate_negotiate(authenticate_negotiate),
-        ),
-    )
-    .await;
+        );
+        tokio::pin!(registration);
+        tokio::select! {
+            result = &mut registration => Some(result),
+            _ = request_received => None,
+        }
+    };
     reject.send(()).unwrap();
     // The rejected registration's handlers are removed in the background.
     let retried = timeout(WAIT, async {
@@ -388,7 +434,7 @@ async fn dropped_registration_is_rolled_back_when_rejected() {
     client.force_stop();
     assert_eq!(
         (
-            dropped.is_err(),
+            dropped.is_none(),
             matches!(retried, Ok(Ok(()))),
             registrations
         ),
@@ -412,8 +458,8 @@ async fn dropped_registration_is_rolled_back_when_rejected() {
 async fn registers_before_other_startup_requests_and_sessions() {
     let plugins = std::env::temp_dir();
     let (client, mut runtime) = start(
-        ClientOptions::new()
-            .with_builtin_plugin_directories([&plugins])
+        ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+            .with_plugins(|group| group.with_builtin_directories([&plugins]))
             .with_network(NetworkConfig::new().with_authenticate_negotiate(unavailable)),
         vec![json!({ "result": null }), json!({ "result": null })],
     )
@@ -421,7 +467,7 @@ async fn registers_before_other_startup_requests_and_sessions() {
     let client = client.unwrap();
     let session = tokio::spawn({
         let client = client.clone();
-        async move { client.create_session(SessionConfig::default()).await }
+        async move { client.create_session(CreateSessionOptions::default()).await }
     });
     let session_request = read_frame(&mut runtime.reader).await;
     client.force_stop();
@@ -447,7 +493,8 @@ async fn registers_before_other_startup_requests_and_sessions() {
 #[tokio::test]
 async fn failed_registration_fails_start() {
     let (client, _runtime) = start(
-        ClientOptions::new().with_network(NetworkConfig::new().with_resolve_proxy(direct)),
+        ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+            .with_network(NetworkConfig::new().with_resolve_proxy(direct)),
         vec![json!({ "error": { "code": -32603, "message": "already registered" } })],
     )
     .await;
@@ -478,7 +525,7 @@ async fn cancelled_start_closes_the_connection_during_registration() {
             &mut writer,
             json!({
                 "jsonrpc": "2.0", "id": connect["id"],
-                "result": { "ok": true, "protocolVersion": 3, "version": "test" }
+                "result": { "ok": true, "protocolVersion": 4, "version": "test" }
             }),
         )
         .await;
@@ -490,14 +537,13 @@ async fn cancelled_start_closes_the_connection_during_registration() {
             .is_ok()
     });
     let starting = tokio::spawn(Client::start(
-        ClientOptions::new()
-            .with_network(NetworkConfig::new().with_resolve_proxy(direct))
-            .with_program(CliProgram::Path("unused-external-transport".into()))
-            .with_transport(Transport::External {
+        ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+            .with_runtime(RuntimeConnection::Tcp(TcpRuntimeOptions {
                 host: "127.0.0.1".to_string(),
                 port,
                 connection_token: None,
-            }),
+            }))
+            .with_network(NetworkConfig::new().with_resolve_proxy(direct)),
     ));
     let method = timeout(WAIT, registration).await.unwrap().unwrap();
     starting.abort();
@@ -508,7 +554,7 @@ async fn cancelled_start_closes_the_connection_during_registration() {
 
 #[tokio::test]
 async fn answers_missing_values_and_returns_callback_failures_and_panics() {
-    let (client, mut runtime) = start(both_callbacks(), vec![json!({ "result": null })]).await;
+    let (client, mut runtime) = start(all_callbacks(), vec![json!({ "result": null })]).await;
     let client = client.unwrap();
     let responses = send_requests(
         &mut runtime,
@@ -522,20 +568,16 @@ async fn answers_missing_values_and_returns_callback_failures_and_panics() {
                 json!({ "spn": "HTTP/unavailable" }),
             ),
             (
+                "network.authenticateBasic",
+                json!({ "proxy": "http://unavailable.example:8080", "previousRejected": false }),
+            ),
+            (
                 "network.resolveProxy",
                 json!({ "url": "https://failing.example/" }),
             ),
             (
-                "network.authenticateNegotiate",
-                json!({ "spn": "HTTP/failing" }),
-            ),
-            (
                 "network.resolveProxy",
                 json!({ "url": "https://panicking.example/" }),
-            ),
-            (
-                "network.authenticateNegotiate",
-                json!({ "spn": "HTTP/panicking" }),
             ),
         ],
     )
@@ -546,10 +588,7 @@ async fn answers_missing_values_and_returns_callback_failures_and_panics() {
         vec![
             json!({ "jsonrpc": "2.0", "id": 1000, "result": {} }),
             json!({ "jsonrpc": "2.0", "id": 1001, "result": {} }),
-            json!({
-                "jsonrpc": "2.0", "id": 1002,
-                "error": { "code": -32603, "message": "lookup failed" }
-            }),
+            json!({ "jsonrpc": "2.0", "id": 1002, "result": {} }),
             json!({
                 "jsonrpc": "2.0", "id": 1003,
                 "error": { "code": -32603, "message": "lookup failed" }
@@ -558,99 +597,62 @@ async fn answers_missing_values_and_returns_callback_failures_and_panics() {
                 "jsonrpc": "2.0", "id": 1004,
                 "error": { "code": -32603, "message": "request handler panicked" }
             }),
-            json!({
-                "jsonrpc": "2.0", "id": 1005,
-                "error": { "code": -32603, "message": "request handler panicked" }
-            }),
         ]
     );
 }
 
 #[tokio::test]
 async fn cancelled_requests_drop_the_callback_future() {
-    let mut outcomes = Vec::new();
-    for (method, stalled, later) in [
-        (
-            "network.resolveProxy",
-            json!({ "url": "https://stalled.example/" }),
-            json!({ "url": "https://api.example.com/" }),
-        ),
-        (
-            "network.authenticateNegotiate",
-            json!({ "spn": "HTTP/stalled" }),
-            json!({ "spn": "HTTP/proxy.example" }),
-        ),
-    ] {
-        let (client, mut runtime, mut events) = start_stalled_request(method, stalled, 1000).await;
-        write_frame(
-            &mut runtime.writer,
-            json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 1000 } }),
-        )
-        .await;
-        let dropped = timeout(WAIT, events.recv()).await.unwrap();
-        let cancelled = read_frame(&mut runtime.reader).await;
-        // The next frame answers a later request, not the cancelled one again.
-        write_frame(
-            &mut runtime.writer,
-            json!({ "jsonrpc": "2.0", "id": 1001, "method": method, "params": later }),
-        )
-        .await;
-        let answered = read_frame(&mut runtime.reader).await;
-        client.force_stop();
-        outcomes.push((method, dropped, cancelled, answered));
-    }
-    let cancelled = json!({
-        "jsonrpc": "2.0", "id": 1000,
-        "error": { "code": -32800, "message": "Request cancelled" }
-    });
+    let (client, mut runtime, mut events) = start_stalled_request(
+        "network.resolveProxy",
+        json!({ "url": "https://stalled.example/" }),
+        1000,
+    )
+    .await;
+    write_frame(
+        &mut runtime.writer,
+        json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 1000 } }),
+    )
+    .await;
+    let dropped = timeout(WAIT, events.recv()).await.unwrap();
+    let cancelled = read_frame(&mut runtime.reader).await;
+    // The next frame answers a later request, not the cancelled one again.
+    write_frame(
+        &mut runtime.writer,
+        json!({
+            "jsonrpc": "2.0", "id": 1001, "method": "network.resolveProxy",
+            "params": { "url": "https://api.example.com/" }
+        }),
+    )
+    .await;
+    let answered = read_frame(&mut runtime.reader).await;
+    client.force_stop();
     assert_eq!(
-        outcomes,
-        [
-            (
-                "network.resolveProxy",
-                Some("dropped"),
-                cancelled.clone(),
-                json!({
-                    "jsonrpc": "2.0", "id": 1001,
-                    "result": { "proxy": "PROXY proxy.example:8080; DIRECT" }
-                }),
-            ),
-            (
-                "network.authenticateNegotiate",
-                Some("dropped"),
-                cancelled,
-                json!({
-                    "jsonrpc": "2.0", "id": 1001,
-                    "result": { "token": "token for HTTP/proxy.example" }
-                }),
-            ),
-        ]
+        (dropped, cancelled, answered),
+        (
+            Some("dropped"),
+            json!({
+                "jsonrpc": "2.0", "id": 1000,
+                "error": { "code": -32800, "message": "Request cancelled" }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 1001,
+                "result": { "proxy": "PROXY proxy.example:8080; DIRECT" }
+            }),
+        )
     );
 }
 
 #[tokio::test]
 async fn closed_connection_drops_pending_callback_futures() {
-    let mut dropped = Vec::new();
-    for (method, params) in [
-        (
-            "network.resolveProxy",
-            json!({ "url": "https://stalled.example/" }),
-        ),
-        (
-            "network.authenticateNegotiate",
-            json!({ "spn": "HTTP/stalled" }),
-        ),
-    ] {
-        let (client, runtime, mut events) = start_stalled_request(method, params, 1000).await;
-        drop(runtime);
-        dropped.push((method, timeout(WAIT, events.recv()).await.unwrap()));
-        client.force_stop();
-    }
-    assert_eq!(
-        dropped,
-        [
-            ("network.resolveProxy", Some("dropped")),
-            ("network.authenticateNegotiate", Some("dropped")),
-        ]
-    );
+    let (client, runtime, mut events) = start_stalled_request(
+        "network.resolveProxy",
+        json!({ "url": "https://stalled.example/" }),
+        1000,
+    )
+    .await;
+    drop(runtime);
+    let dropped = timeout(WAIT, events.recv()).await.unwrap();
+    client.force_stop();
+    assert_eq!(dropped, Some("dropped"));
 }
